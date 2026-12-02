@@ -885,6 +885,14 @@ pub fn fastloop_rows(cfg: &crate::config::Config, kernel: bool) -> Result<Vec<(S
 fn fastloop(ctx: &Ctx) -> Result<Outcome, String> {
     let cfg = crate::config::Config::load();
     let rows = fastloop_rows(&cfg, kernel_touched(ctx)?)?;
+    // an equivalent-kernel row builds with the patch embedded in this binary;
+    // when the base moved the kernel Release under it, that build cannot
+    // succeed, so the patch is checked before any row is built
+    if rows.iter().any(|(_, _, c)| c == "equivalent") && !child(ctx, "FASTLOOP", &["canister-equivalent", "--check"])? {
+        return Ok(Outcome::NeedsDecision(
+            "the embedded canister-equivalent patch does not match this base (see FASTLOOP.log): regenerate it with `sharukhan canister-equivalent --out src/embedded/canister-equivalent.patch`, install, resume".into(),
+        ));
+    }
     for (row, poi, canister) in &rows {
         let (row, poi, canister) = (row.as_str(), poi.as_str(), canister.as_str());
         if !child(ctx, "FASTLOOP", &["build-iso", "--iso-type", "minimal", "--poi", poi, "--canister", canister, "--allow-build", "--force"])? {
