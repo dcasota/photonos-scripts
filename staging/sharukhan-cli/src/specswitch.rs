@@ -121,11 +121,92 @@ pub fn set(spec: &str, sw: &Switch, value: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The switches of a spec together with the files it includes: a name
+/// overridable in any of them is overridable; a fixed one is defined plainly
+/// once in each file that defines it (the single-source kernel spec includes
+/// one preamble per kernel, each with its own definition) and tested in any.
+/// With each switch, the (file index, line) of every plain definition.
+pub fn switches_in(files: &[(String, String)]) -> Vec<(Switch, Vec<(usize, usize)>)> {
+    let all: String = files.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+    let mut out: Vec<(Switch, Vec<(usize, usize)>)> = Vec::new();
+    for (_, t) in files {
+        for l in t.lines() {
+            if let Some(n) = overridable(l) {
+                if !out.iter().any(|(s, _)| s.name == n) {
+                    out.push((Switch { name: n, kind: Kind::Overridable }, Vec::new()));
+                }
+            }
+        }
+    }
+    let mut plain_at: Vec<(String, usize, usize)> = Vec::new();
+    for (f, (_, t)) in files.iter().enumerate() {
+        for (i, l) in t.lines().enumerate() {
+            if overridable(l).is_none() {
+                if let Some(n) = plain(l) {
+                    plain_at.push((n, f, i));
+                }
+            }
+        }
+    }
+    let mut names: Vec<String> = plain_at.iter().map(|(n, _, _)| n.clone()).collect();
+    names.dedup();
+    let mut seen = std::collections::BTreeSet::new();
+    for n in names {
+        if !seen.insert(n.clone()) || out.iter().any(|(s, _)| s.name == n) || !tested(&all, &n) {
+            continue;
+        }
+        let at: Vec<(usize, usize)> = plain_at.iter().filter(|(m, _, _)| *m == n).map(|(_, f, i)| (*f, *i)).collect();
+        let once_per_file = at.iter().all(|(f, _)| at.iter().filter(|(g, _)| g == f).count() == 1);
+        if once_per_file {
+            let first = at[0].1;
+            out.push((Switch { name: n, kind: Kind::Fixed(first) }, at));
+        }
+    }
+    out
+}
+
+/// Every plain definition of the fixed switch `name` set to `value`, in the
+/// files they are in (scratch copies). Refused when the name is not a fixed
+/// switch of the set.
+pub fn set_in(files: &mut [(String, String)], name: &str, value: &str) -> Result<(), String> {
+    let found = switches_in(files);
+    let Some((_, at)) = found.iter().find(|(s, _)| s.name == name && matches!(s.kind, Kind::Fixed(_))) else {
+        return Err(format!("{name} is not a fixed switch of {}", files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
+    };
+    for (f, i) in at.clone() {
+        let sw = Switch { name: name.to_string(), kind: Kind::Fixed(i) };
+        files[f].1 = set(&files[f].1, &sw, value)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SPEC: &str = "%define STIG_HARDEN 0\n%{!?with_x: %global with_x 0}\n%{!?on: %global on 1}\n%global plainvalue 0\n%global twice 0\n%global twice 0\nName: s\n%if 0%{?STIG_HARDEN}\nPatch5: a.patch\n%endif\n%if %{twice}\n%endif\n%if 0%{?with_x}\n%endif\n";
+
+    #[test]
+    fn a_switch_defined_in_included_preambles_is_found_and_set_in_each() {
+        let spec = ("linux.spec".to_string(), "%if 0%{?photon_subrelease} <= 90\n%include %{SOURCE990}\n%else\n%include %{SOURCE991}\n%endif\n%if 0%{?canister_build}\nPatch11000: 1000.patch\n%endif\n".to_string());
+        let a = ("linux-6.1.inc".to_string(), "%global canister_build 0\n".to_string());
+        let b = ("linux-6.12.inc".to_string(), "%global canister_build 0\n%global canister_build 0\n".to_string());
+        let c = ("linux-6.12.inc".to_string(), "%if 0%{?acvp_build}\n%global canister_build 1\n%else\n%global canister_build 0\n%endif\n".to_string());
+        let found = switches_in(&[spec.clone(), a.clone(), c.clone()]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0.name, "canister_build");
+        assert_eq!(found[0].1, vec![(1, 0), (2, 3)]);
+        let mut files = vec![spec.clone(), a.clone(), c.clone()];
+        set_in(&mut files, "canister_build", "1").unwrap();
+        assert_eq!(files[1].1, "%global canister_build 1\n");
+        assert!(files[2].1.contains("%else\n%global canister_build 1\n"));
+        assert_eq!(files[0].1, spec.1, "the spec itself defines nothing");
+        // twice in one file (b): not a switch one edit turns on
+        assert!(switches_in(&[spec.clone(), b]).is_empty());
+        // untested anywhere: a value, not a switch
+        assert!(switches_in(&[("x.spec".into(), "%global foo 0\n".into())]).is_empty());
+        assert!(set_in(&mut files, "nope", "1").is_err());
+    }
 
     #[test]
     fn both_kinds_are_found_and_values_are_not_switches() {
