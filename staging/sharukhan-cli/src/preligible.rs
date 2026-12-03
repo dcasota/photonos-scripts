@@ -305,6 +305,68 @@ pub fn representative(build_if: &str) -> Option<u32> {
     lo.or(hi)
 }
 
+/// The `photon_subrelease` comparisons in a spec's conditionals: (op, value).
+pub fn subrelease_tests(text: &str) -> Vec<(String, u32)> {
+    let mut v = Vec::new();
+    for l in text.lines().map(str::trim_start).filter(|l| l.starts_with("%if") || l.starts_with("%elif") || l.starts_with("%global build_if")) {
+        let mut rest = l;
+        while let Some(i) = rest.find("photon_subrelease}") {
+            rest = &rest[i + "photon_subrelease}".len()..];
+            let r = rest.trim_start();
+            let op: String = r.chars().take_while(|c| "<>=!".contains(*c)).collect();
+            let num: String = r[op.len()..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let (true, Ok(n)) = (["<", "<=", ">", ">=", "==", "!="].contains(&op.as_str()), num.parse::<u32>()) {
+                if !v.contains(&(op.clone(), n)) {
+                    v.push((op, n));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// One subrelease per distinct outcome of a spec's subrelease comparisons,
+/// inside the copy's own range: the single-source kernel spec builds 6.1 at
+/// 90 and 6.12 from 91, and each needs its own %prep. A point that is itself
+/// a compared value is preferred, else the highest of its outcome. Empty when
+/// the spec compares nothing (the copy's representative applies).
+pub fn subrelease_points(text: &str, build_if: &str) -> Vec<u32> {
+    let tests = subrelease_tests(text);
+    if tests.is_empty() {
+        return Vec::new();
+    }
+    let (lo, hi) = range(build_if);
+    let holds = |op: &str, a: u32, b: u32| match op {
+        "<" => a < b,
+        "<=" => a <= b,
+        ">" => a > b,
+        ">=" => a >= b,
+        "==" => a == b,
+        _ => a != b,
+    };
+    let mut cands: Vec<u32> = tests.iter().flat_map(|(_, n)| [n.saturating_sub(1), *n, n + 1]).collect();
+    cands.sort();
+    cands.dedup();
+    cands.retain(|c| lo.map_or(true, |l| *c >= l) && hi.map_or(true, |h| *c <= h));
+    let mut groups: Vec<(Vec<bool>, u32)> = Vec::new();
+    for c in cands {
+        let sig: Vec<bool> = tests.iter().map(|(op, n)| holds(op, c, *n)).collect();
+        let is_value = tests.iter().any(|(_, n)| *n == c);
+        match groups.iter_mut().find(|(s, _)| *s == sig) {
+            Some((_, best)) => {
+                let best_is_value = tests.iter().any(|(_, n)| n == best);
+                if (is_value && !best_is_value) || (is_value == best_is_value && c > *best) {
+                    *best = c;
+                }
+            }
+            None => groups.push((sig, c)),
+        }
+    }
+    let mut out: Vec<u32> = groups.into_iter().map(|(_, c)| c).collect();
+    out.sort();
+    out
+}
+
 /// One source entry of config.yaml.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Archive {
@@ -606,21 +668,31 @@ fn staged_reader(ctx: &Ctx, c: &Copy) -> impl Fn(&str) -> Option<String> {
 /// the patch list of SPECS/91/systemd lives in systemd-patches.txt: two
 /// levels deep, enough for an include that includes one more.
 pub fn with_includes(spec: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
-    // a Source value names its file through %{name} (systemd's is
-    // `%{name}-patches.txt`); any other macro leaves the name undecided
+    let mut out = spec.to_string();
+    for (_, text) in included(spec, read) {
+        out.push('\n');
+        out.push_str(&text);
+    }
+    out
+}
+
+/// The files a spec pulls in with `%include %{SOURCEn}`, two levels deep, in
+/// the order they are included, each once: (file name, text). A Source value
+/// names its file through %{name} (systemd's is `%{name}-patches.txt`); any
+/// other macro leaves the name undecided and the include unread.
+pub fn included(spec: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let name = crate::specresolve::field(spec, "Name:").unwrap_or_default();
     let expand = |v: &str| -> Option<String> {
         let v = v.replace("%{name}", &name);
         (!name.is_empty() || !v.contains("%{name}")).then_some(())?;
         (!v.contains('%')).then_some(v)
     };
-    let mut out = spec.to_string();
-    let mut frontier = spec.to_string();
+    let mut got: Vec<(String, String)> = Vec::new();
+    let mut seen_text = spec.to_string();
+    let mut frontier = vec![spec.to_string()];
     for _ in 0..2 {
-        let mut next = String::new();
-        let sources: BTreeMap<String, String> = frontier
+        let sources: BTreeMap<String, String> = seen_text
             .lines()
-            .chain(out.lines())
             .filter_map(|l| {
                 let (tag, val) = l.split_once(':')?;
                 let n = tag.trim().strip_prefix("Source")?;
@@ -630,24 +702,31 @@ pub fn with_includes(spec: &str, read: &dyn Fn(&str) -> Option<String>) -> Strin
                 Some((n.to_string(), expand(val.trim().rsplit('/').next().unwrap_or(""))?))
             })
             .collect();
-        for l in frontier.lines() {
-            let Some(rest) = l.trim().strip_prefix("%include") else { continue };
-            let arg = rest.trim().trim_start_matches("%{SOURCE").trim_start_matches("%SOURCE").trim_end_matches('}');
-            if let Some(name) = sources.get(arg) {
-                if let Some(text) = read(name) {
-                    next.push_str(&text);
-                    next.push('\n');
+        let mut next = Vec::new();
+        for f in &frontier {
+            for l in f.lines() {
+                let Some(rest) = l.trim().strip_prefix("%include") else { continue };
+                let arg = rest.trim().trim_start_matches("%{SOURCE").trim_start_matches("%SOURCE").trim_end_matches('}');
+                let Some(n) = sources.get(arg) else { continue };
+                if got.iter().any(|(g, _)| g == n) {
+                    continue;
+                }
+                if let Some(text) = read(n) {
+                    got.push((n.clone(), text.clone()));
+                    next.push(text);
                 }
             }
         }
         if next.is_empty() {
             break;
         }
-        out.push('\n');
-        out.push_str(&next);
+        for x in &next {
+            seen_text.push('\n');
+            seen_text.push_str(x);
+        }
         frontier = next;
     }
-    out
+    got
 }
 
 /// The bare upstream clone for `url` under the cache, with `sha` present.
@@ -882,15 +961,22 @@ fn series(ctx: &mut Ctx, c: &Copy, package: &str, defines: &BTreeMap<String, Str
         let spec = specdir.join(format!("{package}.spec"));
         let mut fixed = Vec::new();
         let raw = fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
-        let mut text = raw.clone();
-        for s in crate::specswitch::switches(&raw) {
+        // the spec and what it includes, as one set: a switch the single-source
+        // kernel spec tests may be defined in an included preamble
+        let mut files: Vec<(String, String)> = vec![(format!("{package}.spec"), raw.clone())];
+        files.extend(included(&raw, &|n: &str| fs::read_to_string(specdir.join(n)).ok()));
+        let before = files.clone();
+        for (s, _) in crate::specswitch::switches_in(&files) {
             if let (crate::specswitch::Kind::Fixed(_), Some(v)) = (&s.kind, defines.get(&s.name)) {
-                text = crate::specswitch::set(&text, &s, v)?;
+                crate::specswitch::set_in(&mut files, &s.name, v)?;
                 fixed.push(s.name.clone());
             }
         }
-        if !fixed.is_empty() {
-            fs::write(&spec, &text).map_err(|e| format!("{}: {e}", spec.display()))?;
+        for ((n, text), (_, old)) in files.iter().zip(before.iter()) {
+            if text != old {
+                crate::safepath::check_name("an included file", n)?;
+                fs::write(specdir.join(n), text).map_err(|e| format!("{n}: {e}"))?;
+            }
         }
         let with = if defines.is_empty() {
             String::new()
@@ -899,8 +985,10 @@ fn series(ctx: &mut Ctx, c: &Copy, package: &str, defines: &BTreeMap<String, Str
             format!(" with {}", defines.iter().map(|(k, v)| format!("{k}={v}{}", set(k))).collect::<Vec<_>>().join(" "))
         };
         let mut common: Vec<OsString> = vec!["-D".into(), format!("_sourcedir {}", specdir.display()).into(), "-D".into(), "dist .ph5".into(), "-D".into(), "with_check 0".into()];
-        if let Some(s) = representative(&c.build_if) {
-            common.extend(["-D".into(), format!("photon_subrelease {s}").into()]);
+        if !defines.contains_key("photon_subrelease") {
+            if let Some(s) = representative(&c.build_if) {
+                common.extend(["-D".into(), format!("photon_subrelease {s}").into()]);
+            }
         }
         for (k, v) in defines {
             common.extend(["-D".into(), format!("{k} {v}").into()]);
@@ -1330,8 +1418,14 @@ fn packages_with_switches(repo: &Path, rev: &str) -> Result<Vec<String>, String>
         if file != format!("{pkg}.spec") {
             continue;
         }
-        let Ok(text) = git(repo, &["show", &format!("{rev}:{path}")]) else { continue };
-        if crate::specswitch::switches(&text).iter().any(|s| patches_behind(&text, &s.name)) {
+        let Ok(raw) = git(repo, &["show", &format!("{rev}:{path}")]) else { continue };
+        let mut files: Vec<(String, String)> = vec![(file.to_string(), raw.clone())];
+        files.extend(included(&raw, &|n: &str| {
+            crate::safepath::check_name("an included file", n).ok()?;
+            git(repo, &["show", &format!("{rev}:{dir}/{n}")]).ok()
+        }));
+        let text = files.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+        if crate::specswitch::switches_in(&files).iter().any(|(s, _)| patches_behind(&text, &s.name)) {
             v.insert(pkg.to_string());
         }
     }
@@ -1349,15 +1443,30 @@ pub struct SwitchRow {
 pub fn switch_rows(ctx: &mut Ctx, package: &str) -> Result<Vec<SwitchRow>, String> {
     let mut rows = Vec::new();
     for c in copies(ctx.repo, ctx.rev, package)? {
-        let spec = spec_text(ctx, &c, package).ok_or_else(|| format!("{}: unreadable", c.dir))?;
-        for s in crate::specswitch::switches(&spec) {
+        let raw = spec_text(ctx, &c, package).ok_or_else(|| format!("{}: unreadable", c.dir))?;
+        let read = staged_reader(ctx, &c);
+        let mut files: Vec<(String, String)> = vec![(format!("{package}.spec"), raw.clone())];
+        files.extend(included(&raw, &read));
+        let spec = files.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+        let points = subrelease_points(&spec, &c.build_if);
+        for (s, _) in crate::specswitch::switches_in(&files) {
             if !patches_behind(&spec, &s.name) {
                 continue;
             }
-            let mut d = BTreeMap::new();
-            d.insert(s.name.clone(), "1".to_string());
-            let result = series(ctx, &c, package, &d, None).unwrap_or_else(Verdict::Unknown);
-            rows.push(SwitchRow { copy: c.label(), switch: s.name.clone(), kind: s.describe(), result });
+            let runs: Vec<Option<u32>> = if points.is_empty() { vec![None] } else { points.iter().copied().map(Some).collect() };
+            for at in runs {
+                let mut d = BTreeMap::new();
+                d.insert(s.name.clone(), "1".to_string());
+                let copy = match at {
+                    Some(n) => {
+                        d.insert("photon_subrelease".to_string(), n.to_string());
+                        format!("`{}` at subrelease {n}", c.dir)
+                    }
+                    None => c.label(),
+                };
+                let result = series(ctx, &c, package, &d, None).unwrap_or_else(Verdict::Unknown);
+                rows.push(SwitchRow { copy, switch: s.name.clone(), kind: s.describe(), result });
+            }
         }
     }
     Ok(rows)
@@ -1653,6 +1762,15 @@ mod tests {
         assert!(matches!(upstream_verdict(1, 2, 3, "x"), Verdict::Absent(ref s) if s.contains("2 of 3")));
         assert!(matches!(upstream_verdict(0, 3, 3, "x"), Verdict::Absent(ref s) if s.contains("all 3") && s.contains("has none")));
         assert!(matches!(upstream_verdict(0, 2, 3, "x"), Verdict::Present(ref s) if s.contains("only 2 of 3")));
+    }
+
+    #[test]
+    fn one_point_per_outcome_of_the_specs_subrelease_tests() {
+        let single = "%if 0%{?photon_subrelease} <= 90\n%include %{SOURCE990}\n%else\n%include %{SOURCE991}\n%endif\n%if %{photon_subrelease} >= 92\nX\n%endif\n";
+        assert_eq!(subrelease_points(single, ""), vec![90, 91, 92]);
+        assert_eq!(subrelease_points(single, "%{photon_subrelease} >= 91"), vec![91, 92]);
+        assert_eq!(subrelease_points("Version: 1\n", ""), Vec::<u32>::new());
+        assert_eq!(subrelease_tests("%global build_if %{photon_subrelease} >= 91 && %{photon_subrelease} <= 92"), vec![(">=".to_string(), 91), ("<=".to_string(), 92)]);
     }
 
     #[test]
