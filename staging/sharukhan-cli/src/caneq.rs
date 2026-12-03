@@ -223,6 +223,8 @@ pub fn linux_entry(date: &str, author: &str, vr: &str) -> String {
   version cannot be tested by the conditional either: _isConditionTrue() runs
   eval() on the expanded text after lstrip(\"0\"), which is a NameError for a
   version string. Hence a 0/1 flag plus a separate value macro.
+- With canister_equivalent=1, undo the struct-mismatch annotations that describe
+  the published canister only; the equivalent one is built from this tree.
 "
     )
 }
@@ -233,8 +235,149 @@ pub fn esx_entry(date: &str, author: &str, vr: &str) -> String {
 - Accept the same canister_equivalent / fips_canister_override pair as
   linux.spec, so this flavour - the one the ISO actually boots - can link a
   locally built canister too. It never builds one; it only links.
+- With canister_equivalent=1, undo the struct-mismatch annotations that describe
+  the published canister only; the equivalent one is built from this tree.
 "
     )
+}
+
+/// One `CANISTER_MISMATCH` annotation a patch adds that holds only for the
+/// published canister: (file in the kernel tree, annotated line, original line).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaleMismatch {
+    pub file: String,
+    pub annotated: String,
+    pub original: String,
+}
+
+/// The annotations of `patch` that an equivalent canister contradicts.
+///
+/// A `CANISTER_MISMATCH(kernel, canister)` annotation tells the struct-matching
+/// plugin that a field differs between the kernel and the canister it links.
+/// Inside an `#ifdef FIPS_CANISTER` alternative the difference is made by the
+/// source itself (the canister is compiled with FIPS_CANISTER), so it holds for
+/// any canister built from this tree. Outside one it records how the published
+/// canister, built from older sources, differs - and an equivalent canister,
+/// built from this tree, does not differ: vmware's 0008 marks aead_request's
+/// internal_iv as u8 in the canister, which 0007 of the same tree makes u64.
+/// Each such added line is returned with the line it replaced.
+pub fn stale_mismatches(patch: &str) -> Result<Vec<StaleMismatch>, String> {
+    let mut out = Vec::new();
+    let mut file: Option<String> = None;
+    let mut in_hunk = false;
+    let mut stack: Vec<bool> = Vec::new();
+    let mut last_minus: Option<String> = None;
+    for l in patch.lines() {
+        if let Some(f) = l.strip_prefix("+++ ") {
+            file = (f != "/dev/null").then(|| f.trim_start_matches("b/").to_string());
+            in_hunk = false;
+            continue;
+        }
+        if l.starts_with("--- ") || l.starts_with("diff ") {
+            in_hunk = false;
+            continue;
+        }
+        if l.starts_with("@@ ") {
+            in_hunk = true;
+            stack.clear();
+            last_minus = None;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let (tag, body) = match l.chars().next() {
+            Some(c @ (' ' | '+' | '-')) => (c, &l[1..]),
+            _ => continue,
+        };
+        if tag == '-' {
+            last_minus = Some(body.to_string());
+            continue;
+        }
+        // the post-image: track #if nesting, true where FIPS_CANISTER decides
+        let d = body.trim_start();
+        if let Some(rest) = d.strip_prefix('#') {
+            let rest = rest.trim_start();
+            if rest.starts_with("if") {
+                stack.push(rest.contains("FIPS_CANISTER"));
+            } else if rest.starts_with("endif") {
+                stack.pop();
+            }
+        }
+        if tag == '+' && body.contains("CANISTER_MISMATCH(") && !d.starts_with('#') && !stack.iter().any(|x| *x) {
+            let file = file.clone().ok_or_else(|| format!("an annotation outside a file diff: {body}"))?;
+            let original = last_minus.take().ok_or_else(|| format!("{file}: the annotated line `{}` replaces no line", body.trim()))?;
+            out.push(StaleMismatch { file, annotated: body.to_string(), original });
+        } else if tag == ' ' {
+            last_minus = None;
+        }
+    }
+    Ok(out)
+}
+
+/// A command substitution that yields `s` exactly, written without a tab or a
+/// bare `%` (check_spec refuses a tab in a spec, rpm expands `%`): printf %b
+/// with backslashes doubled and tabs as \t, in single quotes.
+fn spec_quote(s: &str) -> String {
+    let esc = s.replace('\\', "\\\\").replace('\t', "\\t").replace('\'', "'\\''").replace('%', "%%");
+    format!("\"$(printf '%%b' '{esc}')\"")
+}
+
+/// The %prep lines that undo `m` in an equivalent build, each checked to
+/// match exactly one line before it is replaced.
+pub fn mismatch_prep(m: &[StaleMismatch], patch_name: &str) -> String {
+    let mut s = String::from("%if 0%{?canister_equivalent}\n");
+    s.push_str(&format!("# The canister linked here is built from this tree, so the {patch_name}\n"));
+    s.push_str("# annotations that describe the published canister do not hold for it.\n");
+    for x in m {
+        s.push_str(&format!(
+            "A={} B={} F={}\ntest \"$(grep -cxF -- \"$A\" \"$F\")\" = 1\nA=\"$A\" B=\"$B\" awk '$0 == ENVIRON[\"A\"] {{ $0 = ENVIRON[\"B\"] }} {{ print }}' \"$F\" > \"$F.equivalent\"\nmv \"$F.equivalent\" \"$F\"\n",
+            spec_quote(&x.annotated),
+            spec_quote(&x.original),
+            spec_quote(&x.file)
+        ));
+    }
+    s.push_str("%endif\n");
+    s
+}
+
+/// The spec with the undo of every stale annotation inserted after the
+/// %autopatch that applies the annotating patch. `tags` holds the Patch tags
+/// (the preamble), `read` gives a patch file by name. Unchanged when no
+/// listed patch adds a stale annotation.
+pub fn equivalent_mismatches(spec: &str, tags: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = spec.to_string();
+    for l in tags.lines() {
+        let Some((tag, val)) = l.split_once(':') else { continue };
+        let Some(num) = tag.trim().strip_prefix("Patch") else { continue };
+        let Ok(n) = num.parse::<u32>() else { continue };
+        let name = val.trim();
+        let Some(text) = read(name) else { continue };
+        if !text.contains("CANISTER_MISMATCH(") {
+            continue;
+        }
+        let stale = stale_mismatches(&text)?;
+        if stale.is_empty() {
+            continue;
+        }
+        let range = |l: &str| -> Option<(u32, u32)> {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if w.first() != Some(&"%autopatch") {
+                return None;
+            }
+            let get = |f: &str| w.iter().find_map(|x| x.strip_prefix(f)).and_then(|v| v.parse::<u32>().ok());
+            Some((get("-m")?, get("-M")?))
+        };
+        let hits: Vec<usize> = out.lines().enumerate().filter(|(_, l)| range(l).is_some_and(|(a, b)| a <= n && n <= b)).map(|(i, _)| i).collect();
+        let [at] = hits.as_slice() else {
+            return Err(format!("Patch{n} ({name}) adds an annotation an equivalent canister contradicts, and {} %autopatch line(s) apply it; expected one", hits.len()));
+        };
+        let block = mismatch_prep(&stale, name);
+        let mut lines: Vec<String> = out.lines().map(str::to_string).collect();
+        lines.insert(at + 1, block.trim_end().to_string());
+        out = lines.join("\n") + "\n";
+    }
+    Ok(out)
 }
 
 pub fn insert_changelog(text: &str, entry: &str) -> Result<String, String> {
@@ -427,6 +570,30 @@ pub fn regenerate(r: &Request, log: &mut dyn FnMut(&str)) -> Result<String, Stri
                 let c = insert_changelog(&read(&clog)?, &entry).map_err(|e| format!("{clog}: {e}"))?;
                 fs::write(tree.join(&clog), c).map_err(|e| format!("{clog}: {e}"))?;
             }
+            let kroot = tree.join(&kdir);
+            let find = |name: &str| -> Option<String> {
+                let mut hits = Vec::new();
+                let mut stack = vec![kroot.clone()];
+                while let Some(d) = stack.pop() {
+                    for e in fs::read_dir(&d).ok()?.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.file_name().is_some_and(|f| f == name) {
+                            hits.push(p);
+                        }
+                    }
+                }
+                let texts: Vec<String> = hits.iter().filter_map(|p| fs::read_to_string(p).ok()).collect();
+                (texts.len() == hits.len() && !texts.is_empty() && texts.iter().all(|x| x == &texts[0])).then(|| texts[0].clone())
+            };
+            let tags = read(&pre)?;
+            let s = read(&spec)?;
+            let s2 = equivalent_mismatches(&s, &format!("{tags}\n{s}"), &find).map_err(|e| format!("{spec}: {e}"))?;
+            if s2 != s {
+                fs::write(tree.join(&spec), &s2).map_err(|e| format!("{spec}: {e}"))?;
+                log(&format!("  {flavour}: an equivalent build undoes the annotations that describe the published canister only"));
+            }
             log(&format!("  the embedded patch takes {flavour} to {vr}"));
             edited.push(tree.join(&spec));
         }
@@ -513,6 +680,47 @@ mod tests {
 
     const CLOG_OLD: &str = "%changelog\n* Fri Oct 23 2026 A B <a@b> 6.12.113-6\n- Share the config\n* Fri Oct 23 2026 C D <c@d> 6.12.113-5\n- CVE fixes\n";
     const EMB: &str = "--- a/SPECS/92/linux/linux-6.12-changelog.inc\n+++ b/SPECS/92/linux/linux-6.12-changelog.inc\n@@ -1,4 +1,6 @@\n %changelog\n+* Wed Oct 28 2026 A B <a@b> 6.12.113-7\n+- Overridable canister\n * Fri Oct 23 2026 A B <a@b> 6.12.113-6\n - Share the config\n * Fri Oct 23 2026 C D <c@d> 6.12.113-5\n";
+
+    #[test]
+    fn only_an_annotation_outside_fips_canister_is_stale() {
+        let p = "--- a/include/crypto/aead.h\n+++ b/include/crypto/aead.h\n@@ -99,7 +100,7 @@ struct aead_request {\n \tstruct scatterlist *dst;\n \n-\tu64 internal_iv;\n+\tu64 internal_iv CANISTER_MISMATCH(\"u64\", \"u8\");\n \n \tvoid *__ctx[] CRYPTO_MINALIGN_ATTR;\n--- a/include/linux/swait.h\n+++ b/include/linux/swait.h\n@@ -41,7 +42,11 @@\n struct swait_queue_head {\n-\traw_spinlock_t\t\tlock;\n+#ifdef FIPS_CANISTER\n+\tunsigned char\t\tlock[sizeof(raw_spinlock_t)];\n+#else\n+\traw_spinlock_t\t\tlock CANISTER_MISMATCH(\"struct raw_spinlock_t\", \"unsigned char[4]\");\n+#endif\n \tstruct list_head\ttask_list;\n+#define X CANISTER_MISMATCH(a, b)\n";
+        let s = stale_mismatches(p).unwrap();
+        assert_eq!(s, vec![StaleMismatch { file: "include/crypto/aead.h".into(), annotated: "\tu64 internal_iv CANISTER_MISMATCH(\"u64\", \"u8\");".into(), original: "\tu64 internal_iv;".into() }]);
+    }
+
+    #[test]
+    fn the_undo_runs_after_the_autopatch_that_applies_the_annotation_and_only_then() {
+        let patch = "+++ b/include/crypto/aead.h\n@@ -1,1 +1,1 @@\n-\tu64 internal_iv;\n+\tu64 internal_iv CANISTER_MISMATCH(\"u64\", \"u8\");\n";
+        let read = |n: &str| (n == "0008-x.patch").then(|| patch.to_string());
+        let tags = "Patch10107: 0007-y.patch\nPatch10108: 0008-x.patch\n";
+        let spec = "%prep\n%autopatch -p1 -m10001 -M10004\n%autopatch -p1 -m10101 -M10118\n%build\n";
+        let out = equivalent_mismatches(spec, tags, &read).unwrap();
+        let l: Vec<&str> = out.lines().collect();
+        assert_eq!(l[2], "%autopatch -p1 -m10101 -M10118");
+        assert_eq!(l[3], "%if 0%{?canister_equivalent}");
+        assert!(out.contains("test \"$(grep -cxF -- \"$A\" \"$F\")\" = 1"), "{out}");
+        assert!(out.contains("A=\"$(printf '%%b' '\\tu64 internal_iv CANISTER_MISMATCH(\"u64\", \"u8\");')\" B=\"$(printf '%%b' '\\tu64 internal_iv;')\""), "{out}");
+        assert!(!out.contains('\t'), "no tab in the spec: {out}");
+        assert_eq!(equivalent_mismatches("%autopatch -p1 -m1 -M2\n", tags, &|_| None).unwrap(), "%autopatch -p1 -m1 -M2\n");
+        assert!(equivalent_mismatches("%autopatch -p1 -m1 -M2\n", tags, &read).unwrap_err().contains("0 %autopatch"));
+    }
+
+    #[test]
+    fn the_undo_replaces_exactly_the_annotated_line_and_refuses_anything_else() {
+        let d = crate::safepath::private_dir_in(&crate::safepath::test_base(), "mism").unwrap();
+        let m = vec![StaleMismatch { file: "a.h".into(), annotated: "\tu64 x CANISTER_MISMATCH(\"u64\", \"u8\"); /* 100% it's \\n */".into(), original: "\tu64 x;".into() }];
+        let block = mismatch_prep(&m, "0008-x.patch");
+        // what rpm hands the shell: %% back to %
+        let sh: String = block.lines().filter(|l| !l.starts_with('%') && !l.starts_with('#')).map(|l| l.replace("%%", "%") + "\n").collect();
+        assert!(!block.contains('\t'), "{block}");
+        fs::write(d.join("a.h"), "struct s {\n\tu64 x CANISTER_MISMATCH(\"u64\", \"u8\"); /* 100% it's \\n */\n};\n").unwrap();
+        let st = std::process::Command::new("sh").arg("-ec").arg(&sh).current_dir(&d).status().unwrap();
+        assert!(st.success());
+        assert_eq!(fs::read_to_string(d.join("a.h")).unwrap(), "struct s {\n\tu64 x;\n};\n");
+        // a second run finds no annotated line: the build stops
+        assert!(!std::process::Command::new("sh").arg("-ec").arg(&sh).current_dir(&d).status().unwrap().success());
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn the_patchs_own_entry_is_never_older_than_the_rebased_one_under_it() {
