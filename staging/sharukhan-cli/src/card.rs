@@ -79,6 +79,7 @@ mod tests {
             // and stays the default token.
             net: crate::net::NetSpec::default(),
             firmware: "efi".into(),
+            subrelease: None,
         }
     }
 

@@ -181,7 +181,7 @@ pub fn run(
             }
             i.to_path_buf()
         }
-        None => cfg.iso_dir(&p.iso_type, &p.poi, &p.canister).join("photon.iso"),
+        None => crate::build::IsoRequest::for_row(&p, cfg).dir(cfg).join("photon.iso"),
     };
     if iso.is_file() {
         // Both ISO types. This was `if p.iso_type == "minimal"`, inherited from

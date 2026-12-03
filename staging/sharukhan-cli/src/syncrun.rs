@@ -671,10 +671,17 @@ fn prepare(ctx: &Ctx) -> Result<Outcome, String> {
         git(&ctx.repo, &["update-ref", &format!("refs/heads/{branch}"), &new])?;
     }
     let cfg = crate::config::Config::load();
-    for (tree, branch) in [(cfg.build_common.as_str(), cfg.build_common.as_str()), (cfg.release.as_str(), cfg.release.as_str())] {
-        let dir = cfg.build_root.join(tree);
-        if let Err(e) = reset_build_tree(&dir, &cfg.variant_patches, &ctx.repo, branch) {
-            return Ok(Outcome::NeedsDecision(e));
+    // the mainline root, then each pinned subrelease's own root that exists
+    let roots: Vec<PathBuf> = std::iter::once(cfg.build_root.clone()).chain(cfg.subrelease_roots().into_iter().map(|(_, p)| p)).collect();
+    for root in &roots {
+        for (tree, branch) in [(cfg.build_common.as_str(), cfg.build_common.as_str()), (cfg.release.as_str(), cfg.release.as_str())] {
+            let dir = root.join(tree);
+            if root != &cfg.build_root && !dir.join(".git").exists() {
+                continue;
+            }
+            if let Err(e) = reset_build_tree(&dir, &cfg.variant_patches, &ctx.repo, branch) {
+                return Ok(Outcome::NeedsDecision(e));
+            }
         }
     }
     if !child(ctx, "PREPARE", &["variant-patches"])? {
@@ -2016,10 +2023,16 @@ pub fn cli(args: &[String]) -> Option<u8> {
                     return Err(format!("{} running; the build trees are in use", busy.join(", ")));
                 }
                 let mut done = Vec::new();
-                for (tree, branch) in [(cfg.build_common.as_str(), cfg.build_common.as_str()), (cfg.release.as_str(), cfg.release.as_str())] {
-                    let dir = cfg.build_root.join(tree);
-                    reset_build_tree(&dir, &cfg.variant_patches, &cfg.gate_repo, branch)?;
-                    done.push(format!("{} = {branch} {}", dir.display(), &git(&dir, &["rev-parse", "HEAD"])?[..12]));
+                let roots: Vec<PathBuf> = std::iter::once(cfg.build_root.clone()).chain(cfg.subrelease_roots().into_iter().map(|(_, p)| p)).collect();
+                for root in &roots {
+                    for (tree, branch) in [(cfg.build_common.as_str(), cfg.build_common.as_str()), (cfg.release.as_str(), cfg.release.as_str())] {
+                        let dir = root.join(tree);
+                        if root != &cfg.build_root && !dir.join(".git").exists() {
+                            continue;
+                        }
+                        reset_build_tree(&dir, &cfg.variant_patches, &cfg.gate_repo, branch)?;
+                        done.push(format!("{} = {branch} {}", dir.display(), &git(&dir, &["rev-parse", "HEAD"])?[..12]));
+                    }
                 }
                 Ok(format!("clean: {}; `sharukhan variant-patches` makes the patches against them", done.join(", ")))
             }

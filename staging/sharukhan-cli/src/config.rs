@@ -109,6 +109,12 @@ pub struct Config {
     /// whose media the rows are run against (see kbuild::apply).
     pub kernel: Option<KernelAxis>,
     pub systemd: Option<SystemdAxis>,
+    /// A build pinned to a photon-subrelease other than the tree's own (a
+    /// matrix row's `subrelease` column, `build-iso --subrelease`). Set only
+    /// through `for_subrelease`, which also moves the build root: a spec that
+    /// branches on photon_subrelease builds other content under the same NEVR,
+    /// so a pinned build must never share a stage with the mainline one.
+    pub subrelease: Option<u32>,
     /// `--baseline`: the release as upstream has it, without any PR; the
     /// gate's stage it is seeded from.
     pub baseline: Option<std::path::PathBuf>,
@@ -354,6 +360,7 @@ impl Config {
             staged_rows: s_or(get, "MC_STAGED_ROWS", "k11").split([' ', ',']).filter(|r| !r.is_empty()).map(str::to_string).collect(),
             kernel: None,
             systemd: None,
+            subrelease: None,
             baseline: None,
 
             guest_vcpus: n_or(get, "GUEST_VCPUS", 2),
@@ -486,6 +493,49 @@ impl Config {
     /// type, installer version, canister. Rows that need a locally built
     /// canister must not silently reuse the prebuilt ISO - that is how an axis
     /// ends up never exercised.
+    /// The configuration of a build pinned to subrelease `n`: its own build
+    /// root `work/sr<n>-root` (trees, stage, kernel store), the same ISO cache
+    /// (the ISO's directory carries `-sr<n>`, see IsoRequest::dir), the same
+    /// variant patches (text over SPECS/, valid for any subrelease). None is
+    /// this configuration unchanged.
+    pub fn for_subrelease(&self, n: Option<u32>) -> Config {
+        let Some(n) = n else { return self.clone() };
+        if self.subrelease == Some(n) {
+            return self.clone();
+        }
+        let mut c = self.clone();
+        let root = self.work.join(format!("sr{n}-root"));
+        c.build_root = root.clone();
+        c.photon_tree = root.join(&self.release);
+        c.subrelease = Some(n);
+        c
+    }
+
+    /// The build roots of pinned subreleases that exist (`work/sr<n>-root`),
+    /// by subrelease: PREPARE resets their trees with the mainline ones.
+    pub fn subrelease_roots(&self) -> Vec<(u32, PathBuf)> {
+        let mut v: Vec<(u32, PathBuf)> = std::fs::read_dir(&self.work)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        let n = name.strip_prefix("sr")?.strip_suffix("-root")?;
+                        (n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit()) && e.path().is_dir()).then(|| (n.parse().ok(), e.path()))
+                    })
+                    .filter_map(|(n, p)| Some((n?, p)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// The subrelease a build of this configuration builds for: the pin, else
+    /// the tree's own build-config.json.
+    pub fn build_subrelease(&self) -> Option<u32> {
+        self.subrelease.or_else(|| crate::specresolve::tree_subrelease(&self.photon_tree))
+    }
+
     pub fn iso_dir(&self, iso_type: &str, poi: &str, canister: &str) -> PathBuf {
         self.iso_cache
             .join(format!("{iso_type}-poi{poi}-{canister}"))

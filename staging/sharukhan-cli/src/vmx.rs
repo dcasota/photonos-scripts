@@ -345,6 +345,7 @@ mod tests {
             canister: "prebuilt".into(),
             net: crate::net::NetSpec::from_str(net).unwrap(),
             firmware: "efi".into(),
+            subrelease: None,
         }
     }
 

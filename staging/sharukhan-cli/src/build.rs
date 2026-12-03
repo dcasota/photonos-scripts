@@ -45,9 +45,27 @@ pub struct IsoRequest {
     /// kernel, so it names its own cache slot and goes through the cascade,
     /// the only path that applies kernel-config injections.
     pub hyperv: Vec<String>,
+    /// A photon-subrelease other than the tree's own (a matrix row's
+    /// `subrelease` column): built in its own root, cached as `-sr<n>`.
+    pub subrelease: Option<u32>,
 }
 
 impl IsoRequest {
+    /// The ISO a matrix row is served by, under the run's kernel and systemd
+    /// profiles.
+    pub fn for_row(p: &crate::matrix::Permutation, cfg: &Config) -> IsoRequest {
+        IsoRequest {
+            iso_type: p.iso_type.clone(),
+            poi: p.poi.clone(),
+            canister: p.canister.clone(),
+            kernel: cfg.kernel.as_ref().map(|k| k.name.clone()),
+            systemd: cfg.systemd.as_ref().map(|s| s.name.clone()),
+            compose_only: false,
+            hyperv: Vec::new(),
+            subrelease: p.subrelease,
+        }
+    }
+
     /// runPh5's IMG_NAME. `minimal` is the matrix's word, `minimal-iso` is the
     /// build target's.
     pub fn img(&self) -> Result<&'static str, String> {
@@ -65,8 +83,12 @@ impl IsoRequest {
             Some(k) => format!("{base}-k{k}"),
             None => base,
         };
-        match &self.systemd {
+        let base = match &self.systemd {
             Some(s) => format!("{base}-s{s}"),
+            None => base,
+        };
+        match self.subrelease {
+            Some(n) => format!("{base}-sr{n}"),
             None => base,
         }
     }
@@ -84,13 +106,15 @@ impl IsoRequest {
     /// The cache directory of this request's ISO.
     pub fn dir(&self, cfg: &Config) -> PathBuf {
         let d = cfg.iso_dir(&self.iso_type, &self.poi, &self.canister);
-        match self.hyperv_suffix() {
-            s if s.is_empty() => d,
-            s => {
-                let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                d.with_file_name(format!("{name}{s}"))
-            }
+        // the subrelease is part of the directory NAME, not a subdirectory:
+        // the ISO store names a stored ISO by its directory's last component,
+        // and the same commit's mainline ISO has the same file name
+        let s = format!("{}{}", self.hyperv_suffix(), self.subrelease.map(|n| format!("-sr{n}")).unwrap_or_default());
+        if s.is_empty() {
+            return d;
         }
+        let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        d.with_file_name(format!("{name}{s}"))
     }
 
     /// The flags that name this request on the command line.
@@ -170,6 +194,8 @@ pub fn plan(
     force: bool,
     allow_build: bool,
 ) -> Result<Plan, String> {
+    let pinned = subrelease_cfg(cfg, req)?;
+    let cfg = &pinned;
     if let Some(s) = &req.systemd {
         let (sc, _, _) = crate::sdver::context(cfg, s, req.kernel.as_deref())?;
         return plan_in(&sc, req, force, allow_build, None);
@@ -404,6 +430,22 @@ pub const INPUTS_FILE: &str = "inputs.txt";
 /// or once a PR branch was rebased, `plan` went on reporting ISOs built from
 /// the old base as cached, and a gate run on them would have passed on media
 /// that predates the code under test.
+/// The configuration a request builds under: its subrelease's own root when
+/// it is pinned. A pin with a kernel or systemd profile is refused: those
+/// build in their own trees, and a pinned subrelease of them is a combination
+/// nothing tests.
+pub fn subrelease_cfg(cfg: &Config, req: &IsoRequest) -> Result<Config, String> {
+    if req.subrelease.is_some() && (req.kernel.is_some() || req.systemd.is_some()) {
+        return Err("a pinned subrelease cannot be combined with a kernel or systemd profile".into());
+    }
+    if let (Some(a), Some(b)) = (cfg.subrelease, req.subrelease) {
+        if a != b {
+            return Err(format!("the configuration is pinned to subrelease {a}, the request to {b}"));
+        }
+    }
+    Ok(cfg.for_subrelease(req.subrelease))
+}
+
 pub fn build_inputs(
     cfg: &Config,
     req: &IsoRequest,
@@ -440,6 +482,9 @@ pub fn build_inputs(
     }
     if cfg.baseline.is_some() {
         out.push_str("baseline the release and common trees without any PR\n");
+    }
+    if let Some(n) = req.subrelease {
+        out.push_str(&format!("subrelease {n} (pinned; built in {})\n", cfg.build_root.display()));
     }
     if let Some(s) = &cfg.systemd {
         // the port branch's commit is already the release-base line
@@ -516,6 +561,11 @@ pub fn resolve(
     allow_build: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<PathBuf, String> {
+    let pinned = subrelease_cfg(cfg, req)?;
+    let cfg = &pinned;
+    if let Some(n) = req.subrelease {
+        log(&format!("subrelease {n}: build root {}", cfg.build_root.display()));
+    }
     if let Some(s) = &req.systemd {
         let (sc, p, source) = crate::sdver::context(cfg, s, req.kernel.as_deref())?;
         log(&format!("systemd profile {}: {source} (branch {})", p.systemd, p.branch));
@@ -743,7 +793,7 @@ and none is built for {nevr}: phase A has to build it first. Run without --compo
             (!nevr.is_empty()).then(|| nevr.clone()),
             &req.poi,
             &cfg.variant_patches.to_string_lossy(),
-            None,
+            cfg.subrelease,
             kb,
         )?;
         spec.poi_image = Some(composer.tag.clone());
@@ -980,7 +1030,7 @@ pub fn equivalent_kernel_nevr(cfg: &Config, patch: &Path) -> Result<String, Stri
 }
 
 fn kernel_nevr_layered(cfg: &Config, patch: &Path, with_embedded: bool) -> Result<String, String> {
-    let sub = crate::specresolve::tree_subrelease(&cfg.photon_tree);
+    let sub = cfg.build_subrelease();
     let dist = crate::specresolve::tree_dist_tag(&cfg.photon_tree)
         .ok_or_else(|| format!("{}/build-config.json has no photon-dist-tag", cfg.photon_tree.display()))?;
     // Under git, apply the patches to a temporary index and read the spec as
@@ -1671,7 +1721,7 @@ mod sd_tests {
 
     #[test]
     fn a_systemd_request_names_its_cache_slot_and_flags() {
-        let r = IsoRequest { iso_type: "full".into(), poi: "latest".into(), canister: "prebuilt".into(), kernel: None, systemd: Some("262.2".into()), compose_only: false, hyperv: Vec::new() };
+        let r = IsoRequest { iso_type: "full".into(), poi: "latest".into(), canister: "prebuilt".into(), kernel: None, systemd: Some("262.2".into()), compose_only: false, hyperv: Vec::new(), subrelease: None };
         assert_eq!(r.key(), "full-poilatest-prebuilt-s262.2");
         assert_eq!(r.flags(), "--iso-type full --poi latest --canister prebuilt --systemd 262.2");
     }
@@ -1814,8 +1864,38 @@ mod tests {
         (c, root)
     }
 
+    #[test]
+    fn a_pinned_row_is_served_by_its_own_iso() {
+        let cfg = Config::load();
+        let m = crate::matrix::parse("k01 minimal 2.8 no ext4 ks none - pass prebuilt\nr01 minimal 2.8 no ext4 ks none - pass prebuilt - - 91\n", "t").unwrap();
+        let (a, b) = (IsoRequest::for_row(&m[0], &cfg).dir(&cfg), IsoRequest::for_row(&m[1], &cfg).dir(&cfg));
+        assert_ne!(a, b);
+        assert!(b.to_string_lossy().ends_with("minimal-poi2.8-prebuilt-sr91"), "{}", b.display());
+    }
+
+    #[test]
+    fn a_pinned_request_has_its_own_cache_directory_and_build_root() {
+        let cfg = Config::load();
+        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None };
+        let sr = IsoRequest { subrelease: Some(91), ..mainline.clone() };
+        assert_eq!(sr.key(), format!("{}-sr91", mainline.key()));
+        assert_eq!(sr.dir(&cfg).parent(), mainline.dir(&cfg).parent(), "same cache, its own directory name");
+        assert_eq!(sr.dir(&cfg).file_name().unwrap().to_string_lossy(), format!("{}-sr91", mainline.dir(&cfg).file_name().unwrap().to_string_lossy()));
+        let c = subrelease_cfg(&cfg, &sr).unwrap();
+        assert_eq!(c.build_root, cfg.work.join("sr91-root"));
+        assert_eq!(c.photon_tree, cfg.work.join("sr91-root").join(&cfg.release));
+        assert_eq!(c.subrelease, Some(91));
+        assert_eq!(c.build_subrelease(), Some(91));
+        assert_eq!(subrelease_cfg(&cfg, &mainline).unwrap().build_root, cfg.build_root, "mainline is unchanged");
+        assert!(subrelease_cfg(&cfg, &IsoRequest { kernel: Some("6.12".into()), ..sr.clone() }).is_err());
+        match subrelease_cfg(&c, &IsoRequest { subrelease: Some(90), ..sr.clone() }) {
+            Err(e) => assert!(e.contains("pinned to subrelease 91"), "{e}"),
+            Ok(_) => panic!("a 91 configuration accepted a request for 90"),
+        }
+    }
+
     fn plan_req() -> IsoRequest {
-        IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new() }
+        IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None }
     }
 
     /// `run --dry-run --allow-build` once built an ISO: it called `resolve`,
@@ -1901,6 +1981,7 @@ mod tests {
             systemd: None,
             compose_only: false,
             hyperv: Vec::new(),
+            subrelease: None,
         };
         assert_eq!(r("minimal").img().unwrap(), "minimal-iso");
         assert_eq!(r("full").img().unwrap(), "iso");
@@ -2228,6 +2309,7 @@ mod tests {
             systemd: None,
             compose_only: false,
             hyperv: Vec::new(),
+            subrelease: None,
         };
         let b = IsoRequest {
             iso_type: "full".into(),
@@ -2237,6 +2319,7 @@ mod tests {
             systemd: None,
             compose_only: false,
             hyperv: Vec::new(),
+            subrelease: None,
         };
         assert_eq!(a.key(), "full-poi2.8-prebuilt");
         assert_ne!(a.key(), b.key());
@@ -2255,6 +2338,7 @@ mod tests {
             systemd: None,
             compose_only: false,
             hyperv: Vec::new(),
+            subrelease: None,
         };
         let azure = IsoRequest { hyperv: vec!["linux".into()], ..stock.clone() };
         let both = IsoRequest { hyperv: vec!["linux".into(), "linux-esx".into()], ..stock.clone() };
@@ -2579,7 +2663,7 @@ pub fn spec_canister_pin(cfg: &Config) -> Option<String> {
     // Without a subrelease the single-source spec keeps both kernels' includes
     // and the first pin - the 6.1 kernel's - would win. No answer beats the
     // wrong kernel's canister.
-    let subrelease = crate::specresolve::tree_subrelease(&cfg.photon_tree)?;
+    let subrelease = cfg.build_subrelease()?;
     let dir = cfg.photon_tree.join(crate::specresolve::kernel_dir(&cfg.photon_tree, Some(subrelease)).ok()?);
     let text = crate::specresolve::resolve(
         &crate::specresolve::dir_reader(&dir),

@@ -45,6 +45,14 @@
 #               left a BIOS VM with no bootable disk (dcasota/photon #90, #91).
 #               Not a build-time axis: the same ISO serves both firmwares, so
 #               the two b-rows cost two installs and no ISO build.
+#   subrelease  BUILD-TIME axis: mainline | a two-digit photon-subrelease such as 91
+#               (absent or "-" = mainline, the release tree's own subrelease,
+#               which is what every row before the r-block has always built).
+#               A pinned row's ISO is built in its own root, work/sr<n>-root,
+#               never in the mainline stage: a spec that branches on
+#               photon_subrelease builds other content under the same NEVR. It
+#               is cached as <iso>-sr<n>, and each distinct pin is a full build.
+#               Rows using it need "-" in net and firmware.
 #   doc         the verdict ISO-PERMUTATION-MATRIX.md records (pre-PR)
 #   expect      what mission control expects WITH all PRs applied
 #
@@ -274,3 +282,13 @@ s03      minimal   latest  no    ext4   ks    fips        untested   pass    pre
 # b-block: legacy-BIOS firmware, kickstart without bootmode (the installer decides)
 b01      minimal   2.8     no    ext4   ks    none        works      pass    prebuilt    v4-dhcp-untag    bios
 b02      minimal   latest  no    ext4   ks    none        fails      pass    prebuilt    v4-dhcp-untag    bios
+
+# Subrelease axis. The same kickstart installs as k01, k09 and c03, from media
+# built at photon-subrelease 91 instead of the tree's own: the SPECS/91/*
+# package copies (systemd 257.13, shadow 4.13, openssh 91) and every
+# photon_subrelease branch of the others. On 5.0 the kernel is the same spec as
+# at 92 (SPECS/92/linux builds from 91), so r03 builds an equivalent canister
+# for the subrelease-91 kernel package set.
+r01      minimal   2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    91
+r02      full      2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    91
+r03      minimal   2.8     no    ext4   ks    fips        untested   pass    equivalent  -    -    91

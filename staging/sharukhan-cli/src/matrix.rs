@@ -42,9 +42,24 @@ pub struct Permutation {
     /// 2.9 defaulted x86_64 to `efi` and left a BIOS VM with no bootable disk
     /// (dcasota/photon #90, #91). Not a build-time axis: one ISO serves both.
     pub firmware: String,
+    /// BUILD-TIME axis: the photon-subrelease the row's ISO is built for. None
+    /// (`-` or `mainline`, the default) is the release tree's own; a number
+    /// builds the ISO in that subrelease's own root (Config::for_subrelease).
+    pub subrelease: Option<u32>,
 }
 
 /// The firmware column: `efi`, `bios`, or absent/`-` for the default.
+/// The subrelease column: `-` or `mainline` is the tree's own, else a
+/// two-digit photon-subrelease. Anything else fails the load: a typo must not
+/// quietly test the mainline ISO under a row that claims another subrelease.
+pub fn parse_subrelease(tok: &str) -> Result<Option<u32>, String> {
+    match tok {
+        "-" | "mainline" => Ok(None),
+        t if t.len() == 2 && t.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(t.parse().map_err(|_| format!("subrelease '{t}'"))?)),
+        other => Err(format!("unknown subrelease '{other}' (mainline | a two-digit subrelease such as 91)")),
+    }
+}
+
 pub fn parse_firmware(tok: &str) -> Result<String, String> {
     match tok {
         "-" | "efi" => Ok("efi".into()),
@@ -76,7 +91,10 @@ impl Permutation {
     /// The network code is byte-identical across the poi axis, so crossing the
     /// two would re-test the same file at the price of a second ISO.
     pub fn iso_key(&self) -> String {
-        format!("{}/{}/{}", self.iso_type, self.poi, self.canister)
+        match self.subrelease {
+            Some(n) => format!("{}/{}/{}/sr{n}", self.iso_type, self.poi, self.canister),
+            None => format!("{}/{}/{}", self.iso_type, self.poi, self.canister),
+        }
     }
 
     /// The canister column carries the canister mode and any BUILD VARIANTS
@@ -241,6 +259,8 @@ pub fn parse(text: &str, source: &str) -> Result<Vec<Permutation>, String> {
                 .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
             firmware: parse_firmware(f.get(11).copied().unwrap_or("efi"))
                 .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
+            subrelease: parse_subrelease(f.get(12).copied().unwrap_or("-"))
+                .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
         });
     }
     if out.is_empty() {
@@ -279,6 +299,28 @@ pub fn select(all: &[Permutation], only: Option<&str>) -> Result<Vec<Permutation
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_subrelease_column_is_a_build_time_axis_and_typos_fail_the_load() {
+        let m = parse("a01 minimal 2.8 no ext4 ks none - pass prebuilt\nr01 minimal 2.8 no ext4 ks none - pass prebuilt - - 91\nr02 minimal 2.8 no ext4 ks none - pass prebuilt - - mainline\n", "t").unwrap();
+        assert_eq!(m[0].subrelease, None);
+        assert_eq!(m[1].subrelease, Some(91));
+        assert_eq!(m[2].subrelease, None);
+        assert_eq!(m[0].iso_key(), "minimal/2.8/prebuilt");
+        assert_eq!(m[1].iso_key(), "minimal/2.8/prebuilt/sr91", "another ISO than the mainline one");
+        for bad in ["9", "091", "sr91", "x1"] {
+            let e = parse(&format!("r09 minimal 2.8 no ext4 ks none - pass prebuilt - - {bad}\n"), "t").unwrap_err();
+            assert!(e.contains("r09") && e.contains("subrelease"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_matrix_pins_its_r_rows_to_91_and_nothing_else() {
+        let m = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let pinned: Vec<&str> = m.iter().filter(|p| p.subrelease.is_some()).map(|p| p.id.as_str()).collect();
+        assert_eq!(pinned, vec!["r01", "r02", "r03"]);
+        assert!(m.iter().filter(|p| p.subrelease.is_some()).all(|p| p.subrelease == Some(91)));
+    }
+
     fn row_with(canister: &str, net: &str) -> Permutation {
         Permutation {
             id: "x".into(),
@@ -293,6 +335,7 @@ mod tests {
             canister: canister.into(),
             net: NetSpec::from_str(net).unwrap(),
             firmware: "efi".into(),
+            subrelease: None,
         }
     }
 
