@@ -1002,6 +1002,7 @@ fn world(tag: &str) -> World {
         canister: "prebuilt".into(),
         net: crate::net::NetSpec::from_str(crate::net::DEFAULT).unwrap(),
         firmware: "efi".into(),
+        subrelease: None,
     };
     World { dir, cfg, perm }
 }

@@ -79,7 +79,7 @@ fn build_kickstart(cfg: &Config, p: &Permutation, secrets: Secrets) -> Result<St
 
     // a STIG row lists what the installer on its media would request
     let stig_packages = if p.variant == "stigpkgs" || p.stig == "yes" {
-        let iso = cfg.iso_dir(&p.iso_type, &p.poi, &p.canister).join("photon.iso");
+        let iso = crate::build::IsoRequest::for_row(&p, cfg).dir(cfg).join("photon.iso");
         Some(crate::oracle::installer_stig_set(&iso).map_err(|e| format!("{}: KS_STIG_PACKAGES from {}: {e}", p.id, iso.display()))?)
     } else {
         None
@@ -143,15 +143,7 @@ pub fn cmd_create_vm(
         Some(i) => PathBuf::from(i),
         None => build::resolve(
             cfg,
-            &build::IsoRequest {
-                iso_type: p.iso_type.clone(),
-                poi: p.poi.clone(),
-                canister: p.canister.clone(),
-                kernel: cfg.kernel.as_ref().map(|k| k.name.clone()),
-                systemd: cfg.systemd.as_ref().map(|s| s.name.clone()),
-                compose_only: false,
-                hyperv: Vec::new(),
-            },
+            &build::IsoRequest::for_row(&p, cfg),
             false,
             allow_build,
             &mut logger(),
@@ -227,7 +219,7 @@ pub fn cmd_verify(
             // the medium verify read: the one given, or the row's cache entry
             let media = match iso {
                 Some(i) => std::path::PathBuf::from(i),
-                None => cfg.iso_dir(&p.iso_type, &p.poi, &p.canister).join("photon.iso"),
+                None => crate::build::IsoRequest::for_row(&p, cfg).dir(cfg).join("photon.iso"),
             };
             let r = crate::reuse::record(cfg, &p, &media, &stamp, &v.checks.path)?;
             println!("reuse:    {}", r.display());
@@ -275,6 +267,7 @@ pub fn cmd_build_iso(
     compose_only: bool,
     wait_idle: u64,
     hyperv: Vec<String>,
+    subrelease: Option<u32>,
 ) -> Result<(), String> {
     let req = build::IsoRequest {
         iso_type: iso_type.to_string(),
@@ -284,6 +277,7 @@ pub fn cmd_build_iso(
         systemd: systemd.map(|s| s.trim_start_matches('v').to_string()),
         compose_only,
         hyperv,
+        subrelease,
     };
     // A cache hit starts nothing, so only an actual build waits for others.
     if let build::Plan::Build(_) = build::plan(cfg, &req, force, allow_build)? {

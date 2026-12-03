@@ -356,10 +356,9 @@ fn group_rows(cfg: &Config, rows: &[Permutation]) -> Vec<Group> {
             g.rows.push(p.clone());
             continue;
         }
-        let dir = format!("{}-poi{}-{}", p.iso_type, p.poi, p.canister);
         out.push(Group {
             key,
-            iso: cfg.iso_cache.join(dir).join("photon.iso"),
+            iso: build::IsoRequest::for_row(p, cfg).dir(cfg).join("photon.iso"),
             rows: vec![p.clone()],
             refused: None,
             gate: None,
@@ -531,15 +530,7 @@ fn prepare_media(
         {
             // With --allow-build this is where the hours go; without it, the
             // refusal names the exact command that would do it.
-            let req = build::IsoRequest {
-                iso_type: g.rows[0].iso_type.clone(),
-                poi: g.rows[0].poi.clone(),
-                canister: g.rows[0].canister.clone(),
-                kernel: cfg.kernel.as_ref().map(|k| k.name.clone()),
-                systemd: cfg.systemd.as_ref().map(|s| s.name.clone()),
-                compose_only: false,
-                hyperv: Vec::new(),
-            };
+            let req = build::IsoRequest::for_row(&g.rows[0], cfg);
             // A dry run only asks what resolve WOULD do. Calling resolve here
             // with --allow-build is how a dry run once purged stage/RPMS and
             // started an ISO build (2026-09-26).
@@ -626,7 +617,7 @@ fn prepare_media(
         match media::gate(
             &g.iso,
             &patch,
-            &cfg.photon_tree,
+            &cfg.for_subrelease(g.rows[0].subrelease).photon_tree,
             cfg.kernel.as_ref().map(|k| k.installer_release_bump).unwrap_or(0),
         ) {
             Ok(gate) => {

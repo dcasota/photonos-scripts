@@ -203,7 +203,9 @@ OPTIONS:
     --pkg-force-unverified  run the lifecycle although verify failed checks
     --purge             delete old stashes as well (teardown)
     --release <r>       4.0 | 5.0 | 6.0 (build); default 5.0
-    --subrelease <s>    mainline | 90 | 91 (build); default mainline
+    --subrelease <s>    mainline | 90 | 91 (build, build-iso); default mainline.
+                        build-iso builds a pinned ISO in its own root
+                        (work/sr<n>-root), cached as <iso>-sr<n>
     --img <t>           iso | minimal-iso | basic-iso | rt-iso (build)
     --out <dir>         where the finished ISO is delivered (build)
     --iso-type <t>      minimal | full (build-iso)
@@ -891,6 +893,7 @@ fn main() -> ExitCode {
                 args.compose_only,
                 args.wait_idle,
                 hyperv,
+                matrix::parse_subrelease(args.subrelease.as_deref().unwrap_or("-"))?,
             )
         }),
         "build" => cmd_build(&args, &cfg),
@@ -946,7 +949,7 @@ fn cmd_pkg_lifecycle(
         .ok_or_else(|| format!("no permutation {id}"))?;
     let iso = match iso {
         Some(i) => std::path::PathBuf::from(i),
-        None => cfg.iso_dir(&p.iso_type, &p.poi, &p.canister).join("photon.iso"),
+        None => crate::build::IsoRequest::for_row(&p, cfg).dir(cfg).join("photon.iso"),
     };
     let iso = std::fs::canonicalize(&iso).map_err(|e| format!("{}: {e}", iso.display()))?;
     let out = pkglife::segments::run(cfg, id, &iso, o, segments.unwrap_or(10), &mut |l| {
@@ -1476,6 +1479,7 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
             systemd: cfg.systemd.as_ref().map(|s| s.name.clone()),
             compose_only: false,
             hyperv: Vec::new(),
+            subrelease: parts.get(3).and_then(|s| s.strip_prefix("sr")).map(|n| n.parse::<u32>().map_err(|_| format!("ISO key {k}: subrelease '{n}'"))).transpose()?,
         };
         // The same decision `run` takes: present AND built from today's inputs.
         let stale = match build::plan(cfg, &req, false, true) {
@@ -1486,11 +1490,9 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
             Ok(build::Plan::Build(_)) => None,
             Err(why) => Some(format!("cannot be built here: {why}")),
         };
-        let have = cfg
-            .iso_cache
-            .join(format!("{t}-poi{p}-{c}"))
-            .join("photon.iso")
-            .exists();
+        // the request's own directory: a pinned subrelease's ISO is another
+        // file than the mainline one of the same type, variant and canister
+        let have = req.dir(cfg).join("photon.iso").exists();
         // "must be built" is an invitation to spend hours, so it must not be
         // printed for an ISO no row on this host can use: every row behind
         // full/2.8/fips0-aarch64 is unrunnable on x86_64, and building it would
