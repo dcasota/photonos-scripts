@@ -592,6 +592,88 @@ pub fn composer_stig_set(image: &str) -> Result<Vec<String>, String> {
         .ok_or_else(|| format!("{image}: photon_installer/stigenable.py has no KS_STIG_PACKAGES list"))
 }
 
+/// The packages the composer's ISO builder installs for the boot media itself,
+/// apart from the package lists (photon-os-installer 2.8's createIsolinux
+/// installs photon-iso-config and, on x86_64, syslinux into a temporary root).
+/// They come from the stage or the remote repository; a fresh stage pinned to
+/// a subrelease has neither, so they are pre-build roots.
+pub fn composer_boot_packages(image: &str, arch: &str) -> Result<Vec<String>, String> {
+    let py = in_image(
+        image,
+        "cat \"$(python3 -c 'import photon_installer, os; print(os.path.dirname(photon_installer.__file__))')/isoBuilder.py\"",
+        &[],
+    )?;
+    parse_boot_packages(&py, arch).map_err(|e| format!("{image}: photon_installer/isoBuilder.py: {e}"))
+}
+
+/// Of an isoBuilder.py, the literal packages of every method that runs a
+/// `tdnf install` of a local `pkg_list`: `pkg_list = ["a", ...]` and
+/// `pkg_list.append("b")`, an append under `if self.arch == "<a>":` only for
+/// that arch. `downloadPkgs` installs `self.pkg_list`, the package lists,
+/// which the pre-build reads itself. An install of anything else is refused:
+/// a list this cannot read must not pass as empty.
+pub fn parse_boot_packages(py: &str, arch: &str) -> Result<Vec<String>, String> {
+    let quoted = |s: &str| -> Vec<String> {
+        s.split(['"', '\''])
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, x)| x.to_string())
+            .filter(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b)))
+            .collect()
+    };
+    let mut out: Vec<String> = Vec::new();
+    // methods: from one `    def ` to the next
+    let lines: Vec<&str> = py.lines().collect();
+    let starts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("    def ")).map(|(i, _)| i).collect();
+    for (k, &s) in starts.iter().enumerate() {
+        let e = starts.get(k + 1).copied().unwrap_or(lines.len());
+        let body = &lines[s..e];
+        let installs = body.iter().any(|l| l.contains("self.tdnf.run(")) && body.iter().any(|l| l.contains("\"install\""));
+        if !installs {
+            continue;
+        }
+        let name = lines[s].trim().trim_start_matches("def ").split('(').next().unwrap_or("");
+        let uses_local = body.iter().map(|l| l.replace("self.pkg_list", "")).any(|l| l.contains("+ pkg_list") || l.contains("pkg_list,") || l.contains("pkg_list]"));
+        let uses_self = body.iter().any(|l| l.contains("self.pkg_list"));
+        if !uses_local {
+            if uses_self {
+                continue;
+            }
+            return Err(format!("{name} runs a tdnf install of packages this cannot read"));
+        }
+        let mut cond: Option<(usize, bool)> = None; // (indent of the if, holds)
+        let mut found = false;
+        for l in body {
+            let ind = l.len() - l.trim_start().len();
+            if let Some((ci, _)) = cond {
+                if !l.trim().is_empty() && ind <= ci {
+                    cond = None;
+                }
+            }
+            let t = l.trim();
+            if t.starts_with("if self.arch") {
+                cond = Some((ind, quoted(t).iter().any(|a| a == arch)));
+                continue;
+            }
+            let take = cond.map_or(true, |(_, ok)| ok);
+            if t.starts_with("pkg_list = [") || t.starts_with("pkg_list.append(") {
+                found = true;
+                if take {
+                    for p in quoted(t) {
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return Err(format!("{name} installs a pkg_list with no literal packages"));
+        }
+    }
+    Ok(out)
+}
+
 pub fn point_build_config(common_tree: &Path, tag: &str) -> Result<Option<String>, String> {
     let cfg_path = common_tree.join("build-config.json");
     let text = fs::read_to_string(&cfg_path).map_err(|e| format!("{}: {e}", cfg_path.display()))?;
@@ -621,6 +703,18 @@ pub fn point_build_config(common_tree: &Path, tag: &str) -> Result<Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ISOB_28: &str = "class IsoBuilder(object):\n    def downloadPkgs(self):\n        retval = self.tdnf.run(\n            [\"install\"] + self.pkg_list,\n        )\n\n    def createIsolinux(self):\n        os.makedirs(f\"{self.working_dir}/isolinux-temp\")\n        pkg_list = [\"photon-iso-config\"]\n        if self.arch == \"x86_64\":\n            pkg_list.append(\"syslinux\")\n\n        isolinux_dir = os.path.join(self.working_dir, \"isolinux-temp\")\n        retval, tdnf_out = self.tdnf.run(\n            [\"install\", \"--installroot\", isolinux_dir] + pkg_list,\n        )\n\n    def copyAdditionalFiles(self):\n        pass\n";
+    const ISOB_29: &str = "class IsoBuilder(object):\n    def downloadPkgs(self):\n        retval = self.tdnf.run(\n            [\"install\"] + self.pkg_list,\n        )\n\n    def createIsolinux(self):\n        self.runCmd(\"grub2-mkimage -O i386-pc-eltorito\")\n";
+
+    #[test]
+    fn the_boot_media_packages_follow_the_installer_version_and_arch() {
+        assert_eq!(parse_boot_packages(ISOB_28, "x86_64").unwrap(), vec!["photon-iso-config", "syslinux"]);
+        assert_eq!(parse_boot_packages(ISOB_28, "aarch64").unwrap(), vec!["photon-iso-config"]);
+        assert_eq!(parse_boot_packages(ISOB_29, "x86_64").unwrap(), Vec::<String>::new());
+        let opaque = "    def x(self):\n        self.tdnf.run([\"install\"] + other)\n";
+        assert!(parse_boot_packages(opaque, "x86_64").unwrap_err().contains("cannot read"));
+    }
 
     #[test]
     fn the_variant_spec_copy_is_a_release_tree_with_the_builds_dist_tag() {
