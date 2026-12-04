@@ -1,8 +1,178 @@
+--- a/SPECS/92/linux/6.1/canister_builder/patches/0002-FIPS-canister-creation.patch
++++ b/SPECS/92/linux/6.1/canister_builder/patches/0002-FIPS-canister-creation.patch
+@@ -414,7 +414,7 @@ index 851fbc4fb..15d75b62c 100644
+  obj-$(CONFIG_CRYPTO_POLYVAL) += polyval-generic.o
+  obj-$(CONFIG_CRYPTO_USER_API) += af_alg.o
+  obj-$(CONFIG_CRYPTO_USER_API_HASH) += algif_hash.o
+-@@ -162,11 +183,14 @@ obj-$(CONFIG_CRYPTO_USER_API_RNG) += algif_rng.o
++@@ -162,16 +183,19 @@ obj-$(CONFIG_CRYPTO_USER_API_RNG) += algif_rng.o
+  obj-$(CONFIG_CRYPTO_USER_API_AEAD) += algif_aead.o
+  obj-$(CONFIG_CRYPTO_ZSTD) += zstd.o
+  obj-$(CONFIG_CRYPTO_OFB) += ofb.o
+@@ -423,6 +423,11 @@ index 851fbc4fb..15d75b62c 100644
+  obj-$(CONFIG_CRYPTO_CURVE25519) += curve25519-generic.o
+ +canister += drbg.o
+  
++ # https://gcc.gnu.org/bugzilla/show_bug.cgi?id=124949
++ ifeq ($(CONFIG_ARM)$(CONFIG_KASAN_STACK)$(CONFIG_CC_IS_GCC),yyy)
++ CFLAGS_ecc.o += $(call cc-option,-Wframe-larger-than=1536)
++ endif
++ 
+  ecdh_generic-y += ecdh.o
+  ecdh_generic-y += ecdh_helper.o
+ +canister += $(ecdh_generic-y)
+--- a/SPECS/92/linux/6.1/canister_builder/patches/0005-Move-__bug_table-section-to-fips_canister_wrapper.patch
++++ b/SPECS/92/linux/6.1/canister_builder/patches/0005-Move-__bug_table-section-to-fips_canister_wrapper.patch
+@@ -635,14 +635,14 @@ index d51275071..693579b52 100644
+  		outlen -= cryptlen;
+ @@ -2103,14 +2103,14 @@ static inline int __init drbg_healthcheck_sanity(void)
+  	drbg_string_fill(&addtl, buf, max_addtllen + 1);
+- 	/* overflow addtllen with additonal info string */
+- 	len = drbg_generate(drbg, buf, OUTBUFLEN, &addtl);
+--	BUG_ON(0 < len);
+-+	fcw_bug_on(0 < len);
++ 	/* overflow addtllen with additional info string */
++ 	ret = drbg_generate(drbg, buf, OUTBUFLEN, &addtl);
++-	BUG_ON(ret == 0);
+++	fcw_bug_on(ret == 0);
+  	/* overflow max_bits */
+- 	len = drbg_generate(drbg, buf, (max_request_bytes + 1), NULL);
+--	BUG_ON(0 < len);
+-+	fcw_bug_on(0 < len);
++ 	ret = drbg_generate(drbg, buf, max_request_bytes + 1, NULL);
++-	BUG_ON(ret == 0);
+++	fcw_bug_on(ret == 0);
+  
+  	/* overflow max addtllen with personalization string */
+  	ret = drbg_seed(drbg, &addtl, false);
+@@ -892,8 +892,8 @@ index e3a77b398..f8983636f 100644
+  	const unsigned int digest_size = req->dst_len;
+  	int err;
+  
+--	if (WARN_ON(req->dst) || WARN_ON(!digest_size) ||
+-+	if (fcw_warn_on(req->dst) || fcw_warn_on(!digest_size) ||
++-	if (WARN_ON(req->dst) || !digest_size ||
+++	if (fcw_warn_on(req->dst) || !digest_size ||
+  	    !ctx->key_size || sig_size != ctx->key_size)
+  		return -EINVAL;
+  
+--- a/SPECS/92/linux/6.1/canister_builder/patches/0008-Move-kernel-structures-usage.patch
++++ b/SPECS/92/linux/6.1/canister_builder/patches/0008-Move-kernel-structures-usage.patch
+@@ -1191,7 +1191,7 @@ index c4c631a3a..930f6cc18 100644
+  {
+  	if (ecdsa_nist_p192_registered)
+  		crypto_unregister_akcipher(&ecdsa_nist_p192);
+-@@ -368,10 +369,3 @@ static void __exit ecdsa_exit(void)
++@@ -368,13 +369,3 @@ static void __exit ecdsa_exit(void)
+  	crypto_unregister_akcipher(&ecdsa_nist_p384);
+  }
+  
+@@ -1201,6 +1201,9 @@ index c4c631a3a..930f6cc18 100644
+ -MODULE_LICENSE("GPL");
+ -MODULE_AUTHOR("Stefan Berger <stefanb@linux.ibm.com>");
+ -MODULE_DESCRIPTION("ECDSA generic algorithm");
++-MODULE_ALIAS_CRYPTO("ecdsa-nist-p192");
++-MODULE_ALIAS_CRYPTO("ecdsa-nist-p256");
++-MODULE_ALIAS_CRYPTO("ecdsa-nist-p384");
+ -MODULE_ALIAS_CRYPTO("ecdsa-generic");
+ diff --git a/crypto/gcm.c b/crypto/gcm.c
+ index 887033a38..89ea69061 100644
+@@ -3413,22 +3416,6 @@ index a5db86670..64dbefd95 100644
+  	char name[14];
+  };
+  
+-diff --git a/include/crypto/internal/geniv.h b/include/crypto/internal/geniv.h
+-index 7fd7126f5..c7ba4d8b7 100644
+---- a/include/crypto/internal/geniv.h
+-+++ b/include/crypto/internal/geniv.h
+-@@ -13,7 +13,11 @@
+- #include <linux/types.h>
+- 
+- struct aead_geniv_ctx {
+-+#ifdef FIPS_CANISTER
+-+	void *lock;
+-+#else
+- 	spinlock_t lock;
+-+#endif
+- 	struct crypto_aead *child;
+- 	struct crypto_sync_skcipher *sknull;
+- 	u8 salt[] __attribute__ ((aligned(__alignof__(u32))));
+ diff --git a/include/crypto/internal/skcipher.h b/include/crypto/internal/skcipher.h
+ index a2339f80a..1ac4e198b 100644
+ --- a/include/crypto/internal/skcipher.h
+--- a/SPECS/92/linux/linux-6.1-changelog.inc
++++ b/SPECS/92/linux/linux-6.1-changelog.inc
+@@ -1,4 +1,11 @@
+ %changelog
++* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-7
++- Let a build create and link a canister equivalent to this kernel, as for
++  6.12: phase A (canister_build=1 with canister_stamp_real=1) keeps
++  canister_build on, drops the Patch tags listed twice and takes the refreshed
++  0002, 0005 and 0008; phase B (canister_equivalent=1 plus
++  fips_canister_override=<NEVR>) links the canister phase A built. With
++  neither set the published canister is used and nothing changes.
+ * Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-6
+ - Refuse acvp_build and kat_build on architectures other than x86_64
+ * Thu Dec 03 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.1.191-5
+--- a/SPECS/92/linux/linux-6.1.inc
++++ b/SPECS/92/linux/linux-6.1.inc
+@@ -28,10 +28,15 @@
+ %global fips 1
+ %endif
+ 
+-# Disable canister_build always
++# Disable canister_build always, except where a canister is built to be the
++# equivalent of this kernel: phase A of a canister-equivalent build passes
++# canister_stamp_real=1 with canister_build=1.
+ %if 0%{?canister_build}
++%if 0%{?canister_stamp_real}
++%else
+ %global canister_build 0
+ %endif
++%endif
+ 
+ %if 0%{?acvp_build}
+ %global fips 1
+@@ -46,7 +51,7 @@
+ %global fips 0
+ %endif
+ 
+-Release:        6%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
++Release:        7%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
+ 
+ %define uname_r %{version}-%{release}
+ %define _modulesdir /lib/modules/%{uname_r}
+@@ -69,8 +74,15 @@ Source7:        check_for_config_applicability-6.1.inc
+ %define struct_comp_dir struct-comp-dir
+ Source9:        struct-comparator.c
+ 
++%define fips_canister_source_version 5.0.0-6.1.75-2%{?dist}-secure
++%if 0%{?canister_equivalent}
++%define fips_canister_version 5.0.0-%{fips_canister_override}
++%define ExtraBuildRequiresSansSnapshot linux-fips-canister = %{fips_canister_override}
++BuildRequires:       linux-fips-canister = %{fips_canister_override}
++%else
+ %define fips_canister_version 5.0.0-6.1.75-2%{?dist}-secure
+-Source16:       fips-canister-%{fips_canister_version}.tar.bz2
++%endif
++Source16:       fips-canister-%{fips_canister_source_version}.tar.bz2
+ %endif
+ 
+ Source18:       spec_install_post-6.1.inc
+@@ -369,8 +381,6 @@ Patch1400: Fix-efa-cmake-to-build-from-local-directory.patch
+ # Below patches are common for fips and canister_build flags
+ # 0001-FIPS-canister-binary-usage.patch is renamed as <ver-rel>-0001-FIPS-canister-binary-usage.patch
+ # in both places until final canister binary is released
+-Patch10000: 0001-FIPS-canister-binary-usage-6.1.patch
+-Patch10001: 0001-scripts-kallsyms-Extra-kallsyms-parsing.patch
+ # Below patches are specific to canister_build flag
+ Patch10003: 0002-FIPS-canister-creation.patch
+ Patch10004: 0003-aesni_intel-Remove-static-call.patch
 --- a/SPECS/92/linux/linux-6.12-changelog.inc
 +++ b/SPECS/92/linux/linux-6.12-changelog.inc
 @@ -1,4 +1,24 @@
  %changelog
-+* Thu Dec 03 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-4
++* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-4
 +- Let a build link a canister other than the published one, so a kernel with no
 +  official canister at its own level can be covered by an equivalent one built
 +  locally. canister_equivalent=1 plus fips_canister_override=<NEVR> selects it;
@@ -22,7 +192,7 @@
 +  version string. Hence a 0/1 flag plus a separate value macro.
 +- With canister_equivalent=1, undo the struct-mismatch annotations that describe
 +  the published canister only; the equivalent one is built from this tree.
- * Wed Dec 02 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-3
+ * Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-3
  - Share canister_config.inc; build the canister against the current kernel
  * Mon Nov 30 2026 Shivani Agarwal <shivani.agarwal@broadcom.com> 6.12.119-2
 --- a/SPECS/92/linux/linux-6.12.inc
@@ -81,17 +251,55 @@
  %define ExtraBuildRequiresSansSnapshot linux-fips-canister = %{fips_canister_version}
  BuildRequires:       linux-fips-canister = %{fips_canister_version}
  %endif
+--- a/SPECS/92/linux/linux-esx-6.1-changelog.inc
++++ b/SPECS/92/linux/linux-esx-6.1-changelog.inc
+@@ -1,4 +1,7 @@
+ %changelog
++* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-6
++- Accept canister_equivalent / fips_canister_override as linux does, so this
++  flavour links the equivalent 6.1 canister too.
+ * Thu Dec 03 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.1.191-5
+ - Apply CVE-2026-99676 patches only on aarch64
+ * Wed Dec 02 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.1.191-4
+--- a/SPECS/92/linux/linux-esx-6.1.inc
++++ b/SPECS/92/linux/linux-esx-6.1.inc
+@@ -29,7 +29,7 @@
+ %global fips 0
+ %endif
+ 
+-Release:        5%{?dist}
++Release:        6%{?dist}
+ 
+ %define uname_r %{version}-%{release}-esx
+ %define _modulesdir /lib/modules/%{uname_r}
+@@ -45,8 +45,15 @@ Source4:        check_for_config_applicability-6.1.inc
+ %define struct_comp_dir struct-comp-dir
+ Source9:        struct-comparator.c
+ 
++%define fips_canister_source_version 5.0.0-6.1.75-2%{?dist}-secure
++%if 0%{?canister_equivalent}
++%define fips_canister_version 5.0.0-%{fips_canister_override}
++%define ExtraBuildRequiresSansSnapshot linux-fips-canister = %{fips_canister_override}
++BuildRequires:       linux-fips-canister = %{fips_canister_override}
++%else
+ %define fips_canister_version 5.0.0-6.1.75-2%{?dist}-secure
+-Source16:       fips-canister-%{fips_canister_version}.tar.bz2
++%endif
++Source16:       fips-canister-%{fips_canister_source_version}.tar.bz2
+ %endif
+ 
+ Source19:       spec_install_post-6.1.inc
 --- a/SPECS/92/linux/linux-esx-6.12-changelog.inc
 +++ b/SPECS/92/linux/linux-esx-6.12-changelog.inc
 @@ -1,4 +1,10 @@
  %changelog
-+* Thu Dec 03 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-4
++* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-4
 +- Accept the same canister_equivalent / fips_canister_override pair as
 +  linux.spec, so this flavour - the one the ISO actually boots - can link a
 +  locally built canister too. It never builds one; it only links.
 +- With canister_equivalent=1, undo the struct-mismatch annotations that describe
 +  the published canister only; the equivalent one is built from this tree.
- * Wed Dec 02 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-3
+ * Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-3
  - Share canister_config.inc; %%ghost the files depmod generates
  * Mon Nov 30 2026 Shivani Agarwal <shivani.agarwal@broadcom.com> 6.12.119-2
 --- a/SPECS/92/linux/linux-esx-6.12.inc
@@ -133,7 +341,22 @@
  
 --- a/SPECS/92/linux/linux-esx.spec
 +++ b/SPECS/92/linux/linux-esx.spec
-@@ -252,6 +252,14 @@ install %{SOURCE10300} crypto/
+@@ -77,9 +77,14 @@ The Linux package contains the Linux kernel doc files
+ %setup -q -n linux-%{version}
+ %if 0%{?photon_subrelease} <= 90
+ %if 0%{?fips}
++%if 0%{?canister_equivalent}
++# the canister phase A of this canister-equivalent build made, from its RPM
++tar -C .. -xf %{_libdir}/fips-canister/fips-canister-%{fips_canister_version}.tar.bz2
++%else
+ # Using autosetup is not feasible
+ %setup -q -T -D -b 16 -n linux-%{version}
+ %endif
++%endif
+ 
+ %ifarch x86_64
+ # Using autosetup is not feasible
+@@ -252,6 +257,14 @@ install %{SOURCE10300} crypto/
  
  %autopatch -p1 -m10001 -M10004
  %autopatch -p1 -m10101 -M10118
@@ -150,7 +373,22 @@
  # Jitterentropy proxy
 --- a/SPECS/92/linux/linux.spec
 +++ b/SPECS/92/linux/linux.spec
-@@ -352,6 +352,14 @@ install %{SOURCE10300} crypto/
+@@ -132,9 +132,14 @@ The kernel fips-canister
+ 
+ %if 0%{?photon_subrelease} <= 90
+ %if 0%{?fips}
++%if 0%{?canister_equivalent}
++# the canister phase A of this canister-equivalent build made, from its RPM
++tar -C .. -xf %{_libdir}/fips-canister/fips-canister-%{fips_canister_version}.tar.bz2
++%else
+ # Using autosetup is not feasible
+ %setup -q -T -D -b 16 -n linux-%{version}
+ %endif
++%endif
+ 
+ %ifarch x86_64
+ # Using autosetup is not feasible
+@@ -352,6 +357,14 @@ install %{SOURCE10300} crypto/
  
  %autopatch -p1 -m10001 -M10004
  %autopatch -p1 -m10101 -M10118
