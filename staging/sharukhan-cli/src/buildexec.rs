@@ -3829,6 +3829,17 @@ pub fn unbuilt_runtime_specs_for(
                 roots.push(p);
             }
         }
+        // and installs the boot media's own packages, which no package list
+        // names: a fresh stage has them only if they are built first
+        let boot = crate::poiimage::composer_boot_packages(composer, std::env::consts::ARCH)?;
+        if !boot.is_empty() {
+            say(&format!("  the composer {composer} installs for the boot media: {}", boot.join(" ")));
+        }
+        for p in boot {
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
     }
     let inputs = crate::specdata::Inputs::from_trees(common, release.join("build-config.json"));
     let unbuilt = crate::specdata::unbuilt_runtime_deps(
