@@ -1742,7 +1742,6 @@ fn cmd_build(args: &Args, cfg: &config::Config) -> Result<(), String> {
         (None, Some(s)) => s.to_string_lossy().to_string(),
         (None, None) => return Err("sharukhan build needs --out <dir> or MC_ISO_STORE".into()),
     };
-    let base = cfg.build_root.to_string_lossy().to_string();
     let common = cfg.build_common.clone();
     let nevr = std::env::var("MC_CANISTER_NEVR").ok();
 
@@ -1756,6 +1755,9 @@ fn cmd_build(args: &Args, cfg: &config::Config) -> Result<(), String> {
                 .map_err(|_| format!("--subrelease takes mainline, 90 or 91 (got '{sr}')"))?,
         ),
     };
+    // a pinned build builds in that subrelease's own root, never in the
+    // mainline stage (Config::for_subrelease), as build-iso does
+    let base = cfg.for_subrelease(subrelease).build_root.to_string_lossy().to_string();
 
     // Assembled by `buildmode::spec_for`, which `build::resolve` also calls.
     // Two copies of this list is how the cascade and the legacy path became
