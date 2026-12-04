@@ -387,6 +387,199 @@ pub fn insert_changelog(text: &str, entry: &str) -> Result<String, String> {
     Ok(text.replacen("%changelog\n", &format!("%changelog\n{entry}"), 1))
 }
 
+// --- the 6.1 kernel (subrelease 90) ------------------------------------------
+
+/// The 6.1 canister patches vmware's 6.1.191 no longer applies (context drift
+/// of upstream stable; vmware keeps canister_build disabled for 6.1, so nothing
+/// rebuilt them): (file name, sha256 of the version refreshed, refreshed text).
+/// A tree whose file is neither stops the regeneration: refresh it again.
+pub const REFRESHED_61: &[(&str, &str, &str)] = &[
+    (
+        "0002-FIPS-canister-creation.patch",
+        "e925e18bb606bd7f2ee15bde3a7f403b89eb1e54adc81b4cb99373810f7775e5",
+        include_str!("embedded/canister61/0002-FIPS-canister-creation.patch"),
+    ),
+    (
+        "0005-Move-__bug_table-section-to-fips_canister_wrapper.patch",
+        "b20e7c55ef40b6db04355be3c49efaf3286e4d75b6960b0a1c79a887d64e14cf",
+        include_str!("embedded/canister61/0005-Move-__bug_table-section-to-fips_canister_wrapper.patch"),
+    ),
+    (
+        "0008-Move-kernel-structures-usage.patch",
+        "a740e378a582bd927dd2f6b4ba39571526e03f6e551ffb39417c1c43c647a91d",
+        include_str!("embedded/canister61/0008-Move-kernel-structures-usage.patch"),
+    ),
+];
+
+const FORCED_OFF_61: &str = "# Disable canister_build always\n%if 0%{?canister_build}\n%global canister_build 0\n%endif\n";
+const FORCED_OFF_61_EQUIVALENT: &str = "# Disable canister_build always, except where a canister is built to be the\n\
+# equivalent of this kernel: phase A of a canister-equivalent build passes\n\
+# canister_stamp_real=1 with canister_build=1.\n\
+%if 0%{?canister_build}\n\
+%if 0%{?canister_stamp_real}\n\
+%else\n\
+%global canister_build 0\n\
+%endif\n\
+%endif\n";
+
+/// Phase A of the 6.1 equivalent canister: canister_build kept on under
+/// canister_stamp_real (vmware disables it always), and the Patch tags of the
+/// canister_build block that name a file a Patch tag outside it already
+/// applies dropped (0001-FIPS-canister-binary-usage and the kallsyms patch
+/// were listed twice, so the second application failed).
+pub fn canister_build_61(pre: &str) -> Result<String, String> {
+    if pre.matches(FORCED_OFF_61).count() != 1 {
+        return Err("the 6.1 preamble has no single \"Disable canister_build always\" block".into());
+    }
+    let t = pre.replacen(FORCED_OFF_61, FORCED_OFF_61_EQUIVALENT, 1);
+    let lines: Vec<&str> = t.split('\n').collect();
+    let tag = |l: &str| -> Option<(String, String)> {
+        let (k, v) = l.split_once(':')?;
+        let n = k.trim().strip_prefix("Patch")?;
+        (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| (n.to_string(), v.trim().to_string()))
+    };
+    // which lines sit inside `%if 0%{?canister_build}`
+    let mut depth: Vec<bool> = Vec::new();
+    let mut inside = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        let s = l.trim_start();
+        if s.starts_with("%if") {
+            depth.push(s.contains("%{?canister_build}"));
+        } else if s.starts_with("%endif") {
+            depth.pop();
+        }
+        inside[i] = depth.iter().any(|b| *b);
+    }
+    let outside: Vec<String> = lines.iter().enumerate().filter(|(i, _)| !inside[*i]).filter_map(|(_, l)| tag(l)).map(|(_, f)| f).collect();
+    let mut dropped = Vec::new();
+    let kept: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| match tag(l) {
+            Some((n, f)) if inside[*i] && outside.contains(&f) => {
+                dropped.push(format!("Patch{n} ({f})"));
+                false
+            }
+            _ => true,
+        })
+        .map(|(_, l)| *l)
+        .collect();
+    if dropped.is_empty() {
+        return Err("no Patch tag of the 6.1 canister_build block duplicates one outside it: the layout changed".into());
+    }
+    Ok(kept.join("\n"))
+}
+
+/// Phase B of the 6.1 equivalent canister: with canister_equivalent=1 and
+/// fips_canister_override=<NEVR> the kernel links the canister phase A built,
+/// installed by its linux-fips-canister RPM (`<lkcm>-<NEVR>`, phase A's own
+/// tarball name), instead of the published one. Source16 keeps naming the
+/// published tarball: the sources step checks every Source against
+/// config.yaml, and %prep does not unpack it in this mode.
+pub fn overridable_canister_61(pre: &str, lkcm: &str) -> Result<String, String> {
+    let (i, published) = one_define(pre, "fips_canister_version")?;
+    if !published.starts_with(&format!("{lkcm}-")) {
+        return Err(format!("the published 6.1 canister {published} does not start with its lkcm version {lkcm}"));
+    }
+    let lines: Vec<&str> = pre.split('\n').collect();
+    let src = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with("Source16:") && l.contains("fips-canister-%{fips_canister_version}.tar.bz2"))
+        .map(|(j, _)| j)
+        .collect::<Vec<_>>();
+    let [s] = src.as_slice() else {
+        return Err(format!("{} Source16 line(s) name fips-canister-%{{fips_canister_version}}.tar.bz2; expected one", src.len()));
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (j, l) in lines.iter().enumerate() {
+        if j == i {
+            out.push(format!("%define fips_canister_source_version {published}"));
+            out.push("%if 0%{?canister_equivalent}".into());
+            out.push(format!("%define fips_canister_version {lkcm}-%{{fips_canister_override}}"));
+            out.push("%define ExtraBuildRequiresSansSnapshot linux-fips-canister = %{fips_canister_override}".into());
+            out.push("BuildRequires:       linux-fips-canister = %{fips_canister_override}".into());
+            out.push("%else".into());
+            out.push(format!("%define fips_canister_version {published}"));
+            out.push("%endif".into());
+        } else if j == *s {
+            out.push(l.replace("fips-canister-%{fips_canister_version}.tar.bz2", "fips-canister-%{fips_canister_source_version}.tar.bz2"));
+        } else {
+            out.push(l.to_string());
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+/// The spec's `%setup ... -b 16` (the published 6.1 canister tarball) made
+/// conditional: with canister_equivalent=1 the canister phase A built is
+/// unpacked from its RPM beside the kernel tree, where Source16's would be.
+pub fn canister_setup_61(spec: &str) -> Result<String, String> {
+    let lines: Vec<&str> = spec.split('\n').collect();
+    let hits: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.trim() == "%setup -q -T -D -b 16 -n linux-%{version}").map(|(i, _)| i).collect();
+    let [i] = hits.as_slice() else {
+        return Err(format!("{} `%setup -q -T -D -b 16` line(s) unpack the 6.1 canister; expected one", hits.len()));
+    };
+    // the comment check_spec wants right above every %setup moves with it
+    const NOTE: &str = "# Using autosetup is not feasible";
+    let start = if *i > 0 && lines[*i - 1].trim() == NOTE { *i - 1 } else { *i };
+    let mut out: Vec<String> = lines[..start].iter().map(|l| l.to_string()).collect();
+    out.push("%if 0%{?canister_equivalent}".into());
+    out.push("# the canister phase A of this canister-equivalent build made, from its RPM".into());
+    out.push("tar -C .. -xf %{_libdir}/fips-canister/fips-canister-%{fips_canister_version}.tar.bz2".into());
+    out.push("%else".into());
+    out.push(NOTE.into());
+    out.push(lines[*i].to_string());
+    out.push("%endif".into());
+    out.extend(lines[i + 1..].iter().map(|l| l.to_string()));
+    Ok(out.join("\n"))
+}
+
+pub fn linux61_entry(date: &str, author: &str, vr: &str) -> String {
+    format!(
+        "* {date} {author} {vr}
+- Let a build create and link a canister equivalent to this kernel, as for
+  6.12: phase A (canister_build=1 with canister_stamp_real=1) keeps
+  canister_build on, drops the Patch tags listed twice and takes the refreshed
+  0002, 0005 and 0008; phase B (canister_equivalent=1 plus
+  fips_canister_override=<NEVR>) links the canister phase A built. With
+  neither set the published canister is used and nothing changes.
+"
+    )
+}
+
+pub fn esx61_entry(date: &str, author: &str, vr: &str) -> String {
+    format!(
+        "* {date} {author} {vr}
+- Accept canister_equivalent / fips_canister_override as linux does, so this
+  flavour links the equivalent 6.1 canister too.
+"
+    )
+}
+
+/// The refreshed 6.1 canister patches written over the tree's copies, which
+/// must be exactly the versions they were refreshed from (or already them).
+fn refresh_61_patches(kroot: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    for (name, orig, text) in REFRESHED_61 {
+        let hits: Vec<PathBuf> = crate::build::find_files_rec(kroot, "", name).into_iter().filter(|p| p.file_name().is_some_and(|f| f == *name)).collect();
+        let [p] = hits.as_slice() else {
+            return Err(format!("{name}: {} copies under {}; expected one", hits.len(), kroot.display()));
+        };
+        let have = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let sum = crate::sha256::bytes(&have);
+        if sum == crate::sha256::bytes(text.as_bytes()) {
+            continue;
+        }
+        if sum != *orig {
+            return Err(format!("{}: not the version the embedded refresh was made from (sha256 {sum}): refresh it again", p.display()));
+        }
+        fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// (spec, preamble, changelog) of one flavour, relative to the tree: the
 /// single-source spec keeps Release, the pins and the changelog of each kernel
 /// in included files it picks by subrelease; otherwise all three are the spec.
@@ -597,22 +790,69 @@ pub fn regenerate(r: &Request, log: &mut dyn FnMut(&str)) -> Result<String, Stri
             log(&format!("  the embedded patch takes {flavour} to {vr}"));
             edited.push(tree.join(&spec));
         }
-        // the specs as build.py checks them
-        let mut args: Vec<std::ffi::OsString> = crate::specdata::checker_argv(&checker);
-        args.extend(["--subrelease".into(), sub.to_string().into()]);
-        args.extend(edited.iter().map(|p| p.clone().into_os_string()));
-        let o = crate::builder::python_command(r.common, &args, log)?.output().map_err(|e| format!("check_spec: {e}"))?;
-        if !o.status.success() {
-            return Err(format!(
-                "the regenerated specs do not pass check_spec:\n{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            ));
+        // the 6.1 kernel, when the tree builds one at subrelease 90: its
+        // preamble takes the published canister as Source16 (the 6.1 shape)
+        let mut subs = vec![sub];
+        if let Ok(kdir61) = crate::specresolve::kernel_dir(&tree, Some(90)) {
+            let (_, pre61, _) = kernel_files(&tree, &kdir61, "linux", 90)?;
+            let pre_text = read(&pre61)?;
+            if pre_text.lines().any(|l| l.trim_start().starts_with("Source16:") && l.contains("fips-canister-")) {
+                let lkcm = pre_text
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("%global lkcm_version").map(|v| v.trim().to_string()))
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("{pre61}: no %global lkcm_version"))?;
+                let n = refresh_61_patches(&tree.join(&kdir61))?;
+                log(&format!("  subrelease 90: {n} refreshed 6.1 canister patch(es) written"));
+                for flavour in ["linux", "linux-esx"] {
+                    let (spec, pre, clog) = kernel_files(&tree, &kdir61, flavour, 90)?;
+                    let ver = version_of(&read(&spec)?, 90).map_err(|e| format!("{spec}: {e}"))?;
+                    let mut p = read(&pre)?;
+                    let old = release_of(&p, 90).map_err(|e| format!("{pre}: {e}"))?;
+                    log(&format!("  subrelease 90: the variant patch leaves {flavour} at {ver}-{old}"));
+                    if flavour == "linux" {
+                        p = canister_build_61(&p).map_err(|e| format!("{pre}: {e}"))?;
+                    }
+                    p = overridable_canister_61(&p, &lkcm).map_err(|e| format!("{pre}: {e}"))?;
+                    p = set_release(&p, 90, old, old + 1).map_err(|e| format!("{pre}: {e}"))?;
+                    let vr = format!("{ver}-{}", old + 1);
+                    let entry = if flavour == "linux" { linux61_entry(r.date, &r.author.line(), &vr) } else { esx61_entry(r.date, &r.author.line(), &vr) };
+                    if clog == pre {
+                        p = insert_changelog(&p, &entry).map_err(|e| format!("{pre}: {e}"))?;
+                        fs::write(tree.join(&pre), &p).map_err(|e| format!("{pre}: {e}"))?;
+                    } else {
+                        fs::write(tree.join(&pre), &p).map_err(|e| format!("{pre}: {e}"))?;
+                        let c = insert_changelog(&read(&clog)?, &entry).map_err(|e| format!("{clog}: {e}"))?;
+                        fs::write(tree.join(&clog), c).map_err(|e| format!("{clog}: {e}"))?;
+                    }
+                    let s = canister_setup_61(&read(&spec)?).map_err(|e| format!("{spec}: {e}"))?;
+                    fs::write(tree.join(&spec), s).map_err(|e| format!("{spec}: {e}"))?;
+                    log(&format!("  the embedded patch takes {flavour} to {vr} (subrelease 90)"));
+                    if !edited.contains(&tree.join(&spec)) {
+                        edited.push(tree.join(&spec));
+                    }
+                }
+                subs.push(90);
+            }
         }
-        log("  check_spec: exit 0");
-        for w in crate::specdata::checker_warnings(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))) {
-            log(&format!("  check_spec advisory: {w}"));
+        // the specs as build.py checks them, at every subrelease edited
+        for s in &subs {
+            let mut args: Vec<std::ffi::OsString> = crate::specdata::checker_argv(&checker);
+            args.extend(["--subrelease".into(), s.to_string().into()]);
+            args.extend(edited.iter().map(|p| p.clone().into_os_string()));
+            let o = crate::builder::python_command(r.common, &args, log)?.output().map_err(|e| format!("check_spec: {e}"))?;
+            if !o.status.success() {
+                return Err(format!(
+                    "the regenerated specs do not pass check_spec at subrelease {s}:\n{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ));
+            }
+            for w in crate::specdata::checker_warnings(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))) {
+                log(&format!("  check_spec advisory (subrelease {s}): {w}"));
+            }
         }
+        log(&format!("  check_spec: exit 0 at subrelease(s) {}", subs.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
         // index lines carry blob hashes that churn on every base move
         let diff = git(&tree, &["diff", "--", &format!("{kdir}/")])?;
         Ok(diff.lines().filter(|l| !l.starts_with("index ") && !l.starts_with("diff --git")).map(|l| format!("{l}\n")).collect())
@@ -720,6 +960,43 @@ mod tests {
         // a second run finds no annotated line: the build stops
         assert!(!std::process::Command::new("sh").arg("-ec").arg(&sh).current_dir(&d).status().unwrap().success());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    const PRE61: &str = "%global lkcm_version 5.0.0\n# Disable canister_build always\n%if 0%{?canister_build}\n%global canister_build 0\n%endif\n%define fips_canister_version 5.0.0-6.1.75-2%{?dist}-secure\nSource16:       fips-canister-%{fips_canister_version}.tar.bz2\n%if 0%{?fips}\nPatch508: 0001-FIPS-canister-binary-usage-6.1.patch\nPatch509: 0001-scripts-kallsyms-Extra-kallsyms-parsing.patch\n%endif\n%if 0%{?canister_build}\nPatch10000: 0001-FIPS-canister-binary-usage-6.1.patch\nPatch10001: 0001-scripts-kallsyms-Extra-kallsyms-parsing.patch\nPatch10003: 0002-FIPS-canister-creation.patch\n%endif\n";
+
+    #[test]
+    fn phase_a_of_61_keeps_canister_build_for_the_equivalent_and_drops_the_double_patches() {
+        let a = canister_build_61(PRE61).unwrap();
+        assert!(a.contains("%if 0%{?canister_stamp_real}\n%else\n%global canister_build 0\n%endif"), "{a}");
+        assert!(!a.contains("Patch10000:") && !a.contains("Patch10001:"), "{a}");
+        assert!(a.contains("Patch508:") && a.contains("Patch509:") && a.contains("Patch10003:"), "{a}");
+        assert!(canister_build_61("%define x 1\n").unwrap_err().contains("Disable canister_build always"));
+        let no_dup = PRE61.replace("Patch10000: 0001-FIPS-canister-binary-usage-6.1.patch\nPatch10001: 0001-scripts-kallsyms-Extra-kallsyms-parsing.patch\n", "");
+        assert!(canister_build_61(&no_dup).unwrap_err().contains("layout changed"));
+    }
+
+    #[test]
+    fn phase_b_of_61_links_the_canister_phase_a_built_and_keeps_source16_on_the_published_one() {
+        let b = overridable_canister_61(PRE61, "5.0.0").unwrap();
+        assert!(b.contains("%define fips_canister_source_version 5.0.0-6.1.75-2%{?dist}-secure"), "{b}");
+        assert!(b.contains("%if 0%{?canister_equivalent}\n%define fips_canister_version 5.0.0-%{fips_canister_override}"), "{b}");
+        assert!(b.contains("BuildRequires:       linux-fips-canister = %{fips_canister_override}"), "{b}");
+        assert!(b.contains("%else\n%define fips_canister_version 5.0.0-6.1.75-2%{?dist}-secure\n%endif"), "{b}");
+        assert!(b.contains("Source16:       fips-canister-%{fips_canister_source_version}.tar.bz2"), "{b}");
+        assert!(overridable_canister_61(PRE61, "4.0.0").unwrap_err().contains("does not start with"));
+        let spec = "%prep\n# Using autosetup is not feasible\n%setup -q -T -D -b 16 -n linux-%{version}\n%endif\n";
+        let s = canister_setup_61(spec).unwrap();
+        assert!(s.contains("%if 0%{?canister_equivalent}\n# the canister phase A of this canister-equivalent build made, from its RPM\ntar -C .. -xf %{_libdir}/fips-canister/fips-canister-%{fips_canister_version}.tar.bz2\n%else\n# Using autosetup is not feasible\n%setup -q -T -D -b 16 -n linux-%{version}\n%endif"), "{s}");
+        assert_eq!(s.matches("# Using autosetup is not feasible").count(), 1, "the comment moves, it is not doubled: {s}");
+        assert!(canister_setup_61("%prep\n").unwrap_err().contains("0 `%setup"));
+    }
+
+    #[test]
+    fn the_embedded_61_refreshes_are_not_the_originals() {
+        for (name, orig, text) in REFRESHED_61 {
+            assert_ne!(crate::sha256::bytes(text.as_bytes()), *orig, "{name}");
+            assert!(text.contains("diff --git"), "{name}");
+        }
     }
 
     #[test]
