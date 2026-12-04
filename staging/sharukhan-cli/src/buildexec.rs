@@ -1625,6 +1625,15 @@ pub fn preflight(c: &mut Ctx) -> Result<(), String> {
         );
     }
     c.say("  createrepo_c ok");
+    // A stopped build leaves its sandboxes, mounts and all; they are this
+    // stage's own and count against its headroom. The make step cleans them,
+    // but after this check, so one stopped build (21 GB of sandboxes in the
+    // subrelease-91 stage, 2026-12-04) refused every build after it. Cleaned
+    // here first, only when no process runs inside the stage.
+    if stage.join("photonroot").is_dir() && processes_rooted_under(&stage).is_empty() {
+        c.say("  cleaning sandboxes left by an earlier run before measuring headroom");
+        clean_sandboxes(c, &stage);
+    }
     check_headroom(c, &stage)
 }
 
@@ -3415,12 +3424,15 @@ pub fn unmount_stale_sandboxes(stage: &Path) -> Result<usize, String> {
 
 fn clean_sandboxes(c: &mut Ctx, stage: &Path) {
     let root = stage.join("photonroot");
-    let mounts = run(Path::new("/"), "mount", &[]).unwrap_or_default();
-    let mut mps: Vec<&str> = mounts
+    // this stage's sandboxes only: a mount of ANOTHER root's stage/photonroot
+    // (the mainline stage while a subrelease builds) is a live build
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut mps: Vec<&str> = table
         .lines()
-        .filter(|l| l.contains("stage/photonroot"))
-        .filter_map(|l| l.split_whitespace().nth(2))
+        .filter_map(|l| l.split(' ').nth(4))
+        .filter(|m| Path::new(m).starts_with(&root))
         .collect();
+    mps.dedup();
     mps.sort_unstable();
     mps.reverse();
     // Holders are killed by the /proc root scan below, not by mount point.
