@@ -3422,6 +3422,26 @@ pub fn unmount_stale_sandboxes(stage: &Path) -> Result<usize, String> {
     Ok(mps.len())
 }
 
+/// Photon sandbox containers (`photon-sandbox-*`) with a mount source under
+/// `stage`, removed; how many. Another stage's are never touched.
+fn reap_sandbox_containers(stage: &Path) -> usize {
+    let Ok(ids) = run(Path::new("/"), "docker", &["ps", "-aq", "--filter", "name=^photon-sandbox-"]) else { return 0 };
+    let mut n = 0;
+    for id in ids.split_whitespace() {
+        let Ok(srcs) = run(Path::new("/"), "docker", &["inspect", "--format", "{{range .Mounts}}{{.Source}}\n{{end}}", id]) else { continue };
+        if sandbox_container_of(&srcs, stage) && ok(Path::new("/"), "docker", &["rm", "-f", id]) {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Does a container with these mount sources (one per line) belong to
+/// `stage`: some source under it (the Docker socket and /dev/shm are not).
+fn sandbox_container_of(sources: &str, stage: &Path) -> bool {
+    sources.lines().map(str::trim).filter(|s| !s.is_empty()).any(|s| Path::new(s).starts_with(stage))
+}
+
 fn clean_sandboxes(c: &mut Ctx, stage: &Path) {
     let root = stage.join("photonroot");
     // this stage's sandboxes only: a mount of ANOTHER root's stage/photonroot
@@ -3474,6 +3494,16 @@ fn clean_sandboxes(c: &mut Ctx, stage: &Path) {
             "  killed {killed} process(es) rooted under the stage"
         ));
     }
+    // Photon's Sandbox.py runs some steps in containers named
+    // photon-sandbox-<package>, started through the Docker socket with no
+    // label of ours, so a stopped job leaves them running. The next build of
+    // that package in this stage collides with the name. Those whose mounts
+    // lie under this stage are this stage's; no process runs inside it here.
+    let reaped = reap_sandbox_containers(stage);
+    if reaped > 0 {
+        c.say(&format!("  removed {reaped} sandbox container(s) left in this stage by an earlier run"));
+    }
+
     for p in crate::build::find_files_rec(stage, "", ".lock") {
         if p.to_string_lossy().contains("/.gradle/") {
             let _ = fs::remove_file(&p);
@@ -6040,6 +6070,17 @@ mod tests {
 #[cfg(test)]
 mod parity_tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_container_belongs_to_the_stage_it_mounts_and_no_other() {
+        let s91 = Path::new("/root/photon-mc/gate/work/sr91-root/5.0/stage");
+        let main = Path::new("/root/photon-mc/gate/build-root/5.0/stage");
+        let m = "/var/run/docker.sock\n/root/photon-mc/gate/work/sr91-root/5.0/stage\n/root/photon-mc/gate/work/sr91-root/5.0/stage/photonroot/fio-3.33-9.ph5\n/dev/shm\n";
+        assert!(sandbox_container_of(m, s91));
+        assert!(!sandbox_container_of(m, main));
+        assert!(!sandbox_container_of("/var/run/docker.sock\n/dev/shm\n", s91));
+        assert!(!sandbox_container_of("/root/photon-mc/gate/work/sr91-root/5.0/stage-other\n", s91), "a sibling path is not under the stage");
+    }
 
     /// Parity against the real tree, not a fixture.
     ///
