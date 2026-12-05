@@ -1728,6 +1728,10 @@ fn avail_gb(path: &Path) -> Option<u64> {
 /// A stale RPM is worse than a missing one: tdnf picks the highest release it
 /// can see, so a months-old package quietly lands on the ISO and the run
 /// reports a verdict for code nobody is shipping.
+/// The error a phase B reports when the canister it was planned on did not
+/// survive the purge; build::resolve answers it with phase A.
+pub const LOCAL_CANISTER_GONE: &str = "LOCAL_CANISTER_GONE";
+
 pub fn purge(c: &mut Ctx) -> Result<(), String> {
     let stage = c.spec.tree(Tree::Release).join("stage");
     if c.dry {
@@ -1805,6 +1809,15 @@ pub fn purge(c: &mut Ctx) -> Result<(), String> {
     // the key is what is left after every purge above.
     if !c.spec.compose_only {
         slot_restore(c, &stage);
+    }
+    // A phase B planned on a canister already in the stage needs it to have
+    // survived the purges above; nothing adds one before make.
+    if let (CanisterMode::EquivalentB, true, Some(nevr)) = (c.spec.canister, c.spec.canister_from_stage, c.spec.canister_nevr.as_deref()) {
+        if crate::canister::local_canister(&stage.join("RPMS"), nevr).is_none() {
+            return Err(format!(
+                "{LOCAL_CANISTER_GONE}: linux-fips-canister-{nevr} was planned from the stage, and the purge removed it (see above): phase A has to build it"
+            ));
+        }
     }
     clean_sandboxes(c, &stage);
     for sub in ["SRPMS", "LOGS"] {
@@ -4905,6 +4918,7 @@ mod tests {
             img: ImgType::MinimalIso,
             canister: CanisterMode::Prebuilt,
             canister_nevr: None,
+            canister_from_stage: false,
             compose_only: false,
             injections: vec![],
             prebuild: vec![],

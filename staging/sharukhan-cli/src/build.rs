@@ -706,6 +706,7 @@ fn resolve_in(
     // throw away a certificate and spend hours doing it. So every canister run
     // re-asks, against the kernel it is actually about to build (which the
     // variant patch sets, not the pristine tree).
+    let mut local_planned = false;
     let (phases, nevr): (Vec<&str>, String) = if req.canister == "equivalent" {
         // A kernel profile names its NEVR itself (the wrapper pins Version
         // and Release); the 5.0 tree and its embedded patch say nothing about it.
@@ -743,6 +744,7 @@ no phase A. This build stays CMVP validated."
                     "an equivalent canister for {version} is already built at {path}: \
 linking it, no phase A. Still NOT CMVP validated - it is locally built, not published."
                 ));
+                local_planned = true;
                 (vec!["equivalent-b"], version)
             }
             crate::canister::Plan::BuildThenLink { version } => {
@@ -773,8 +775,14 @@ and none is built for {nevr}: phase A has to build it first. Run without --compo
         ));
     }
 
-    for phase in &phases {
-        if phases.len() > 1 {
+    // a phase B planned on a canister in the stage falls back to phase A
+    // once, when the purge removed that canister
+    let from_stage = req.canister == "equivalent" && phases == vec!["equivalent-b"] && local_planned;
+    let mut queue: std::collections::VecDeque<&str> = phases.iter().copied().collect();
+    let mut fell_back = false;
+    while let Some(phase) = queue.pop_front() {
+        let phase = &phase;
+        if phases.len() > 1 || fell_back {
             log(&format!("--- {phase} ---"));
         }
 
@@ -806,7 +814,19 @@ and none is built for {nevr}: phase A has to build it first. Run without --compo
         if !req.hyperv.is_empty() {
             crate::buildmode::add_hyperv(&mut spec, std::env::consts::ARCH, &req.hyperv)?;
         }
-        crate::buildexec::execute(&spec, false, &mut |l| log(l))?;
+        spec.canister_from_stage = from_stage && !fell_back && *phase == "equivalent-b";
+        match crate::buildexec::execute(&spec, false, &mut |l| log(l)) {
+            Err(e) if spec.canister_from_stage && e.contains(crate::buildexec::LOCAL_CANISTER_GONE) => {
+                log(&format!("{e}"));
+                log("running phase A, then phase B again");
+                fell_back = true;
+                queue.push_front("equivalent-b");
+                queue.push_front("equivalent-a");
+            }
+            r => {
+                r?;
+            }
+        }
     }
 
     // Prove which image build.py was pointed at, not what was asked for.
