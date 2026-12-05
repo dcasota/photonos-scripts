@@ -334,7 +334,7 @@ fn resolve_commit(repos: &[PathBuf], commit: &str) -> Option<(PathBuf, String)> 
 }
 
 /// Index: "name-version-release" -> the candidates whose spec declares it.
-fn candidate_index(cfg: &Config, base_ref: &str, arch: &str, log: &mut dyn FnMut(&str)) -> BTreeMap<String, BTreeSet<Source>> {
+fn candidate_index(cfg: &Config, base_ref: &str, arch: &str, pinned: Option<u32>, log: &mut dyn FnMut(&str)) -> BTreeMap<String, BTreeSet<Source>> {
     let repo = &cfg.gate_repo;
     let mut heads: BTreeMap<String, BTreeSet<Source>> = BTreeMap::new();
     let mut add = |commit: &str, s: Source| {
@@ -408,13 +408,40 @@ fn candidate_index(cfg: &Config, base_ref: &str, arch: &str, log: &mut dyn FnMut
         if dirs.is_empty() {
             continue;
         }
-        let sub = git(repo, &["show", &format!("{commit}:build-config.json")]).and_then(|t| crate::specresolve::subrelease_in(&t));
+        // what the head produces at the ISO's subrelease when it is pinned,
+        // else at the head's own
+        let sub = pinned.or_else(|| git(repo, &["show", &format!("{commit}:build-config.json")]).and_then(|t| crate::specresolve::subrelease_in(&t)));
         for (pkg, (v, r, _, tail)) in produced_at(repo, &commit, sub, arch, Some(&dirs)) {
             let key = if tail { format!("{pkg}-{v}-{r}.*") } else { format!("{pkg}-{v}-{r}") };
             index.entry(key).or_default().extend(sources.iter().cloned());
         }
     }
     index
+}
+
+/// The photon-subrelease `iso` was pinned to: the cache record's
+/// `subrelease <n>` line (written since the subrelease axis), else the
+/// `-sr<n>` the cache directory adds to the stored name. None is the tree's own.
+fn iso_subrelease(cfg: &Config, iso: &Path, name: &IsoName) -> Option<u32> {
+    if let Some(dir) = cache_entry(cfg, iso) {
+        if let Ok(t) = fs::read_to_string(dir.join("inputs.txt")) {
+            if let Some(n) = recorded_subrelease(&t) {
+                return Some(n);
+            }
+        }
+    }
+    name_subrelease(&name.build)
+}
+
+/// `subrelease 91 (pinned; ...)` in a cache record.
+pub fn recorded_subrelease(inputs: &str) -> Option<u32> {
+    inputs.lines().find_map(|l| l.strip_prefix("subrelease ")?.split_whitespace().next()?.parse().ok())
+}
+
+/// The `-sr<nn>` ending of a stored ISO's build part.
+pub fn name_subrelease(build: &str) -> Option<u32> {
+    let (_, n) = build.rsplit_once("-sr")?;
+    (n.len() == 2 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok())?
 }
 
 /// The cache entry that links to `iso`, if any: its directory.
@@ -621,6 +648,9 @@ pub struct Report {
     /// What a cache entry that links to it recorded, if one does.
     pub recorded_sha256: Option<String>,
     pub log: Option<String>,
+    /// The photon-subrelease the ISO was pinned to, which the base and the
+    /// PR heads are compared at; None is the tree's own.
+    pub subrelease: Option<u32>,
 }
 
 impl Report {
@@ -630,6 +660,13 @@ impl Report {
         m.push_str(&format!("| Build | `{}` |\n", if self.name.build.is_empty() { "-" } else { &self.name.build }));
         m.push_str(&format!("| Release | {} |\n", if self.name.release.is_empty() { "-" } else { &self.name.release }));
         m.push_str(&format!("| Architecture | {} |\n", if self.name.arch.is_empty() { "-" } else { &self.name.arch }));
+        m.push_str(&format!(
+            "| Subrelease | {} |\n",
+            match self.subrelease {
+                Some(n) => format!("{n} (pinned; the base and the PRs are compared at {n})"),
+                None => "the base's own".to_string(),
+            }
+        ));
         m.push_str(&format!("| Size | {:.2} GB |\n", self.size as f64 / 1e9));
         m.push_str(&format!("| Written | {} |\n", self.modified));
         m.push_str(&format!("| sha256 | `{}` |\n", self.sha256));
@@ -724,6 +761,7 @@ fn report(
     index: &BTreeMap<String, BTreeSet<Source>>,
     upstream_head: &str,
     fork_head: &str,
+    pinned: Option<u32>,
 ) -> Result<Report, String> {
     let file = iso.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let meta = fs::metadata(iso).map_err(|e| format!("{}: {e}", iso.display()))?;
@@ -788,12 +826,15 @@ fn report(
     let mut kernel_bound: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let base_unknown = resolved.is_none();
     if let Some((repo, full)) = &resolved {
-        if !produced.contains_key(full) {
-            let sub = git(repo, &["show", &format!("{full}:build-config.json")]).and_then(|t| crate::specresolve::subrelease_in(&t));
+        // the base as the ISO's subrelease builds it: a pinned ISO's packages
+        // come from that subrelease's copies (SPECS/91/* at 91)
+        let key = format!("{full}@{pinned:?}");
+        if !produced.contains_key(&key) {
+            let sub = pinned.or_else(|| git(repo, &["show", &format!("{full}:build-config.json")]).and_then(|t| crate::specresolve::subrelease_in(&t)));
             let arch = if name.arch.is_empty() { std::env::consts::ARCH } else { name.arch.as_str() };
-            produced.insert(full.clone(), produced_at(repo, full, sub, arch, None));
+            produced.insert(key.clone(), produced_at(repo, full, sub, arch, None));
         }
-        let made = &produced[full];
+        let made = &produced[&key];
         let tags: Vec<(String, String)> = rpms
             .iter()
             .filter(|r| r.name == "linux" || r.name == "linux-esx")
@@ -838,7 +879,7 @@ fn report(
     }).and_then(|t| t.split_whitespace().next().map(str::to_string));
     let log = build_log(cfg, iso).map(|p| p.display().to_string());
     let sha256 = sha_of(cfg, iso, &meta)?;
-    Ok(Report { file, size: meta.len(), modified, name, base, base_note, rpms, from_sources, unattributed, kernel_bound, base_unknown, inputs, sha256, recorded_sha256, log })
+    Ok(Report { file, size: meta.len(), modified, name, base, base_note, rpms, from_sources, unattributed, kernel_bound, base_unknown, inputs, sha256, recorded_sha256, log, subrelease: pinned })
 }
 
 fn index_markdown(rows: &[Report], dir: &Path) -> String {
@@ -907,12 +948,23 @@ pub fn cli(args: &[String]) -> u8 {
     let upstream = fetch(&format!("https://github.com/{}.git", cfg.upstream), "upstream");
     let fork = fetch(&format!("https://github.com/{}.git", cfg.fork), "fork");
     let base_ref = if upstream.is_empty() { cfg.release.clone() } else { upstream.clone() };
-    let index = candidate_index(&cfg, &base_ref, std::env::consts::ARCH, &mut log);
+    // one candidate index per subrelease the ISOs were built at
+    let mut indexes: BTreeMap<Option<u32>, BTreeMap<String, BTreeSet<Source>>> = BTreeMap::new();
     let mut produced = BTreeMap::new();
     let mut rows = Vec::new();
     let mut rc = 0;
     for iso in &isos {
-        match report(&cfg, iso, &repos, &mut produced, &index, &upstream, &fork) {
+        let file = iso.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let pinned = iso_subrelease(&cfg, iso, &parse_name(&file));
+        if !indexes.contains_key(&pinned) {
+            if let Some(n) = pinned {
+                log(&format!("  PR heads at subrelease {n}"));
+            }
+            let idx = candidate_index(&cfg, &base_ref, std::env::consts::ARCH, pinned, &mut log);
+            indexes.insert(pinned, idx);
+        }
+        let index = &indexes[&pinned];
+        match report(&cfg, iso, &repos, &mut produced, index, &upstream, &fork, pinned) {
             Ok(r) => {
                 if let Err(e) = write_beside(&out, &format!("{}.md", r.file), &r.markdown()) {
                     eprintln!("  {e}");
@@ -1000,6 +1052,17 @@ mod tests {
     }
 
     #[test]
+    fn an_iso_s_subrelease_comes_from_its_record_or_its_name() {
+        assert_eq!(recorded_subrelease("release-base x\nsubrelease 91 (pinned; built in /w/sr91-root)\n"), Some(91));
+        assert_eq!(recorded_subrelease("release-base x\n"), None);
+        assert_eq!(name_subrelease("minimal-poi2.8-prebuilt-sr91"), Some(91));
+        assert_eq!(name_subrelease("full-poi2.8-equivalent-hyperv-sr90"), Some(90));
+        assert_eq!(name_subrelease("minimal-poi2.8-prebuilt"), None);
+        assert_eq!(name_subrelease("x-sr9"), None);
+        assert_eq!(parse_name("minimal-poi2.8-prebuilt-sr91__photon-minimal-5.0-e8d9ad896e.x86_64.iso").build, "minimal-poi2.8-prebuilt-sr91");
+    }
+
+    #[test]
     fn names_as_sharukhan_stores_them() {
         let n = parse_name("minimal-poi2.8-prebuilt__20261107T102122Z-photon-minimal-5.0-543809d2a7.x86_64.iso");
         assert_eq!((n.build.as_str(), n.release.as_str(), n.commit.as_str(), n.arch.as_str()), ("minimal-poi2.8-prebuilt", "5.0", "543809d2a7", "x86_64"));
@@ -1029,6 +1092,7 @@ mod tests {
             sha256: "a".repeat(64),
             recorded_sha256: Some("b".repeat(64)),
             log: None,
+            subrelease: None,
         };
         let m = r.markdown();
         assert!(m.contains("| systemd | 262.2-1 |"));
