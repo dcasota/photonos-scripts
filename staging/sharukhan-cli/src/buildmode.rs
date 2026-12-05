@@ -304,6 +304,11 @@ pub struct BuildSpec {
     pub img: ImgType,
     pub canister: CanisterMode,
     pub canister_nevr: Option<String>,
+    /// Phase B links a canister an earlier phase A left in the stage, with no
+    /// phase A in this build: the purge may still remove it (built from other
+    /// content at the same NEVR, or set aside for another subrelease), which
+    /// the cascade then reports as LOCAL_CANISTER_GONE before make.
+    pub canister_from_stage: bool,
     /// Compose an image from a stage whose phase-B kernels are already proven,
     /// instead of purging and rebuilding them. Never set by default: it is
     /// only safe when the kernels in the stage postdate the canister, which
@@ -372,6 +377,7 @@ impl BuildSpec {
             img: ImgType::parse(img)?,
             canister,
             canister_nevr: nevr,
+            canister_from_stage: false,
             compose_only: false,
             injections: Vec::new(),
             prebuild: Vec::new(),
