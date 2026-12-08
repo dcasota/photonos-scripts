@@ -2341,6 +2341,7 @@ function CheckURLHealth {
     $ignore=@()
     [System.string]$Warning=""
     [System.string]$ArchivationDate=""
+    $M57Source0Dir=$false
 
     # IN CASE OF DEBUG: UNCOMMENT AND DEBUG FROM HERE
     # -----------------------------------------------
@@ -2588,6 +2589,8 @@ function CheckURLHealth {
         $UpdateURL="https://ftp.sendmail.org/sendmail.8.18.2.tar.gz"
         $HealthUpdateURL="200"
         $UpdateAvailable="8.18.2"
+        # opt-in: SPECS_NEW Source0 moves from snapshots/ to the release's directory
+        $M57Source0Dir=$true
     }
 
     if ($currentTask.spec -eq "vsftpd.spec")
@@ -2606,7 +2609,9 @@ function CheckURLHealth {
     # older or unparsable pin is dropped so the dynamic detection result
     # stands. ArchivationDate is kept either way, as in C. Compared against
     # the cut form ($version), as every detection path is. Nothing above
-    # sets $UpdateAvailable except the pins.
+    # sets $UpdateAvailable except the pins. $M57PinnedURL (Source0 moves
+    # to the pin's directory in SPECS_NEW) is set only for a pin that opts
+    # in with $M57Source0Dir, i.e. sendmail.
     $M57PinSameVersion = $false
     $M57PinnedURL = ""
     if ($UpdateAvailable -ne "") {
@@ -2617,7 +2622,7 @@ function CheckURLHealth {
             $UpdateURL = ""
             $HealthUpdateURL = ""
         }
-        else { $M57PinnedURL = $UpdateURL }
+        elseif ($M57Source0Dir) { $M57PinnedURL = $UpdateURL }
     }
 
     # the logic for raspberrypi/linux.git is complex because of the multiple branches and the fact that the spec file does not contain the branch information. Hence, the branch is determined by the photon release and not by the spec file version. This logic must be checked from time to time.

@@ -182,7 +182,8 @@ static char *expand_name_version(const char *tmpl, size_t len,
  * https://ftp.sendmail.org/sendmail.8.18.2.tar.gz. When the Source0 file
  * name, expanded for the new version, is the pinned file name, move the
  * Source0 URL into the pinned URL's directory and keep the file name
- * template (macros included). Returns the new line, or NULL to keep the
+ * template (macros included). check_urlhealth passes a pin only when it
+ * opts in (pr_m57_source0_pin: sendmail). Returns the new line, or NULL to keep the
  * line as it is (no pin, a different file name, a query string, a macro
  * other than %{name}/%{version}, or already the same directory). */
 static char *source0_in_pinned_dir(const char *line, const char *name,

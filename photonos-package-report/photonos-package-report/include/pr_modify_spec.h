@@ -31,7 +31,8 @@
  * packaging format. NULL or empty means "leave Source0 untouched"
  * (default behaviour). Mirrors PS L1496-1505 + L5392-5394.
  *
- * pinned_url is the hand-pinned (M57) update URL, or NULL. When the
+ * pinned_url is the M57 pin URL of a pin opted in via pr_m57_source0_pin
+ * (only sendmail), or NULL. When the
  * Source0 file name, expanded for the new version, equals the pinned
  * file name, Source0 moves into the pinned URL's directory (sendmail:
  * snapshots/ -> top level). NULL or empty leaves Source0 untouched. */
