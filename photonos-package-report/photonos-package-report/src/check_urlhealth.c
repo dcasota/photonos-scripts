@@ -3131,6 +3131,7 @@ char *check_urlhealth(pr_task_t                       *task,
      * the residual gap. Below we compute SHA via the standard
      * cache-aware pipeline used by the github-tag / scraper / PyPI paths,
      * so PS-preserved cache bytes flow into col9 here too. */
+    const char *m57_pinned_url = NULL;   /* the pin that stands, for modify_spec */
     {
         static const struct { const char *spec, *url, *ver, *archdate; } k_hard[] = {
             {"cdrkit.spec",             "https://deb.debian.org/debian/pool/main/c/cdrkit/cdrkit_1.1.11.orig.tar.gz", "1.1.11", "2021-10-10"},
@@ -3183,6 +3184,7 @@ char *check_urlhealth(pr_task_t                       *task,
             free(state.UpdateAvailable); state.UpdateAvailable = dup_or_empty(k_hard[i].ver);
             free(state.UpdateURL);       state.UpdateURL       = dup_or_empty(k_hard[i].url);
             free(state.HealthUpdateURL); state.HealthUpdateURL = dup_or_empty("200");
+            m57_pinned_url = k_hard[i].url;
             char *base = pr_basename_from_url(k_hard[i].url);   /* ($UpdateURL -split '/')[-1] */
             free(state.UpdateDownloadName);
             state.UpdateDownloadName = download_name_post(base, task->Name, task->Spec);
@@ -3322,6 +3324,7 @@ char *check_urlhealth(pr_task_t                       *task,
                                     state.UpdateAvailable, sha_line,
                                     is_openjdk8, NULL,
                                     state.Source0NewExt, /* M158 */
+                                    m57_pinned_url,
                                     "SPECS_NEW_C");
                 free(sha_line);
             }

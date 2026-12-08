@@ -29,7 +29,12 @@
 /* M158: source0_new_ext (e.g. ".tar.gz", ".tar.xz") rewrites the Source0
  * line's literal extension when the M81/M157 ext-fallback adopted a new
  * packaging format. NULL or empty means "leave Source0 untouched"
- * (default behaviour). Mirrors PS L1496-1505 + L5392-5394. */
+ * (default behaviour). Mirrors PS L1496-1505 + L5392-5394.
+ *
+ * pinned_url is the hand-pinned (M57) update URL, or NULL. When the
+ * Source0 file name, expanded for the new version, equals the pinned
+ * file name, Source0 moves into the pinned URL's directory (sendmail:
+ * snapshots/ -> top level). NULL or empty leaves Source0 untouched. */
 int pr_modify_spec_file(const pr_task_t *task,
                         const char      *working_dir,
                         const char      *upstreams_dir,
@@ -39,6 +44,7 @@ int pr_modify_spec_file(const pr_task_t *task,
                         int              openjdk8,
                         const char      *commit_id,
                         const char      *source0_new_ext,
+                        const char      *pinned_url,
                         const char      *out_subdir);
 
 #endif /* PR_MODIFY_SPEC_H */

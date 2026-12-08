@@ -107,7 +107,7 @@ static void test_default_spec(const char *tmp)
 
     int rc = pr_modify_spec_file(t, tmp, tmp, "photon-5.0",
                                  "1.2.5", "%define sha512 foo=NEWHASH",
-                                 0, NULL, NULL, "SPECS_NEW_C");
+                                 0, NULL, NULL, NULL, "SPECS_NEW_C");
     EXPECT(rc == 0);
 
     char out_path[1024];
@@ -154,7 +154,7 @@ static void test_openjdk8_version(const char *tmp)
                              lines, sizeof lines / sizeof lines[0]);
     int rc = pr_modify_spec_file(t, tmp, tmp, "photon-3.0",
                                  "402b05", "%define sha512 openjdk=NEW",
-                                 1 /* openjdk8 */, NULL, NULL, "SPECS_NEW_C");
+                                 1 /* openjdk8 */, NULL, NULL, NULL, "SPECS_NEW_C");
     EXPECT(rc == 0);
 
     char out_path[1024];
@@ -187,7 +187,7 @@ static void test_subversion_and_commit_id(const char *tmp)
                              lines, sizeof lines / sizeof lines[0]);
     int rc = pr_modify_spec_file(t, tmp, tmp, "photon-6.0",
                                  "1.1", "%define sha512 netcat=NEW",
-                                 0, "deadbeef", NULL, "SPECS_NEW_C");
+                                 0, "deadbeef", NULL, NULL, "SPECS_NEW_C");
     EXPECT(rc == 0);
     char out_path[1024];
     snprintf(out_path, sizeof out_path,
@@ -225,7 +225,7 @@ static void test_changelog_author_default(const char *tmp)
                              lines, sizeof lines / sizeof lines[0]);
     int rc = pr_modify_spec_file(t, tmp, tmp, "photon-master",
                                  "2.0", "%define sha512 foo=NEW",
-                                 0, NULL, NULL, "SPECS_NEW_C");
+                                 0, NULL, NULL, NULL, "SPECS_NEW_C");
     EXPECT(rc == 0);
     char out_path[1024];
     snprintf(out_path, sizeof out_path,
@@ -257,7 +257,7 @@ static void test_changelog_author_override(const char *tmp)
                              lines, sizeof lines / sizeof lines[0]);
     int rc = pr_modify_spec_file(t, tmp, tmp, "photon-6.0",
                                  "0.2", "%define sha512 bar=NEW",
-                                 0, NULL, NULL, "SPECS_NEW_C");
+                                 0, NULL, NULL, NULL, "SPECS_NEW_C");
     EXPECT(rc == 0);
     char out_path[1024];
     snprintf(out_path, sizeof out_path,
@@ -288,13 +288,96 @@ static void test_asc_suffix_strip(const char *tmp)
                              lines, sizeof lines / sizeof lines[0]);
     int rc = pr_modify_spec_file(t, tmp, tmp, "photon-dev",
                                  "2.0.tar.asc", "%define sha512 foo=NEW",
-                                 0, NULL, NULL, "SPECS_NEW_C");
+                                 0, NULL, NULL, NULL, "SPECS_NEW_C");
     EXPECT(rc == 0);
     /* .asc stripped from the filename — PS L 1473. */
     char out_path[1024];
     snprintf(out_path, sizeof out_path,
              "%s/photon-dev/SPECS_NEW_C/foo/foo-2.0.tar.spec", tmp);
     EXPECT(file_exists(out_path));
+    free_task(t);
+}
+
+/* M57 pin in another directory: sendmail.spec (Photon 5.0/6.0) takes
+ * 8.18.1.10 from ftp.sendmail.org/snapshots/, the pinned 8.18.2 release
+ * is at the top level. Source0 moves to the pin's directory and keeps its
+ * %{version} template; Source1 (after Source0) is kept. */
+static void test_pinned_url_moves_source0(const char *tmp)
+{
+    fprintf(stderr, "[test_pinned_url_moves_source0]\n");
+    const char *lines[] = {
+        "Name:             sendmail",
+        "Version:          8.18.1.10",
+        "Release:          3%{?dist}",
+        "Source0: https://ftp.sendmail.org/snapshots/sendmail.%{version}.tar.gz",
+        "Source1: %{name}.sysusers",
+        "%changelog",
+    };
+    pr_task_t *t = make_task("sendmail", "sendmail.spec", tmp, "photon-5.0",
+                             lines, sizeof lines / sizeof lines[0]);
+    int rc = pr_modify_spec_file(t, tmp, tmp, "photon-5.0",
+                                 "8.18.2", "%define sha512 sendmail=NEW",
+                                 0, NULL, NULL,
+                                 "https://ftp.sendmail.org/sendmail.8.18.2.tar.gz",
+                                 "SPECS_NEW_C");
+    EXPECT(rc == 0);
+    char out_path[1024];
+    snprintf(out_path, sizeof out_path,
+             "%s/photon-5.0/SPECS_NEW_C/sendmail/sendmail-8.18.2.spec", tmp);
+    char *body = slurp(out_path);
+    EXPECT(body != NULL);
+    if (body) {
+        EXPECT(strstr(body, "Source0: https://ftp.sendmail.org/sendmail.%{version}.tar.gz\n") != NULL);
+        EXPECT(strstr(body, "snapshots/") == NULL);
+        EXPECT(strstr(body, "Source1: %{name}.sysusers") != NULL);
+        EXPECT(strstr(body, "%define sha512 sendmail=NEW") != NULL);
+        free(body);
+    }
+    free_task(t);
+}
+
+/* A pin whose file name differs from the Source0 file name (cdrkit's
+ * Debian .orig tarball), and no pin at all, leave Source0 as it is. */
+static void test_pinned_url_other_file_keeps_source0(const char *tmp)
+{
+    fprintf(stderr, "[test_pinned_url_other_file_keeps_source0]\n");
+    const char *lines[] = {
+        "Name:           cdrkit",
+        "Version:        1.1.9",
+        "Release:        1%{?dist}",
+        "Source0:        http://gd.tuwien.ac.at/utils/schilling/cdrtools/%{name}-%{version}.tar.gz",
+        "%changelog",
+    };
+    pr_task_t *t = make_task("cdrkit", "cdrkit.spec", tmp, "photon-5.0",
+                             lines, sizeof lines / sizeof lines[0]);
+    int rc = pr_modify_spec_file(t, tmp, tmp, "photon-5.0",
+                                 "1.1.11", "%define sha512 cdrkit=NEW",
+                                 0, NULL, NULL,
+                                 "https://deb.debian.org/debian/pool/main/c/cdrkit/cdrkit_1.1.11.orig.tar.gz",
+                                 "SPECS_NEW_C");
+    EXPECT(rc == 0);
+    char out_path[1024];
+    snprintf(out_path, sizeof out_path,
+             "%s/photon-5.0/SPECS_NEW_C/cdrkit/cdrkit-1.1.11.spec", tmp);
+    char *body = slurp(out_path);
+    EXPECT(body != NULL);
+    if (body) {
+        EXPECT(strstr(body, "Source0:        http://gd.tuwien.ac.at/utils/schilling/cdrtools/%{name}-%{version}.tar.gz\n") != NULL);
+        free(body);
+    }
+
+    rc = pr_modify_spec_file(t, tmp, tmp, "photon-5.0",
+                             "1.1.12", "%define sha512 cdrkit=NEW",
+                             0, NULL, NULL, NULL, "SPECS_NEW_C");
+    EXPECT(rc == 0);
+    snprintf(out_path, sizeof out_path,
+             "%s/photon-5.0/SPECS_NEW_C/cdrkit/cdrkit-1.1.12.spec", tmp);
+    body = slurp(out_path);
+    EXPECT(body != NULL);
+    if (body) {
+        EXPECT(strstr(body, "Source0:        http://gd.tuwien.ac.at/utils/schilling/cdrtools/%{name}-%{version}.tar.gz\n") != NULL);
+        free(body);
+    }
     free_task(t);
 }
 
@@ -312,6 +395,8 @@ int main(void)
     test_changelog_author_default(tmpdir);
     test_changelog_author_override(tmpdir);
     test_asc_suffix_strip(tmpdir);
+    test_pinned_url_moves_source0(tmpdir);
+    test_pinned_url_other_file_keeps_source0(tmpdir);
 
     /* Cleanup. */
     snprintf(cmd, sizeof cmd, "rm -rf %s", tmpdir); system(cmd);
