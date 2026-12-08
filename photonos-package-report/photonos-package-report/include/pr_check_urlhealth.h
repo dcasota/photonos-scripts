@@ -55,4 +55,10 @@ char *check_urlhealth(pr_task_t                       *task,
                       const char                      *exclusion_list,
                       const char                      *working_dir);
 
+/* The M57 pin URL for `spec` when that pin is opted in to moving the
+ * rewritten spec's Source0 into the pin's directory (only sendmail.spec),
+ * else NULL. check_urlhealth passes it to pr_modify_spec_file only when
+ * the pin is applied (newer than the spec). */
+const char *pr_m57_source0_pin(const char *spec);
+
 #endif /* PR_CHECK_URLHEALTH_H */

@@ -135,6 +135,97 @@ static char *file_name_version(const char *v)
     return out;
 }
 
+/* Append `n` bytes of `s` to the heap string *buf (length *len). */
+static int append_n(char **buf, size_t *len, const char *s, size_t n)
+{
+    char *nb = realloc(*buf, *len + n + 1);
+    if (nb == NULL) return -1;
+    memcpy(nb + *len, s, n);
+    *len += n;
+    nb[*len] = '\0';
+    *buf = nb;
+    return 0;
+}
+
+/* The Source0 file name template `tmpl` (`len` bytes) with %{name} and
+ * %{version} expanded. NULL when any other macro is left. */
+static char *expand_name_version(const char *tmpl, size_t len,
+                                 const char *name, const char *version)
+{
+    char  *out = NULL;
+    size_t ol  = 0;
+    if (append_n(&out, &ol, "", 0) != 0) return NULL;
+    size_t i = 0;
+    while (i < len) {
+        int rc;
+        if (len - i >= 7 && strncmp(tmpl + i, "%{name}", 7) == 0) {
+            rc = append_n(&out, &ol, name, strlen(name));
+            i += 7;
+        } else if (len - i >= 10 && strncmp(tmpl + i, "%{version}", 10) == 0) {
+            rc = append_n(&out, &ol, version, strlen(version));
+            i += 10;
+        } else if (tmpl[i] == '%') {
+            free(out);
+            return NULL;
+        } else {
+            rc = append_n(&out, &ol, tmpl + i, 1);
+            i++;
+        }
+        if (rc != 0) { free(out); return NULL; }
+    }
+    return out;
+}
+
+/* A hand-pinned (M57) update URL can sit in a different directory than the
+ * one the spec's Source0 names: sendmail.spec takes 8.18.1.10 from
+ * https://ftp.sendmail.org/snapshots/, while release 8.18.2 is at
+ * https://ftp.sendmail.org/sendmail.8.18.2.tar.gz. When the Source0 file
+ * name, expanded for the new version, is the pinned file name, move the
+ * Source0 URL into the pinned URL's directory and keep the file name
+ * template (macros included). check_urlhealth passes a pin only when it
+ * opts in (pr_m57_source0_pin: sendmail). Returns the new line, or NULL to keep the
+ * line as it is (no pin, a different file name, a query string, a macro
+ * other than %{name}/%{version}, or already the same directory). */
+static char *source0_in_pinned_dir(const char *line, const char *name,
+                                   const char *version, const char *pinned_url)
+{
+    if (pinned_url == NULL || pinned_url[0] == '\0') return NULL;
+    if (strchr(pinned_url, '?') != NULL || strstr(pinned_url, "://") == NULL) return NULL;
+    const char *pslash = strrchr(pinned_url, '/');
+    if (pslash == NULL || pslash[1] == '\0') return NULL;
+    const size_t pdir_len = (size_t)(pslash + 1 - pinned_url);
+
+    const char *key = strcasestr(line, "Source0:");
+    if (key == NULL) return NULL;
+    const char *u = key + 8;
+    while (*u == ' ' || *u == '\t') u++;
+    const char *ue = u;
+    while (*ue && *ue != ' ' && *ue != '\t' && *ue != '\r' && *ue != '\n') ue++;
+    const char *sep = strstr(u, "://");
+    if (sep == NULL || sep >= ue) return NULL;
+    const char *slash = NULL;
+    for (const char *p = u; p < ue; p++) if (*p == '/') slash = p;
+    if (slash == NULL || slash + 1 >= ue || slash < sep + 3) return NULL;
+    const size_t dir_len = (size_t)(slash + 1 - u);
+
+    char *file = expand_name_version(slash + 1, (size_t)(ue - slash - 1), name, version);
+    if (file == NULL) return NULL;
+    const int same_file = strcmp(file, pslash + 1) == 0;
+    free(file);
+    if (!same_file) return NULL;
+    if (dir_len == pdir_len && strncmp(u, pinned_url, dir_len) == 0) return NULL;
+
+    char  *out = NULL;
+    size_t ol  = 0;
+    if (append_n(&out, &ol, line, (size_t)(u - line)) != 0
+        || append_n(&out, &ol, pinned_url, pdir_len) != 0
+        || append_n(&out, &ol, slash + 1, strlen(slash + 1)) != 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
 int pr_modify_spec_file(const pr_task_t *task,
                         const char      *working_dir,
                         const char      *upstreams_dir,
@@ -144,6 +235,7 @@ int pr_modify_spec_file(const pr_task_t *task,
                         int              openjdk8,
                         const char      *commit_id,
                         const char      *source0_new_ext,
+                        const char      *pinned_url,
                         const char      *out_subdir)
 {
     if (task == NULL || task->Spec == NULL || task->Name == NULL) return -1;
@@ -283,7 +375,11 @@ int pr_modify_spec_file(const pr_task_t *task,
                     swapped = NULL;
                 }
             }
+            char *moved = source0_in_pinned_dir(src0_line, task->Name,
+                                                version_value, pinned_url);
+            if (moved) src0_line = moved;
             EMIT(src0_line);
+            free(moved);
             free(swapped);
             if (sha_line && sha_line[0]) EMIT(sha_line);
         } else if (ilike_prefix(line, "%changelog")) {

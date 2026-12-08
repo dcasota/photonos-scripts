@@ -1465,7 +1465,9 @@ function ModifySpecFile {
         [parameter(Mandatory = $false)]
         [string]$CommitId = "",
         [parameter(Mandatory = $false)]
-        [string]$Source0NewExt = ""
+        [string]$Source0NewExt = "",
+        [parameter(Mandatory = $false)]
+        [string]$PinnedURL = ""
     )
     $SpecFile = join-path -path (join-path -path (join-path -path (join-path -path "$WorkingDir" -childpath "$photonDir") -childpath "SPECS") -childpath "$Name") -childpath "$SpecFileName"
     if (!(Test-Path $SpecFile)) {
@@ -1483,11 +1485,17 @@ function ModifySpecFile {
     $authorMail  = if ($null -ne $global:emailAddress -and $global:emailAddress -ne "") { $global:emailAddress } else { "firstname.lastname@broadcom.com" }
     $line1=[system.string]::concat("* ",$DateEntry," ",$authorFirst," ",$authorLast," <",$authorMail,"> ",$Update,"-1")
 
-    $skip=$false
+    # Source0 used to skip "the line after Source0:" unconditionally ($skip),
+    # assuming it is the old `%define sha512 <name>=<hex>` line. Photon 5.0
+    # specs put that define BEFORE Source0, so the skipped line was whatever
+    # followed Source0 -- sendmail.spec lost `Source1: %{name}.sysusers`.
+    # Drop exactly the checksum defines the new $SHALine replaces, wherever
+    # they are, and nothing else (C: modify_spec.c, photonos-scripts #326).
+    $replaceSha = -not [string]::IsNullOrEmpty($SHALine)
     $FileModified = @()
     Foreach ($line in $object)
     {
-        if ($skip -eq $false)
+        if (-not ($replaceSha -and ($line -cmatch '^[ \t]*%(define|global) (sha1|sha256|sha512) ')))
         {
             if ($line -ilike '*Version:*') {
                 if ($OpenJDK8) {$line = $line -replace 'Version:.+$', "Version:        1.8.0.$Update"}
@@ -1505,9 +1513,26 @@ function ModifySpecFile {
                 if (-not [string]::IsNullOrEmpty($Source0NewExt)) {
                     $line = $line -replace '(\.tar\.(xz|gz|bz2)|\.tgz|\.zip)([^/]*)$', ($Source0NewExt + '$3')
                 }
+                # A hand-pinned (M57) update URL can sit in another directory
+                # than the one Source0 names: sendmail.spec takes 8.18.1.10
+                # from ftp.sendmail.org/snapshots/, release 8.18.2 is at
+                # https://ftp.sendmail.org/sendmail.8.18.2.tar.gz. When the
+                # Source0 file name, expanded for the new version, is the
+                # pinned file name, move Source0 into the pinned directory and
+                # keep the file name template (C: modify_spec.c).
+                if (($PinnedURL -ne "") -and ($PinnedURL -notmatch '\?') -and ($PinnedURL -match '^(.+://.*/)([^/]+)$')) {
+                    $pinDir = $Matches[1]; $pinFile = $Matches[2]
+                    if ($line -match '^(.*?Source0:[ \t]*)([^ \t]+://[^ \t]*/)([^/ \t]+)(.*)$') {
+                        $s0Head = $Matches[1]; $s0Dir = $Matches[2]; $s0File = $Matches[3]; $s0Tail = $Matches[4]
+                        $s0Version = if ($OpenJDK8) { "1.8.0.$Update" } else { $Update }
+                        $s0Expanded = $s0File.Replace('%{name}', $Name).Replace('%{version}', $s0Version)
+                        if ((-not $s0Expanded.Contains('%')) -and ($s0Expanded -ceq $pinFile) -and ($s0Dir -cne $pinDir)) {
+                            $line = $s0Head + $pinDir + $s0File + $s0Tail
+                        }
+                    }
+                }
                 $FileModified += $line
                 $FileModified += $SHALine
-                $skip=$true
             }
             elseif ($line -ilike '%changelog*')
             {
@@ -1526,7 +1551,6 @@ function ModifySpecFile {
             }
             else {$FileModified += $line}
         }
-        else {$skip = $false}
     }
 
     if ($null -ne $FileModified) {
@@ -2317,6 +2341,7 @@ function CheckURLHealth {
     $ignore=@()
     [System.string]$Warning=""
     [System.string]$ArchivationDate=""
+    $M57Source0Dir=$false
 
     # IN CASE OF DEBUG: UNCOMMENT AND DEBUG FROM HERE
     # -----------------------------------------------
@@ -2564,6 +2589,8 @@ function CheckURLHealth {
         $UpdateURL="https://ftp.sendmail.org/sendmail.8.18.2.tar.gz"
         $HealthUpdateURL="200"
         $UpdateAvailable="8.18.2"
+        # opt-in: SPECS_NEW Source0 moves from snapshots/ to the release's directory
+        $M57Source0Dir=$true
     }
 
     if ($currentTask.spec -eq "vsftpd.spec")
@@ -2571,6 +2598,31 @@ function CheckURLHealth {
         $UpdateURL="https://security.appspot.com/downloads/vsftpd-3.0.5.tar.gz"
         $HealthUpdateURL="200"
         $UpdateAvailable="3.0.5"
+    }
+
+    # M57 guard (C: check_urlhealth.c, photonos-scripts #326): a pinned
+    # version above is an update only while it is NEWER than what the spec
+    # builds. The pins are maintained by hand, so a spec moves past its pin
+    # (mpc 1.4.1 vs pin 1.3.1, libtiff 4.7.2 vs 4.7.1) or reaches it (cdrkit
+    # 1.1.11, python-ruamel-yaml 0.19.1). An equal pin reports
+    # "(same version)" after detection (see $M57PinSameVersion below); an
+    # older or unparsable pin is dropped so the dynamic detection result
+    # stands. ArchivationDate is kept either way, as in C. Compared against
+    # the cut form ($version), as every detection path is. Nothing above
+    # sets $UpdateAvailable except the pins. $M57PinnedURL (Source0 moves
+    # to the pin's directory in SPECS_NEW) is set only for a pin that opts
+    # in with $M57Source0Dir, i.e. sendmail.
+    $M57PinSameVersion = $false
+    $M57PinnedURL = ""
+    if ($UpdateAvailable -ne "") {
+        $m57Cmp = Compare-VersionStrings -Namelatest $UpdateAvailable -Version $version
+        if ($m57Cmp -ne 1) {
+            $M57PinSameVersion = ($m57Cmp -eq 0)
+            $UpdateAvailable = ""
+            $UpdateURL = ""
+            $HealthUpdateURL = ""
+        }
+        elseif ($M57Source0Dir) { $M57PinnedURL = $UpdateURL }
     }
 
     # the logic for raspberrypi/linux.git is complex because of the multiple branches and the fact that the spec file does not contain the branch information. Hence, the branch is determined by the photon release and not by the spec file version. This logic must be checked from time to time.
@@ -4813,6 +4865,15 @@ function CheckURLHealth {
             }
         }
     }
+    # M57 guard, second half: a pin equal to the spec version reports
+    # "(same version)" whatever detection found, and no update URL (C:
+    # check_urlhealth.c, applied after detection there).
+    if ($M57PinSameVersion) {
+        $UpdateAvailable = "(same version)"
+        $UpdateURL = ""
+        $HealthUpdateURL = ""
+        $UpdateDownloadName = ""
+    }
     # -------------------------------------------------------------------------------------------------------------------
     # Signalization of not accessible or archived repositories
     # -------------------------------------------------------------------------------------------------------------------
@@ -5463,9 +5524,11 @@ function CheckURLHealth {
         # was never assigned in this scope (ext-fallback didn't fire). Same
         # default-via-coalesce pattern as other optional parameters.
         $s0NewExt = if ($null -ne $source0NewExt) { $source0NewExt } else { "" }
-        if ($currentTask.Spec -ilike 'openjdk8.spec') {ModifySpecFile -SpecFileName $currentTask.spec -WorkingDir $WorkingDir -PhotonDir $photonDir -UpstreamsDir $UpstreamsDir -Name $currentTask.name -Update $UpdateAvailable -UpdateDownloadFile $UpdateDownloadFile -OpenJDK8 $true -SHALine $SHALine -Source0NewExt $s0NewExt}
-        elseif ($currentTask.Spec -ilike 'netcat.spec') {ModifySpecFile -SpecFileName $currentTask.spec -WorkingDir $WorkingDir -PhotonDir $photonDir -UpstreamsDir $UpstreamsDir -Name $currentTask.name -Update $UpdateAvailable -UpdateDownloadFile $UpdateDownloadFile -OpenJDK8 $false -SHALine $SHALine -CommitId $Script:netcatCommitId -Source0NewExt $s0NewExt}
-        else {ModifySpecFile -SpecFileName $currentTask.spec -WorkingDir $WorkingDir -PhotonDir $photonDir -UpstreamsDir $UpstreamsDir -Name $currentTask.name -Update $UpdateAvailable -UpdateDownloadFile $UpdateDownloadFile -OpenJDK8 $false -SHALine $SHALine -Source0NewExt $s0NewExt}
+        # The M57 pin, while it is still the update URL detection left.
+        $pinnedURL = if (($M57PinnedURL -ne "") -and ($UpdateURL -eq $M57PinnedURL)) { $M57PinnedURL } else { "" }
+        if ($currentTask.Spec -ilike 'openjdk8.spec') {ModifySpecFile -SpecFileName $currentTask.spec -WorkingDir $WorkingDir -PhotonDir $photonDir -UpstreamsDir $UpstreamsDir -Name $currentTask.name -Update $UpdateAvailable -UpdateDownloadFile $UpdateDownloadFile -OpenJDK8 $true -SHALine $SHALine -Source0NewExt $s0NewExt -PinnedURL $pinnedURL}
+        elseif ($currentTask.Spec -ilike 'netcat.spec') {ModifySpecFile -SpecFileName $currentTask.spec -WorkingDir $WorkingDir -PhotonDir $photonDir -UpstreamsDir $UpstreamsDir -Name $currentTask.name -Update $UpdateAvailable -UpdateDownloadFile $UpdateDownloadFile -OpenJDK8 $false -SHALine $SHALine -CommitId $Script:netcatCommitId -Source0NewExt $s0NewExt -PinnedURL $pinnedURL}
+        else {ModifySpecFile -SpecFileName $currentTask.spec -WorkingDir $WorkingDir -PhotonDir $photonDir -UpstreamsDir $UpstreamsDir -Name $currentTask.name -Update $UpdateAvailable -UpdateDownloadFile $UpdateDownloadFile -OpenJDK8 $false -SHALine $SHALine -Source0NewExt $s0NewExt -PinnedURL $pinnedURL}
     }
 
     # ADR-0014 (Option B) row assembly: when PR_EMIT_MULTI_SHA is set,
