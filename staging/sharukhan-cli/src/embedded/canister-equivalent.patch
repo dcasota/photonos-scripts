@@ -104,16 +104,16 @@
 +++ b/SPECS/92/linux/linux-6.1-changelog.inc
 @@ -1,4 +1,11 @@
  %changelog
-+* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-7
++* Sun Dec 13 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-8
 +- Let a build create and link a canister equivalent to this kernel, as for
 +  6.12: phase A (canister_build=1 with canister_stamp_real=1) keeps
 +  canister_build on, drops the Patch tags listed twice and takes the refreshed
 +  0002, 0005 and 0008; phase B (canister_equivalent=1 plus
 +  fips_canister_override=<NEVR>) links the canister phase A built. With
 +  neither set the published canister is used and nothing changes.
- * Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-6
+ * Sun Dec 13 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-7
  - Refuse acvp_build and kat_build on architectures other than x86_64
- * Thu Dec 03 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.1.191-5
+ * Mon Dec 07 2026 Ankit Jain <ankit-aj.jain@broadcom.com> 6.1.191-6
 --- a/SPECS/92/linux/linux-6.1.inc
 +++ b/SPECS/92/linux/linux-6.1.inc
 @@ -28,10 +28,15 @@
@@ -137,8 +137,8 @@
  %global fips 0
  %endif
  
--Release:        6%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
-+Release:        7%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
+-Release:        7%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
++Release:        8%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
  
  %define uname_r %{version}-%{release}
  %define _modulesdir /lib/modules/%{uname_r}
@@ -172,7 +172,7 @@
 +++ b/SPECS/92/linux/linux-6.12-changelog.inc
 @@ -1,4 +1,24 @@
  %changelog
-+* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-4
++* Sun Dec 13 2026 Daniel Casota <dcasota@gmail.com> 6.12.121-4
 +- Let a build link a canister other than the published one, so a kernel with no
 +  official canister at its own level can be covered by an equivalent one built
 +  locally. canister_equivalent=1 plus fips_canister_override=<NEVR> selects it;
@@ -192,9 +192,9 @@
 +  version string. Hence a 0/1 flag plus a separate value macro.
 +- With canister_equivalent=1, undo the struct-mismatch annotations that describe
 +  the published canister only; the equivalent one is built from this tree.
- * Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-3
+ * Sun Dec 13 2026 Daniel Casota <dcasota@gmail.com> 6.12.121-3
  - Share canister_config.inc; build the canister against the current kernel
- * Mon Nov 30 2026 Shivani Agarwal <shivani.agarwal@broadcom.com> 6.12.119-2
+ * Thu Dec 10 2026 Shreenidhi Shedi <shreenidhi.shedi@broadcom.com> 6.12.121-2
 --- a/SPECS/92/linux/linux-6.12.inc
 +++ b/SPECS/92/linux/linux-6.12.inc
 @@ -69,9 +69,16 @@
@@ -255,20 +255,20 @@
 +++ b/SPECS/92/linux/linux-esx-6.1-changelog.inc
 @@ -1,4 +1,7 @@
  %changelog
-+* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-6
++* Sun Dec 13 2026 Daniel Casota <dcasota@gmail.com> 6.1.191-7
 +- Accept canister_equivalent / fips_canister_override as linux does, so this
 +  flavour links the equivalent 6.1 canister too.
+ * Mon Dec 07 2026 Ankit Jain <ankit-aj.jain@broadcom.com> 6.1.191-6
+ - Fixes CVE-2026-89708
  * Thu Dec 03 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.1.191-5
- - Apply CVE-2026-99676 patches only on aarch64
- * Wed Dec 02 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.1.191-4
 --- a/SPECS/92/linux/linux-esx-6.1.inc
 +++ b/SPECS/92/linux/linux-esx-6.1.inc
 @@ -29,7 +29,7 @@
  %global fips 0
  %endif
  
--Release:        5%{?dist}
-+Release:        6%{?dist}
+-Release:        6%{?dist}
++Release:        7%{?dist}
  
  %define uname_r %{version}-%{release}-esx
  %define _modulesdir /lib/modules/%{uname_r}
@@ -293,15 +293,15 @@
 +++ b/SPECS/92/linux/linux-esx-6.12-changelog.inc
 @@ -1,4 +1,10 @@
  %changelog
-+* Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-4
++* Sun Dec 13 2026 Daniel Casota <dcasota@gmail.com> 6.12.121-4
 +- Accept the same canister_equivalent / fips_canister_override pair as
 +  linux.spec, so this flavour - the one the ISO actually boots - can link a
 +  locally built canister too. It never builds one; it only links.
 +- With canister_equivalent=1, undo the struct-mismatch annotations that describe
 +  the published canister only; the equivalent one is built from this tree.
- * Fri Dec 04 2026 Daniel Casota <dcasota@gmail.com> 6.12.119-3
+ * Sun Dec 13 2026 Daniel Casota <dcasota@gmail.com> 6.12.121-3
  - Share canister_config.inc; %%ghost the files depmod generates
- * Mon Nov 30 2026 Shivani Agarwal <shivani.agarwal@broadcom.com> 6.12.119-2
+ * Thu Dec 10 2026 Shreenidhi Shedi <shreenidhi.shedi@broadcom.com> 6.12.121-2
 --- a/SPECS/92/linux/linux-esx-6.12.inc
 +++ b/SPECS/92/linux/linux-esx-6.12.inc
 @@ -38,7 +38,7 @@
