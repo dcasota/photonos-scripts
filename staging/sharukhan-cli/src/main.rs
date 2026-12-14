@@ -774,8 +774,8 @@ fn main() -> ExitCode {
             return ExitCode::from(64);
         }
         let b = baseline::effective_cfg(&cfg);
-        // the empty variant patches, so plan and the media gate see the pristine tree
-        if let Err(e) = baseline::write_patches(&b, &mut |_| {}) {
+        // the installer-only variant patches, so plan and the media gate see the baseline tree
+        if let Err(e) = baseline::ensure_patches(&b, &mut |l| eprintln!("{l}")) {
             eprintln!("sharukhan: --baseline: {e}");
             return ExitCode::from(64);
         }
@@ -2270,7 +2270,7 @@ fn cmd_branch_check(args: &Args) -> Result<(), String> {
         let inputs = match clone
             .join(".git")
             .is_dir()
-            .then(|| build::common_check_tree(&cfg, &clone))
+            .then(|| build::common_check_tree(&cfg, &clone, false))
         {
             Some(Ok(tree)) => specdata::Inputs::from_trees(
                 &tree,
