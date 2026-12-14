@@ -624,7 +624,7 @@ fn resolve_in(
             log(&format!("  ok  {l}"));
         }
     }
-    // A baseline builds with empty variant patches; its stage, like a systemd
+    // A baseline builds with installer-only variant patches; its stage, like a systemd
     // port's, is seeded in the cascade right before the purge.
     if cfg.baseline.is_some() {
         crate::baseline::write_patches(cfg, log)?;
@@ -1298,6 +1298,21 @@ pub fn make_variant_patches(cfg: &Config, log: &mut dyn FnMut(&str)) -> Result<(
     }
 
     let vs = crate::variants::load_file(&cfg.variants_file)?;
+    assemble_variant_patches(cfg, &clone, &vs, true, log)
+}
+
+/// The assembly behind [`make_variant_patches`], for a given set of variants.
+/// `with_common`: build `common-fixes.patch` from the `[common]` branches and
+/// check the variants with that tree; without it the patch is written empty
+/// and the variants are checked with pristine `common` (the baseline).
+pub fn assemble_variant_patches(
+    cfg: &Config,
+    clone: &Path,
+    vs: &crate::variants::Variants,
+    with_common: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let clone = clone.to_path_buf();
     let mut branches: Vec<&str> = vec![cfg.release.as_str()];
     for b in vs.all_variant_branches() {
         if !branches.contains(&b) {
@@ -1317,12 +1332,21 @@ pub fn make_variant_patches(cfg: &Config, log: &mut dyn FnMut(&str)) -> Result<(
     let mut failed = Vec::new();
     // The common tree first: the variants are checked with ITS package builder
     // and spec checker, the ones a build runs once common-fixes is applied.
-    log("common tree");
-    if let Err(e) = build_common_patch(cfg, &clone, &vs.common, log) {
-        log(&format!("  common: {e}"));
-        failed.push("common");
-    }
-    let common = common_check_tree(cfg, &clone)?;
+    let common = if with_common {
+        log("common tree");
+        if let Err(e) = build_common_patch(cfg, &clone, &vs.common, log) {
+            log(&format!("  common: {e}"));
+            failed.push("common");
+        }
+        common_check_tree(cfg, &clone, false)?
+    } else {
+        let out = cfg.variant_patches.join("common-fixes.patch");
+        fs::write(&out, "").map_err(|e| format!("{}: {e}", out.display()))?;
+        log("  common: empty (pristine common)");
+        git(&clone, &["fetch", "-q", "origin", cfg.build_common.as_str()])
+            .map_err(|e| format!("fetching {}: {e}", cfg.build_common))?;
+        common_check_tree(cfg, &clone, true)?
+    };
     log(&format!("  variants are checked with the package builder of {}", common.display()));
     for v in &vs.variants {
         log(&format!("variant poi-{}", v.name));
@@ -1620,9 +1644,9 @@ fn build_kernel_variant(
 /// common-fixes applied there, and failed the moment the tree was reset to a
 /// new upstream common - the checker without the common PRs cannot read its
 /// %include layout.
-pub fn common_check_tree(cfg: &Config, clone: &Path) -> Result<PathBuf, String> {
+pub fn common_check_tree(cfg: &Config, clone: &Path, pristine: bool) -> Result<PathBuf, String> {
     let tree = cfg.work.join("common-check");
-    let rev = if git(clone, &["rev-parse", "--verify", "-q", "refs/heads/variant-common"]).is_ok() {
+    let rev = if !pristine && git(clone, &["rev-parse", "--verify", "-q", "refs/heads/variant-common"]).is_ok() {
         "refs/heads/variant-common"
     } else {
         "refs/remotes/origin/common"
@@ -1775,15 +1799,18 @@ mod tests {
         let mut cfg = Config::defaults();
         cfg.work = root.join("work");
         // no common patch built: the pristine upstream common
-        let t = common_check_tree(&cfg, &clone).unwrap();
+        let t = common_check_tree(&cfg, &clone, false).unwrap();
         assert_eq!(fs::read_to_string(t.join("check_spec.py")).unwrap(), "pristine\n");
         // with one: its tree, and a second call replaces the first checkout
         g(&["checkout", "-q", "-b", "variant-common"]);
         fs::write(clone.join("check_spec.py"), "with the common PRs\n").unwrap();
         g(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-am", "pr"]);
-        let t = common_check_tree(&cfg, &clone).unwrap();
+        let t = common_check_tree(&cfg, &clone, false).unwrap();
         assert_eq!(t, cfg.work.join("common-check"));
         assert_eq!(fs::read_to_string(t.join("check_spec.py")).unwrap(), "with the common PRs\n");
+        // the baseline asks for pristine common although variant-common exists
+        let t = common_check_tree(&cfg, &clone, true).unwrap();
+        assert_eq!(fs::read_to_string(t.join("check_spec.py")).unwrap(), "pristine\n");
         let _ = fs::remove_dir_all(&root);
     }
 

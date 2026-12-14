@@ -13,9 +13,11 @@
 //! one spec that builds at the subrelease declares that package at that
 //! Version-Release, and the gate's content ledger records no other content
 //! for it. Everything else the build makes itself. The gate's stage is
-//! never written. The variant patches are empty files: every variant is the
-//! tree as it is, and every expectation (the installer on the media, the
-//! kernel) is derived from the pristine tree as it is for a gated build.
+//! never written. Each variant patch carries the variant's installer branch
+//! only, because upstream's own installer cannot build every image: every
+//! other package is the pristine spec's, and every expectation (the installer
+//! on the media, the kernel) is derived from that tree as it is for a gated
+//! build.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,20 +40,49 @@ pub fn effective_cfg(cfg: &Config) -> Config {
     b
 }
 
-/// The variant patches of the baseline: one empty `poi-<variant>.patch` per
-/// variant and an empty `common-fixes.patch`. Written fresh, so nothing a
-/// gated run made can be left in them.
+/// The variants of the baseline: each variant keeps only its installer
+/// branch, and `[common]` is empty. Upstream's own installer cannot build
+/// every image of the release (its 2.8 lists ntp for the minimal image, which
+/// no spec from subrelease 91 builds), so the baseline is the release with
+/// the installer the variant ships and nothing else: every other package is
+/// the pristine spec's.
+pub fn installer_only(vs: &crate::variants::Variants) -> Result<crate::variants::Variants, String> {
+    let mut out = vs.clone();
+    out.common.clear();
+    for v in &mut out.variants {
+        let inst = crate::variants::installer_branch(v).ok_or_else(|| format!("variant {} names no installer branch", v.name))?.to_string();
+        v.branches = vec![inst];
+    }
+    Ok(out)
+}
+
+/// The variant patches of the baseline: per variant, the installer branch
+/// alone, assembled like a gated variant patch (cherry-picked onto the
+/// pristine release, checked with pristine common), and an empty
+/// `common-fixes.patch`. Written fresh, so nothing a gated run made can be
+/// left in them.
 pub fn write_patches(b: &Config, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let vs = crate::variants::load_file(&b.variants_file)?;
+    let vs = installer_only(&crate::variants::load_file(&b.variants_file)?)?;
     fs::create_dir_all(&b.variant_patches).map_err(|e| format!("{}: {e}", b.variant_patches.display()))?;
+    for v in &vs.variants {
+        log(&format!("baseline variant poi-{}: the installer branch {} only", v.name, v.branches[0]));
+    }
+    crate::build::assemble_variant_patches(b, &b.work.join("photon-variants"), &vs, false, log)
+}
+
+/// The baseline patches for a command that builds nothing (plan, verify, ...):
+/// the ones the last baseline build assembled, or a fresh assembly when there
+/// are none yet.
+pub fn ensure_patches(b: &Config, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+    let vs = crate::variants::load_file(&b.variants_file)?;
     let mut names: Vec<String> = vs.variants.iter().map(|v| format!("poi-{}.patch", v.name)).collect();
     names.push("common-fixes.patch".into());
-    for n in &names {
-        let p = b.variant_patches.join(n);
-        fs::write(&p, "").map_err(|e| format!("{}: {e}", p.display()))?;
+    let all_there = names.iter().all(|n| b.variant_patches.join(n).is_file())
+        && vs.variants.iter().all(|v| !crate::build::is_empty_patch(&b.variant_patches.join(format!("poi-{}.patch", v.name))));
+    if all_there {
+        return Ok(());
     }
-    log(&format!("baseline variant patches: {} empty file(s) in {}", names.len(), b.variant_patches.display()));
-    Ok(())
+    write_patches(b, log)
 }
 
 /// What a spec of the pristine tree produces at the subrelease: each binary
@@ -263,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_baseline_runs_in_a_root_cache_and_patches_of_its_own_with_empty_patches() {
+    fn a_baseline_runs_in_a_root_cache_and_patches_of_its_own() {
         let d = crate::safepath::test_base().join(format!("shk-baseline-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let mut cfg = Config::for_test(&d);
@@ -277,10 +308,24 @@ mod tests {
         assert_eq!(b.variant_patches, d.join("vp/baseline"));
         assert_eq!(b.iso_cache, cfg.iso_cache.join("baseline"));
         assert_eq!(effective_cfg(&b).build_root, b.build_root, "applied twice, derived once");
-        write_patches(&b, &mut |_| {}).unwrap();
-        for n in ["poi-2.8.patch", "poi-latest.patch", "common-fixes.patch"] {
-            assert!(crate::build::is_empty_patch(&b.variant_patches.join(n)), "{n}");
-        }
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_baseline_variants_keep_only_their_installer_branch() {
+        let vs = crate::variants::load_file(&Config::defaults().variants_file).unwrap();
+        let b = installer_only(&vs).unwrap();
+        assert!(b.common.is_empty());
+        assert_eq!(b.variants.len(), vs.variants.len());
+        for (v, w) in vs.variants.iter().zip(&b.variants) {
+            assert_eq!(v.name, w.name);
+            assert_eq!(w.branches.len(), 1, "{}", w.name);
+            assert_eq!(Some(w.branches[0].as_str()), crate::variants::installer_branch(v), "{}", w.name);
+            assert!(v.branches.len() > 1, "the gated variant {} carries more than its installer", v.name);
+        }
+        // a variant without an installer branch cannot have a baseline
+        let mut broken = vs.clone();
+        broken.variants[0].branches.retain(|x| !x.contains("/poi-") && !x.contains("photon-os-installer"));
+        assert!(installer_only(&broken).is_err());
     }
 }
