@@ -73,9 +73,23 @@ pub fn named_device(vmrun: &Path, vmx_win: &str, connect: bool) -> (Option<i32>,
     } else {
         "disconnectNamedDevice"
     };
-    let mut c = Command::new(vmrun);
-    c.args(["-T", "ws", verb, vmx_win, CDROM_DEVICE]);
-    let out = run_command_bounded(c, None, Duration::from_secs(90));
+    // WSL interop not answering is not vmrun's answer: wait and retry
+    let mut attempt = 0;
+    let out = loop {
+        attempt += 1;
+        let mut c = Command::new(vmrun);
+        c.args(["-T", "ws", verb, vmx_win, CDROM_DEVICE]);
+        let out = run_command_bounded(c, None, Duration::from_secs(90));
+        if !crate::vm::interop_unavailable(out.stderr.as_bytes()) || attempt >= crate::vm::INTEROP_ATTEMPTS {
+            break out;
+        }
+        eprintln!(
+            "[mc] vmrun {verb}: WSL interop to Windows did not answer (attempt {attempt}/{}); retrying in {}s",
+            crate::vm::INTEROP_ATTEMPTS,
+            crate::vm::INTEROP_PAUSE.as_secs()
+        );
+        std::thread::sleep(crate::vm::INTEROP_PAUSE);
+    };
     (
         out.code,
         format!("{}{}", out.stdout, out.stderr)

@@ -58,11 +58,11 @@ pub fn interop_alive(vmrun: &Path) -> bool {
     }
 }
 
-/// Wait until WSL interop answers again, polling every 2 minutes, for at
-/// most `max`. True when it came back.
+/// Wait until WSL interop answers again, retrying every
+/// [`crate::vm::INTEROP_PAUSE`] (20 minutes), for at most `max`. True when
+/// it came back.
 pub fn wait_for_interop(vmrun: &Path, max: std::time::Duration, log: &mut dyn FnMut(&str)) -> bool {
     let start = std::time::Instant::now();
-    let mut polls = 0u32;
     while start.elapsed() < max {
         if interop_alive(vmrun) {
             log(&format!(
@@ -71,14 +71,12 @@ pub fn wait_for_interop(vmrun: &Path, max: std::time::Duration, log: &mut dyn Fn
             ));
             return true;
         }
-        if polls % 15 == 0 {
-            log(&format!(
-                "WSL interop to Windows does not answer; waiting (polling every 120s, {}s so far)",
-                start.elapsed().as_secs()
-            ));
-        }
-        polls += 1;
-        std::thread::sleep(std::time::Duration::from_secs(120));
+        log(&format!(
+            "WSL interop to Windows does not answer; waiting, next try in {}s ({}s so far)",
+            crate::vm::INTEROP_PAUSE.as_secs(),
+            start.elapsed().as_secs()
+        ));
+        std::thread::sleep(crate::vm::INTEROP_PAUSE);
     }
     false
 }
