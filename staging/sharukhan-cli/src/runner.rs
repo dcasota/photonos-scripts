@@ -611,6 +611,15 @@ fn prepare_media(
                 continue;
             }
         }
+        // the linked ISO must be the one its cache entry recorded: a store
+        // emptied and refilled under the same name hands over other media
+        if let Some(dir) = g.iso.parent() {
+            if let Err(why) = crate::cachecheck::iso_matches_record(dir) {
+                g.refused = Some(why);
+                println!("  REFUSED {:<24} {}", g.key, g.refused.as_ref().unwrap());
+                continue;
+            }
+        }
         let patch = cfg
             .variant_patches
             .join(format!("poi-{}.patch", g.rows[0].poi));

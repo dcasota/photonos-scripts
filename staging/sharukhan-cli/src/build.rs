@@ -528,7 +528,11 @@ fn cached_inputs_differ(
     if let Some(why) = inputs_diff(&recorded, &now) {
         return Some(why);
     }
-    // the inputs match: are the ISO's RPMs still what the stage records?
+    // the inputs match: is the linked ISO the one recorded?
+    if let Err(e) = crate::cachecheck::iso_matches_record(dir) {
+        return Some(e);
+    }
+    // and are its RPMs still what the stage records?
     crate::cachecheck::cached_rpms_differ(cfg, &cfg.variant_patches.join(format!("poi-{}.patch", req.poi)), dir)
 }
 
