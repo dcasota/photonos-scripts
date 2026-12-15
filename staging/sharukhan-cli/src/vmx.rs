@@ -250,7 +250,7 @@ mod tests {
             uuid_bios: "56 4d 6d 63 00 00 00 00-00 00 00 00 00 00 00 11".into(),
             iso_win: "C:\\photon-mc\\iso-cache\\minimal-poi2.8-prebuilt\\photon.iso".into(),
             serial_win: "C:\\photon-mc\\vm\\mc-k01\\serial0-mc-k01.log".into(),
-            nic_dev: "e1000".into(),
+            nic_dev: "vmxnet3".into(),
             secure_boot: false,
             firmware: "efi".into(),
             kickstart: ks,
@@ -395,8 +395,9 @@ mod tests {
         assert!(with.contains("ethernet1.present = \"TRUE\""));
         assert!(with.contains("ethernet1.address = \"00:50:56:3b:00:11\""));
         assert!(with.contains("ethernet1.connectionType = \"nat\""));
-        // both NICs use the same emulation: vmxnet3 fails to power on here
-        assert_eq!(with.matches("virtualDev = \"e1000\"").count(), 2);
+        // both NICs use the same emulation, behind the template's PCIe root ports
+        assert_eq!(with.matches("virtualDev = \"vmxnet3\"").count(), 2);
+        assert_eq!(with.matches("virtualDev = \"pcieRootPort\"").count(), 4);
         // and the two NICs of one VM must never share an address
         assert!(!with.contains("ethernet1.address = \"00:50:56:3a:00:11\""));
     }

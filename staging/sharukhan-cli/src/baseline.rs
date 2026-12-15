@@ -308,6 +308,9 @@ mod tests {
         assert_eq!(b.variant_patches, d.join("vp/baseline"));
         assert_eq!(b.iso_cache, cfg.iso_cache.join("baseline"));
         assert_eq!(effective_cfg(&b).build_root, b.build_root, "applied twice, derived once");
+        // a pinned subrelease of the baseline builds in its own root, never the gated one
+        assert_eq!(b.for_subrelease(Some(91)).build_root, d.join("work/baseline-sr91-root"));
+        assert_eq!(cfg.for_subrelease(Some(91)).build_root, d.join("work/sr91-root"));
         let _ = fs::remove_dir_all(&d);
     }
 
