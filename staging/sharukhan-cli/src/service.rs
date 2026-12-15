@@ -42,6 +42,7 @@ pub const SHARED: &str = "photon-mc-gate-shared.service";
 /// The settings a service carries when the invoking environment sets them.
 pub const SETTINGS: &[&str] = &[
     "BOOT_DISK_ADAPTER",
+    "MC_GITHUB_TOKEN_DPAPI",
     "BOOT_DISK_SIZE",
     "BOOT_DISK_TYPE",
     "GUEST_MEM_MB",
