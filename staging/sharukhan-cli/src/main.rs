@@ -7,6 +7,7 @@
 mod author;
 mod azure;
 mod b64;
+mod ghtoken;
 mod branchguard;
 mod build;
 mod tslog;
@@ -662,6 +663,16 @@ fn main() -> ExitCode {
     // `sharukhan wrapper ...` has its own option set; dispatch before the
     // permutation-matrix parser, which would reject its options.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // The GitHub token from the DPAPI store, as GH_TOKEN for everything that
+    // follows: no stale token from a shell or from gh's stored login.
+    if let Err(e) = ghtoken::export() {
+        let cmd = argv.first().map(String::as_str).unwrap_or("");
+        if ghtoken::required_by(cmd) {
+            eprintln!("sharukhan: {e}");
+            return ExitCode::from(70);
+        }
+        eprintln!("sharukhan: [warn] {e}; GitHub calls use the credential already in the environment");
+    }
     if argv.first().map(String::as_str) == Some("wrapper") {
         return ExitCode::from(wrapper::cli::main(&argv[1..]));
     }
