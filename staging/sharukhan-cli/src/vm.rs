@@ -256,9 +256,10 @@ fn create_disk(cfg: &Config, dir_win: &str, name: &str) -> Result<(), String> {
 }
 
 /// How often, and how far apart, a Windows tool is retried while WSL interop
-/// does not answer: up to 10 minutes in all.
-pub const INTEROP_ATTEMPTS: u32 = 11;
-pub const INTEROP_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+/// does not answer: every 20 minutes, for up to 24 hours. The outage passes
+/// on its own; waiting costs nothing, giving up costs the row.
+pub const INTEROP_ATTEMPTS: u32 = 73;
+pub const INTEROP_PAUSE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// Whether a Windows tool never ran because WSL interop did not answer:
 /// WSL's own error line, not anything the tool printed.
@@ -516,6 +517,9 @@ mod tests {
     #[test]
     fn only_wsls_own_interop_error_counts_as_interop_unavailable() {
         assert!(interop_unavailable(b"<3>WSL (27640 - ) ERROR: UtilAcceptVsock:273: accept4 failed 110\r\n"));
+        // an interop outage is waited out: a try every 20 minutes, for a day
+        assert_eq!(INTEROP_PAUSE, std::time::Duration::from_secs(20 * 60));
+        assert!(INTEROP_PAUSE * (INTEROP_ATTEMPTS - 1) >= std::time::Duration::from_secs(24 * 3600));
         // negative controls: the tool's own failure, and nothing at all
         assert!(!interop_unavailable(b"Failed to create the virtual disk: insufficient permission"));
         assert!(!interop_unavailable(b""));
