@@ -159,10 +159,11 @@ pub struct Config {
     /// address here can never be confused with one that works.
     pub net_vlan_prefix: String,
     pub ip_base: usize,
-    /// e1000, not vmxnet3. VMware refuses to power this VM on with vmxnet3:
-    ///   Vmxnet3 PCI: failed to reserve slot for vmxnet3 PCIe device
-    ///   Module 'DevicePowerOn' power on failed.
-    /// and vmrun reports only "Error: The operation was canceled".
+    /// vmxnet3. e1000 hangs under the package lifecycle's load ("e1000 eth0:
+    /// Detected Tx Unit Hang", the guest unreachable from then on). vmxnet3
+    /// needs the PCIe root ports the VMX template declares; without them
+    /// VMware refused power-on ("Vmxnet3 PCI: failed to reserve slot for
+    /// vmxnet3 PCIe device"), which is why e1000 was the default before.
     pub nic_dev: String,
 
     // ---- ssh -------------------------------------------------------------
@@ -375,7 +376,7 @@ impl Config {
             net_v6_prefix: s_or(get, "MC_NET_V6_PREFIX", "fd00:225"),
             net_vlan_prefix: s_or(get, "MC_NET_VLAN_PREFIX", "192.168.100"),
             ip_base: n_or(get, "MC_IP_BASE", 40),
-            nic_dev: s_or(get, "MC_NIC_DEV", "e1000"),
+            nic_dev: s_or(get, "MC_NIC_DEV", "vmxnet3"),
             net_prefix,
 
             ssh_key_dir: var_or(get, "SSH_KEY_DIR",
@@ -504,7 +505,13 @@ impl Config {
             return self.clone();
         }
         let mut c = self.clone();
-        let root = self.work.join(format!("sr{n}-root"));
+        // A baseline gets its own: in the gated sr<n>-root, the gated builds'
+        // RPMs and common-tree edits made the baseline's cached ISO look stale
+        // and refused its rebuild (2026-12-15, row r02).
+        let root = match self.baseline {
+            Some(_) => self.work.join(format!("baseline-sr{n}-root")),
+            None => self.work.join(format!("sr{n}-root")),
+        };
         c.build_root = root.clone();
         c.photon_tree = root.join(&self.release);
         c.subrelease = Some(n);

@@ -10,6 +10,28 @@ guestOS = "vmware-photon-64"
 numvcpus = "@@GUEST_VCPUS@@"
 memSize = "@@GUEST_MEM_MB@@"
 
+# --- PCI / PCIe topology -------------------------------------------------
+# The bridges VMware Workstation writes into every VM it creates itself. A
+# PCIe device (vmxnet3) needs a PCIe root port to sit behind; without these
+# lines power-on fails with "Vmxnet3 PCI: failed to reserve slot for vmxnet3
+# PCIe device", which is why this template used to carry e1000. e1000 hangs
+# under the package lifecycle's load ("e1000 eth0: Detected Tx Unit Hang" on
+# the serial console, the guest unreachable from then on; 2026-12-15, four
+# rows). Still no pciSlotNumber pins: VMware assigns the slots.
+pciBridge0.present = "TRUE"
+pciBridge4.present = "TRUE"
+pciBridge4.virtualDev = "pcieRootPort"
+pciBridge4.functions = "8"
+pciBridge5.present = "TRUE"
+pciBridge5.virtualDev = "pcieRootPort"
+pciBridge5.functions = "8"
+pciBridge6.present = "TRUE"
+pciBridge6.virtualDev = "pcieRootPort"
+pciBridge6.functions = "8"
+pciBridge7.present = "TRUE"
+pciBridge7.virtualDev = "pcieRootPort"
+pciBridge7.functions = "8"
+
 # --- boot disk ------------------------------------------------------------
 # lsilogic to match what the Photon initrd expects.
 # NO pciSlotNumber pins anywhere. They were inherited from a template captured
