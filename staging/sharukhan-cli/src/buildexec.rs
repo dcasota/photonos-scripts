@@ -4232,6 +4232,24 @@ carry no canister-consuming {}",
     Ok(())
 }
 
+/// The store prefix of an ISO in a cache entry: the entry's path under the
+/// cache root, `-`-joined. A nested cache (the baseline's, a kernel or
+/// systemd profile's) has entries with the same names as the gated cache;
+/// with the parent name alone their ISOs took the gated ISOs' store names.
+fn store_label(dest: &Path, cache_root: Option<&Path>) -> Result<String, String> {
+    let parent = dest.parent().ok_or_else(|| format!("{}: no cache directory", dest.display()))?;
+    if let Some(rel) = cache_root.and_then(|r| parent.strip_prefix(r).ok()) {
+        let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if !parts.is_empty() && parts.iter().all(|p| !p.is_empty() && p != "..") {
+            return Ok(parts.join("-"));
+        }
+    }
+    parent
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("{}: no cache directory", dest.display()))
+}
+
 /// Move a delivered ISO into the store directory and leave a link under its
 /// cache name, so the cache entry is unchanged for every reader.
 ///
@@ -4242,12 +4260,8 @@ carry no canister-consuming {}",
 /// existing target is never overwritten. A rename that cannot cross
 /// filesystems falls back to copy, size check and removal.
 pub(crate) fn store_iso(dest: &Path, store: &Path) -> Result<PathBuf, String> {
-    let dir = dest
-        .parent()
-        .and_then(|d| d.file_name())
-        .ok_or_else(|| format!("{}: no cache directory", dest.display()))?
-        .to_string_lossy()
-        .to_string();
+    let root = crate::safepath::env_path("MC_ISO_CACHE").ok().flatten().map(PathBuf::from);
+    let dir = store_label(dest, root.as_deref())?;
     if !store.is_dir() {
         return Err(format!("{} is not a directory", store.display()));
     }
@@ -4581,6 +4595,13 @@ mod tests {
         fs::create_dir_all(&store).unwrap();
         let iso = cache.join("photon-minimal-5.0-abc.x86_64.iso");
         fs::write(&iso, b"iso bytes").unwrap();
+        // nested caches get their own store names
+        let r = Path::new("/c");
+        assert_eq!(store_label(Path::new("/c/full-poi2.8-prebuilt/a.iso"), Some(r)).unwrap(), "full-poi2.8-prebuilt");
+        assert_eq!(store_label(Path::new("/c/baseline/full-poi2.8-prebuilt/a.iso"), Some(r)).unwrap(), "baseline-full-poi2.8-prebuilt");
+        assert_eq!(store_label(Path::new("/c/k7.3/full-poilatest-equivalent/a.iso"), Some(r)).unwrap(), "k7.3-full-poilatest-equivalent");
+        assert_eq!(store_label(Path::new("/elsewhere/full-poi2.8-prebuilt/a.iso"), Some(r)).unwrap(), "full-poi2.8-prebuilt");
+        assert_eq!(store_label(Path::new("/c/baseline/x/a.iso"), None).unwrap(), "x");
         let target = store_iso(&iso, &store).unwrap();
         assert_eq!(target, store.join("minimal-poi2.8-prebuilt__photon-minimal-5.0-abc.x86_64.iso"));
         assert!(iso.is_symlink());

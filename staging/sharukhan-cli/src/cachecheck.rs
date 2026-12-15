@@ -22,6 +22,43 @@ use std::process::Command;
 
 use crate::config::Config;
 
+/// The cache directory's proof that the file `photon.iso` resolves to was
+/// hashed: `<size> <mtime ns> <sha256>` of the file as it was hashed.
+pub const VERIFIED: &str = "photon.iso.verified";
+
+/// Is the file `photon.iso` resolves to the ISO this entry recorded?
+///
+/// The cache links into the ISO store, and the store is a folder people
+/// empty. A link whose file was removed dangles; a later build that stores
+/// another ISO under the same name revives it with other content (2026-12-15:
+/// a baseline ISO under a gated entry's name, tested as the gated media).
+/// The recorded sha256 decides. Hashing a 4 GB ISO on drvfs takes a minute,
+/// so a file whose size and mtime equal the last verified hash is not hashed
+/// again: a file written since has another mtime.
+pub fn iso_matches_record(dir: &Path) -> Result<(), String> {
+    let rec = fs::read_to_string(dir.join("photon.iso.sha256"))
+        .map_err(|e| format!("{}: {e}", dir.join("photon.iso.sha256").display()))?;
+    let want = rec.split_whitespace().next().unwrap_or("").to_string();
+    if want.len() != 64 {
+        return Err(format!("{}/photon.iso.sha256 names no sha256", dir.display()));
+    }
+    let iso = fs::canonicalize(dir.join("photon.iso")).map_err(|e| format!("{}: {e}", dir.join("photon.iso").display()))?;
+    let meta = fs::metadata(&iso).map_err(|e| format!("{}: {e}", iso.display()))?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    let stamp = format!("{} {mtime}", meta.len());
+    if let Ok(v) = fs::read_to_string(dir.join(VERIFIED)) {
+        if v.trim() == format!("{stamp} {want}") {
+            return Ok(());
+        }
+    }
+    let have = crate::sha256::file(&iso).map_err(|e| format!("{}: {e}", iso.display()))?;
+    if have != want {
+        return Err(format!("{} is not the ISO this entry recorded (sha256 {}, recorded {})", iso.display(), &have[..16], &want[..16]));
+    }
+    let _ = fs::write(dir.join(VERIFIED), format!("{stamp} {want}\n"));
+    Ok(())
+}
+
 /// The cache directory's record of the ISO's RPMs: first line `iso <sha256>`,
 /// then `<arch>/<file>\t<sha256>` per RPM.
 pub const MANIFEST: &str = "rpms.sha256";
@@ -242,6 +279,36 @@ pub fn cached_rpms_differ(cfg: &Config, variant_patch: &Path, dir: &Path) -> Opt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cache_entry_is_used_only_with_the_iso_it_recorded() {
+        use std::os::unix::fs::symlink;
+        let d = crate::safepath::test_base().join(format!("shk-isorec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (entry, store) = (d.join("entry"), d.join("store"));
+        fs::create_dir_all(&entry).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        let iso = store.join("x__a.iso");
+        fs::write(&iso, "gated").unwrap();
+        symlink(&iso, entry.join("a.iso")).unwrap();
+        symlink("a.iso", entry.join("photon.iso")).unwrap();
+        fs::write(entry.join("photon.iso.sha256"), format!("{}\n", crate::sha256::bytes(b"gated"))).unwrap();
+        iso_matches_record(&entry).unwrap();
+        assert!(entry.join(VERIFIED).is_file(), "the hash is remembered");
+        iso_matches_record(&entry).unwrap();
+        // the store was emptied: the link dangles
+        fs::remove_file(&iso).unwrap();
+        assert!(iso_matches_record(&entry).is_err());
+        // another build revives the name with other content
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&iso, "baseline").unwrap();
+        let e = iso_matches_record(&entry).unwrap_err();
+        assert!(e.contains("is not the ISO this entry recorded"), "{e}");
+        // no record: never trusted
+        fs::remove_file(entry.join("photon.iso.sha256")).unwrap();
+        assert!(iso_matches_record(&entry).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     use super::*;
 
     #[test]
