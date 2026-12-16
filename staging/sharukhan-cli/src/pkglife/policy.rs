@@ -103,6 +103,11 @@ pub struct CliPrecondition {
     /// number, a prompt): too short to be a marker, exact enough as output.
     #[serde(default)]
     pub output: Option<String>,
+    /// A tool whose whole answer to every probe is one and the same
+    /// non-negative decimal number: a count the guest's state decides (SELinux
+    /// policy loads since boot), so no exact text holds on every guest.
+    #[serde(default)]
+    pub number: bool,
     pub reason: String,
 }
 
@@ -446,10 +451,11 @@ impl Policy {
             let kinds = c.marker.is_some() as u8
                 + c.exit.is_some() as u8
                 + c.hangs as u8
-                + c.output.is_some() as u8;
+                + c.output.is_some() as u8
+                + c.number as u8;
             if kinds != 1 {
                 return Err(format!(
-                    "cli.preconditions[{i}] ({}): exactly one of marker, exit, hangs, output",
+                    "cli.preconditions[{i}] ({}): exactly one of marker, exit, hangs, output, number",
                     c.pattern
                 ));
             }

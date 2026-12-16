@@ -382,7 +382,8 @@ impl Args {
             || self.pkg_limit.is_some()
             || self.pkg_budget.is_some()
             || self.pkg_resume
-            || self.pkg_policy.is_some()
+            // `pkg-rejudge --pkg-policy` replays a record under that policy, without a guest
+            || (self.pkg_policy.is_some() && self.cmd != "pkg-rejudge")
             || self.pkg_force_unverified;
         if !self.package_lifecycle {
             if any_sub {
@@ -2515,5 +2516,9 @@ mod tests {
         assert!(e.contains("need --package-lifecycle"), "{e}");
         let ok = args(&["verify", "--id", "k03", "--package-lifecycle", "--packages", "bash"]);
         assert!(ok.lifecycle().unwrap().is_some());
+        // pkg-rejudge takes --pkg-policy on its own: it replays a record, it runs no lifecycle
+        let r = args(&["pkg-rejudge", "--new", "x.jsonl", "--pkg-policy", "p.json"]);
+        assert!(r.lifecycle().unwrap().is_none());
+        assert!(args(&["verify", "--id", "k03", "--pkg-policy", "p.json"]).lifecycle().is_err());
     }
 }
