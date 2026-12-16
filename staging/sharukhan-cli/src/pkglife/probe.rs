@@ -537,6 +537,14 @@ fn reviewed_precondition(
                     !a.timed_out && format!("{}{}", a.stdout, a.stderr).trim() == o.trim()
                 });
             all.then(|| (format!("every probe printed exactly {o:?}"), None))
+        } else if c.number {
+            let text = |a: &ProbeAttempt| format!("{}{}", a.stdout, a.stderr).trim().to_string();
+            let first = attempts.first().map(text).unwrap_or_default();
+            let all = !first.is_empty()
+                && first.len() <= 20
+                && first.bytes().all(|b| b.is_ascii_digit())
+                && attempts.iter().all(|a| !a.timed_out && a.code == Some(0) && text(a) == first);
+            all.then(|| (format!("every probe printed the same number, {first}"), None))
         } else if c.hangs {
             let all = !attempts.is_empty() && attempts.iter().all(|a| a.timed_out);
             all.then(|| ("every probe ran until the runtime limit".to_string(), None))
@@ -1618,6 +1626,31 @@ mod tests {
         let mut g = Fake::new();
         g.on("stat -L", elf()).on("systemd-run", fake::ok("0 errors\n"));
         assert_eq!(probe(&mut g, &p2, "/usr/bin/counter", "1", "u", &mut seq, false).status, FAIL);
+        // the number form: one count, whatever the guest's state made it
+        let mut v3: serde_json::Value =
+            serde_json::from_str(crate::pkglife::policy::EMBEDDED).unwrap();
+        v3["cli"]["preconditions"] = serde_json::json!([
+            {"pattern": "loads", "number": true, "reason": "prints a count the guest decides"}
+        ]);
+        let p3 = Policy::parse(&v3.to_string()).unwrap();
+        for out in ["0\n", "1\n", "17\n"] {
+            let mut g = Fake::new();
+            g.on("stat -L", elf()).on("systemd-run", fake::ok(out));
+            assert_eq!(probe(&mut g, &p3, "/usr/sbin/loads", "3.10", "u", &mut seq, false).status, SKIP, "{out:?}");
+        }
+        for out in ["1 load\n", "-1\n", "yes\n"] {
+            let mut g = Fake::new();
+            g.on("stat -L", elf()).on("systemd-run", fake::ok(out));
+            assert_eq!(probe(&mut g, &p3, "/usr/sbin/loads", "3.10", "u", &mut seq, false).status, FAIL, "{out:?}");
+        }
+        // a failing status is not the reviewed answer, number or not
+        let mut g = Fake::new();
+        g.on("stat -L", elf()).on("systemd-run", fake::rc(1, "1\n", ""));
+        assert_eq!(probe(&mut g, &p3, "/usr/sbin/loads", "3.10", "u", &mut seq, false).status, FAIL);
+        // number is a kind of its own: not together with output
+        let mut v4 = v3.clone();
+        v4["cli"]["preconditions"][0]["output"] = serde_json::json!("0");
+        assert!(Policy::parse(&v4.to_string()).is_err());
         // a hang of an unreviewed tool stays a failure
         let r = probe(&mut f, &p, "/usr/sbin/other", "1", "u", &mut seq, false);
         assert_eq!(r.status, FAIL, "{r:?}");
