@@ -1649,7 +1649,13 @@ fn build_kernel_variant(
 /// new upstream common - the checker without the common PRs cannot read its
 /// %include layout.
 pub fn common_check_tree(cfg: &Config, clone: &Path, pristine: bool) -> Result<PathBuf, String> {
-    let tree = cfg.work.join("common-check");
+    common_tree_at(clone, &cfg.work.join("common-check"), pristine).map(|(t, _)| t)
+}
+
+/// `tree` checked out from `clone` at `variant-common` (origin/common plus
+/// every common PR), or at origin/common when `pristine` or when no common
+/// patch was ever built. Returns the tree and the ref it holds.
+fn common_tree_at(clone: &Path, tree: &Path, pristine: bool) -> Result<(PathBuf, &'static str), String> {
     let rev = if !pristine && git(clone, &["rev-parse", "--verify", "-q", "refs/heads/variant-common"]).is_ok() {
         "refs/heads/variant-common"
     } else {
@@ -1659,7 +1665,18 @@ pub fn common_check_tree(cfg: &Config, clone: &Path, pristine: bool) -> Result<P
     let _ = git(clone, &["worktree", "prune"]);
     git(clone, &["worktree", "add", "--detach", "-q", &tree.to_string_lossy(), rev])
         .map_err(|e| format!("checking out {rev} for the spec checks: {e}"))?;
-    Ok(tree)
+    Ok((tree.to_path_buf(), rev))
+}
+
+/// The common tree a sync's spec checks run with: `<work>/common-verify`,
+/// its own worktree at `variant-common`, the common the gate builds with.
+///
+/// Not `<work>/common-check`: that worktree belongs to the last build, and a
+/// baseline build leaves it at pristine origin/common, whose checker cannot
+/// read the kernel single-source spec's %include layout (sync run 49 failed
+/// its VERIFY on #36 and #54 that way, with the same trees run 47 passed).
+pub fn verify_common_tree(work: &Path) -> Result<(PathBuf, &'static str), String> {
+    common_tree_at(&work.join("photon-variants"), &work.join("common-verify"), false)
 }
 
 fn build_variant(
@@ -1817,6 +1834,33 @@ mod tests {
         assert_eq!(fs::read_to_string(t.join("check_spec.py")).unwrap(), "pristine\n");
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn verify_tree_holds_the_common_prs_whatever_the_last_build_left() {
+        let root = crate::safepath::test_base().join(format!("shk-commonverify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let clone = work.join("photon-variants");
+        fs::create_dir_all(&clone).unwrap();
+        let g = |a: &[&str]| assert!(Command::new("git").current_dir(&clone).args(a).status().unwrap().success());
+        g(&["init", "-q", "-b", "common"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "common"]);
+        g(&["update-ref", "refs/remotes/origin/common", "HEAD"]);
+        g(&["checkout", "-q", "-b", "variant-common"]);
+        fs::write(clone.join("check_spec.py"), "with the common PRs\n").unwrap();
+        g(&["add", "check_spec.py"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "common PRs"]);
+        g(&["checkout", "-q", "common"]);
+        let cfg_like_pristine = common_tree_at(&clone, &work.join("common-check"), true).unwrap();
+        assert!(!cfg_like_pristine.0.join("check_spec.py").exists());
+        let (t, rev) = verify_common_tree(&work).unwrap();
+        assert_eq!(t, work.join("common-verify"));
+        assert_eq!(rev, "refs/heads/variant-common");
+        assert_eq!(fs::read_to_string(t.join("check_spec.py")).unwrap(), "with the common PRs\n");
+        // the pristine common-check a baseline build left stays as it is
+        assert!(!work.join("common-check/check_spec.py").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
 
     #[test]
     fn the_file_walk_stays_out_of_symlinked_dirs_and_skipped_ones() {

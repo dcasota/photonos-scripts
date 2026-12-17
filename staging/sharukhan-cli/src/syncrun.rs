@@ -586,9 +586,9 @@ fn verify_stage(ctx: &Ctx) -> Result<Outcome, String> {
     if rows.is_empty() {
         return Ok(Outcome::Skipped("nothing was rebased".into()));
     }
-    let common = crate::builder::shared_root().join("work/common-check");
+    let (common, rev) = crate::build::verify_common_tree(&crate::builder::shared_root().join("work"))?;
     let mut failed = Vec::new();
-    let mut log = Vec::new();
+    let mut log = vec![format!("spec checker: {} at {rev}", common.display())];
     for (n, root, head) in &rows {
         let work = crate::builder::shared_root().join(format!("work/sync-verify-{}-{n}", ctx.run));
         let checks = crate::sync::verify(&ctx.repo, &format!("refs/sync/base/{root}"), head, &common, &work, &who, &mut |l| log.push(l.to_string()))?;
