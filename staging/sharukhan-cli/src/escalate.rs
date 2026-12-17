@@ -573,7 +573,8 @@ pub fn escalate(cfg: &crate::config::Config, run: i64, pr: i64, log: &mut dyn Fn
     } else if let Some(head) = &proposal {
         let author = crate::author::resolve(Some(&subject.repo))?.line();
         let vwork = crate::builder::shared_root().join(format!("work/esc-verify-{run}-{pr}"));
-        let checks = crate::sync::verify(&subject.repo, &subject.new_base, head, &crate::builder::shared_root().join("work/common-check"), &vwork, &author, log)?;
+        let (common, _) = crate::build::verify_common_tree(&crate::builder::shared_root().join("work"))?;
+        let checks = crate::sync::verify(&subject.repo, &subject.new_base, head, &common, &vwork, &author, log)?;
         let _ = std::fs::remove_dir_all(&vwork);
         let failed = checks.iter().filter(|c| !c.ok).count();
         if failed == 0 {
