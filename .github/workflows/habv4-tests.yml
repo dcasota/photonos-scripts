@@ -1,0 +1,26 @@
+name: HABv4 ISOCreator tests
+
+on:
+  pull_request:
+    paths:
+      - 'HABv4SimulationEnvironment/src/**'
+      - '.github/workflows/habv4-tests.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'HABv4SimulationEnvironment/src/**'
+      - '.github/workflows/habv4-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ISOCreator (compile check)
+        run: make -C HABv4SimulationEnvironment/src TARGET=/tmp/ISOCreator all
+      - name: Kernel identity tests
+        run: make -C HABv4SimulationEnvironment/src test

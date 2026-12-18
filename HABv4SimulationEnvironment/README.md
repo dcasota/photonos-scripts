@@ -399,6 +399,34 @@ On first boot, the **blue MokManager screen** appears:
 
 ## Version History
 
+- **v1.9.88** - linux-mok / linux-esx-mok carry the kernel their name claims (2026-12-18):
+  - **Defect**: `linux-mok-6.12.109-3.ph5` shipped `/boot/vmlinuz-6.12.109-3.ph5-esx`
+    holding a **6.1.183-esx** kernel, `/lib/modules/6.1.183-esx`, a 6.1.183
+    config, `initrd.img-6.1.183-esx` while the boot cfg names
+    `photon_initrd=initrd.img-6.12.109-3.ph5-esx` (no initramfs at boot), and
+    a `%post` whose `/lib/modules/6.12.109*` glob matched nothing, so depmod
+    never ran.
+  - **Root cause**: the kernel build took the first `Version:` line of
+    `SPECS/linux/linux.spec` (6.1.183, the `photon_subrelease <= 90` branch of
+    Photon 5.0's two-kernel spec); package discovery took whichever kernel RPM
+    `readdir()` returned first (linux-esx-6.12.109-3), and linux-esx-mok took
+    `glob()[0]`, the lowest version. Nothing tied the two together.
+  - **Fix**: one selector, `rpm_select_kernel_rpm()` (highest version-release
+    of `linux-esx` by rpmvercmp, confirmed from the RPM header), used by the
+    kernel build AND the spec generator. The build compiles exactly that
+    version with `CONFIG_LOCALVERSION=-<release>-esx` (as Photon's
+    linux-esx.spec does), checks `make kernelrelease` before building, and
+    fails on sbsign / modules_install errors instead of continuing with a
+    stale `vmlinuz-mok`. Both specs now prove, in `%prep` and again after
+    signing, that the image header release, the only module tree, the config
+    version and the cfg's `photon_linux`/`photon_initrd` all equal
+    `%{kernel_release}`, else the build fails; the initrd is generated under
+    that name; `%install`/`%files` list files by name; `%post` runs
+    `depmod -a %{kernel_release}` and fails loudly if anything is missing.
+    MOK signing is unchanged.
+  - **Tests**: `make -C src test` (rpmvercmp, deterministic selection,
+    identity-check fixtures including the iter138 layout).
+
 - **v1.9.56** - UI bug fixes from operator VM test feedback (2026-06-06):
   - **Bug A fix**: install crash `Unknown install_config keys: mok_quickstart`.
     The v1.9.43 anchor-based regex (`'manifest_file',`) for whitelisting

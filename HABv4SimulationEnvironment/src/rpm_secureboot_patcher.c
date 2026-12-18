@@ -21,6 +21,7 @@
 #include <glob.h>
 #include <time.h>
 #include <libgen.h>
+#include <ctype.h>
 
 /* ANSI colors */
 #define RED     "\x1b[31m"
@@ -261,69 +262,6 @@ static char* find_rpm_providing_file(const char *rpm_dir, const char *filepath) 
 }
 
 /**
- * Find RPM that provides a file matching a pattern (e.g., /boot/vmlinuz-*)
- */
-static char* find_rpm_providing_file_pattern(const char *rpm_dir, const char *pattern) {
-    char cmd[1024];
-    char output[4096];
-    DIR *dir;
-    struct dirent *entry;
-    
-    /* Extract the directory part and filename pattern */
-    char dir_part[256] = "";
-    char file_pattern[256] = "";
-    const char *last_slash = strrchr(pattern, '/');
-    if (last_slash) {
-        size_t dir_len = (size_t)(last_slash - pattern);
-        if (dir_len >= sizeof(dir_part)) dir_len = sizeof(dir_part) - 1;
-        memcpy(dir_part, pattern, dir_len);
-        dir_part[dir_len] = '\0';
-        snprintf(file_pattern, sizeof(file_pattern), "%s", last_slash + 1);
-    } else {
-        snprintf(file_pattern, sizeof(file_pattern), "%s", pattern);
-    }
-    
-    dir = opendir(rpm_dir);
-    if (!dir) return NULL;
-    
-    while ((entry = readdir(dir)) != NULL) {
-        if (entry->d_type != DT_REG) continue;
-        if (strstr(entry->d_name, ".rpm") == NULL) continue;
-        if (strstr(entry->d_name, ".src.rpm") != NULL) continue;
-        /* Skip -mok packages */
-        if (strstr(entry->d_name, "-mok-") != NULL) continue;
-        
-        char rpm_path[1024];
-        snprintf(rpm_path, sizeof(rpm_path), "%s/%s", rpm_dir, entry->d_name);
-        
-        /* Check if this RPM provides files matching the pattern */
-        /* Convert glob pattern to grep pattern */
-        char grep_pattern[512];
-        snprintf(grep_pattern, sizeof(grep_pattern), "^%s/", dir_part);
-        
-        /* For vmlinuz-*, we look for /boot/vmlinuz-<version> */
-        if (strstr(file_pattern, "vmlinuz") != NULL) {
-            snprintf(cmd, sizeof(cmd), 
-                "rpm -qpl '%s' 2>/dev/null | grep -E '^/boot/vmlinuz-[0-9]' | head -1",
-                rpm_path);
-        } else {
-            snprintf(cmd, sizeof(cmd), 
-                "rpm -qpl '%s' 2>/dev/null | grep '%s' | head -1",
-                rpm_path, dir_part);
-        }
-        
-        if (run_cmd_output(cmd, output, sizeof(output)) == 0 && strlen(output) > 0) {
-            closedir(dir);
-            log_debug("Found RPM for pattern %s: %s", pattern, rpm_path);
-            return strdup(rpm_path);
-        }
-    }
-    
-    closedir(dir);
-    return NULL;
-}
-
-/**
  * Extract package info from RPM file
  */
 static rpm_package_info_t* extract_rpm_info(const char *rpm_path) {
@@ -430,67 +368,38 @@ discovered_packages_t* rpm_discover_packages(
                  pkgs->grub_efi->name, pkgs->grub_efi->version);
     }
     
-    /* Find linux kernel by the file it provides.
-     * Note: find_rpm_providing_file_pattern returns the FIRST match. On Photon
-     * the linux-VERSION.rpm sorts before linux-esx-VERSION.rpm so this lands on
-     * the generic linux package, which is what we want for linux_kernel. */
-    log_debug("Looking for package providing /boot/vmlinuz-*");
-    char *linux_rpm = find_rpm_providing_file_pattern(rpm_dir, "/boot/vmlinuz-*");
-    if (linux_rpm) {
-        pkgs->linux_kernel = extract_rpm_info(linux_rpm);
-        if (pkgs->linux_kernel) {
-            pkgs->linux_kernel->spec_path = find_spec_for_package(specs_dir, pkgs->linux_kernel->name);
-        }
-        free(linux_rpm);
-        log_info("Found linux kernel: %s-%s",
-                 pkgs->linux_kernel->name, pkgs->linux_kernel->version);
-    }
-
-    /* v1.9.39+: also find the ESX kernel package (linux-esx) so we can build
-     * a separate linux-esx-mok RPM. Without this the UI offers "MOK Secure
-     * Boot (ESX)" but its RPM is missing → install crashes late at tdnf.
-     * Discovery is by direct glob on linux-esx-<VERSION>.<ARCH>.rpm (NOT the
-     * -devel/-docs/-drivers/-debuginfo subpackages, which share the same
-     * prefix). If no linux-esx RPM exists in the repo (e.g. a future
-     * generic-only build), linux_esx_kernel stays NULL and the spec
-     * generation skips it gracefully. */
-    log_debug("Looking for linux-esx kernel package in %s", rpm_dir);
+    /* v1.9.88: ONE kernel package, chosen deterministically.
+     *
+     * The custom kernel (build_linux_kernel) is built from config-esx_<arch>,
+     * so its release is <version>-<release>-esx: it can only be wrapped by
+     * the linux-esx package of the same version-release. Both linux-mok and
+     * linux-esx-mok wrap that package (they share the one signed image and
+     * differ only in Name/Conflicts). build_linux_kernel calls the same
+     * rpm_select_kernel_rpm() on the same directory, so it builds exactly
+     * the kernel release wrapped here; the generated specs prove it again
+     * against the image header before and after signing.
+     *
+     * Before: linux_kernel was "the first RPM in readdir() order providing
+     * /boot/vmlinuz-*" (it landed on linux-esx-6.12.109-3.ph5, not on the
+     * highest version and not on the generic package the comment assumed),
+     * and linux_esx_kernel was glob()[0], the LOWEST version. Neither was
+     * tied to the kernel version actually built. */
+    log_debug("Selecting %s kernel package in %s", HABV4_MOK_KERNEL_PACKAGE, rpm_dir);
     {
-        /* Try both layouts: rpm_dir is sometimes the bare RPMS root (with
-         * x86_64/ subdir) and sometimes already the x86_64 dir itself.
-         * v1.9.39 initial release had a single hardcoded "%s/x86_64/" path
-         * which missed the case where rpm_dir already pointed at x86_64. */
-        glob_t gl;
-        char glob_pat[512];
-        const char *patterns[2] = {
-            "%s/linux-esx-[0-9]*.x86_64.rpm",          /* rpm_dir = <stage>/RPMS/x86_64 */
-            "%s/x86_64/linux-esx-[0-9]*.x86_64.rpm",   /* rpm_dir = <stage>/RPMS         */
-        };
-        int found = 0;
-        for (int pi = 0; pi < 2 && !found; pi++) {
-            memset(&gl, 0, sizeof(gl));
-            snprintf(glob_pat, sizeof(glob_pat), patterns[pi], rpm_dir);
-            if (glob(glob_pat, 0, NULL, &gl) == 0 && gl.gl_pathc > 0) {
-                char *linux_esx_rpm = strdup(gl.gl_pathv[0]);
-                globfree(&gl);
-                pkgs->linux_esx_kernel = extract_rpm_info(linux_esx_rpm);
-                if (pkgs->linux_esx_kernel) {
-                    pkgs->linux_esx_kernel->spec_path =
-                        find_spec_for_package(specs_dir, pkgs->linux_esx_kernel->name);
-                    log_info("Found linux-esx kernel: %s-%s (via %s)",
-                             pkgs->linux_esx_kernel->name,
-                             pkgs->linux_esx_kernel->version,
-                             glob_pat);
-                    found = 1;
-                }
-                free(linux_esx_rpm);
-            } else {
-                globfree(&gl);
-            }
-        }
-        if (!found) {
-            log_info("No linux-esx RPM found in %s (tried both %s and %s/x86_64) — skipping linux-esx-mok spec",
-                     rpm_dir, rpm_dir, rpm_dir);
+        char krpm[1024], kv[128], kr[128];
+        if (rpm_select_kernel_rpm(rpm_dir, HABV4_MOK_KERNEL_PACKAGE, krpm, sizeof(krpm),
+                                  kv, sizeof(kv), kr, sizeof(kr)) == 0) {
+            pkgs->linux_kernel = extract_rpm_info(krpm);
+            pkgs->linux_esx_kernel = extract_rpm_info(krpm);
+            if (pkgs->linux_kernel)
+                pkgs->linux_kernel->spec_path = find_spec_for_package(specs_dir, pkgs->linux_kernel->name);
+            if (pkgs->linux_esx_kernel)
+                pkgs->linux_esx_kernel->spec_path = find_spec_for_package(specs_dir, pkgs->linux_esx_kernel->name);
+            log_info("Found linux kernel: %s-%s-%s (wrapped by linux-mok and linux-esx-mok)",
+                     HABV4_MOK_KERNEL_PACKAGE, kv, kr);
+        } else {
+            log_error("No usable %s-<version>-<release>.<arch>.rpm in %s (or %s/x86_64)",
+                      HABV4_MOK_KERNEL_PACKAGE, rpm_dir, rpm_dir);
         }
     }
     
@@ -777,203 +686,406 @@ static int generate_grub_mok_spec(rpm_build_config_t *config, rpm_package_info_t
     return 0;
 }
 
-/**
- * Generate linux-mok.spec
- */
-static int generate_linux_mok_spec(rpm_build_config_t *config, rpm_package_info_t *linux_pkg) {
-    char spec_path[1024];
-    snprintf(spec_path, sizeof(spec_path), "%s/linux-mok.spec", config->specs_dir);
-    
-    /* Generate date string for changelog */
-    char date_str[64];
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    strftime(date_str, sizeof(date_str), "%a %b %d %Y", tm_info);
-    
-    FILE *f = fopen(spec_path, "w");
-    if (!f) {
-        log_error("Failed to create %s", spec_path);
-        return -1;
+/* ============================================================================
+ * Kernel identity (v1.9.88) - see rpm_secureboot_patcher.h
+ * ============================================================================ */
+
+int rpm_vercmp(const char *a, const char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    if (strcmp(a, b) == 0) return 0;
+
+    const char *one = a, *two = b;
+    while (*one || *two) {
+        while (*one && !isalnum((unsigned char)*one) && *one != '~' && *one != '^') one++;
+        while (*two && !isalnum((unsigned char)*two) && *two != '~' && *two != '^') two++;
+
+        /* '~' sorts before everything, even the end of the string */
+        if (*one == '~' || *two == '~') {
+            if (*one != '~') return 1;
+            if (*two != '~') return -1;
+            one++;
+            two++;
+            continue;
+        }
+        /* '^' sorts after the end of the string but before anything else */
+        if (*one == '^' || *two == '^') {
+            if (!*one) return -1;
+            if (!*two) return 1;
+            if (*one != '^') return 1;
+            if (*two != '^') return -1;
+            one++;
+            two++;
+            continue;
+        }
+        if (!(*one && *two)) break;
+
+        const char *e1 = one, *e2 = two;
+        int isnum;
+        if (isdigit((unsigned char)*e1)) {
+            while (isdigit((unsigned char)*e1)) e1++;
+            while (isdigit((unsigned char)*e2)) e2++;
+            isnum = 1;
+        } else {
+            while (isalpha((unsigned char)*e1)) e1++;
+            while (isalpha((unsigned char)*e2)) e2++;
+            isnum = 0;
+        }
+        /* segments of different type: numeric is newer than alpha */
+        if (e2 == two) return isnum ? 1 : -1;
+
+        if (isnum) {
+            while (one < e1 && *one == '0') one++;
+            while (two < e2 && *two == '0') two++;
+            size_t l1 = (size_t)(e1 - one), l2 = (size_t)(e2 - two);
+            if (l1 != l2) return l1 > l2 ? 1 : -1;
+        }
+        size_t l1 = (size_t)(e1 - one), l2 = (size_t)(e2 - two);
+        int rc = strncmp(one, two, l1 < l2 ? l1 : l2);
+        if (rc) return rc < 0 ? -1 : 1;
+        if (l1 != l2) return l1 > l2 ? 1 : -1;
+        one = e1;
+        two = e2;
     }
-    
-    /* Construct the kernel filename
-     * For standard linux: vmlinuz-VERSION-RELEASE (e.g., vmlinuz-6.1.159-10.ph5)
-     * For linux-esx: vmlinuz-VERSION-RELEASE-esx (e.g., vmlinuz-6.1.159-7.ph5-esx)
-     * The flavor suffix comes from the package name after "linux-"
-     */
-    char kernel_filename[256];
-    const char *flavor = "";
-    if (strncmp(linux_pkg->name, "linux-", 6) == 0 && strlen(linux_pkg->name) > 6) {
-        flavor = linux_pkg->name + 6;  /* e.g., "esx" from "linux-esx" */
+    if (!*one && !*two) return 0;
+    return *one ? 1 : -1;
+}
+
+/* Split "<name>-<version>-<release>.<arch>.rpm" for a known <name>.
+ * Returns 0 and fills version/release, or -1. */
+static int split_rpm_basename(const char *base, const char *name,
+                              char *version, size_t vsz,
+                              char *release, size_t rsz) {
+    size_t nlen = strlen(name);
+    size_t blen = strlen(base);
+    if (blen <= nlen + 1 || strncmp(base, name, nlen) != 0 || base[nlen] != '-') return -1;
+    /* <name>-devel-..., <name>-docs-... are other packages */
+    if (!isdigit((unsigned char)base[nlen + 1])) return -1;
+    if (blen < 4 || strcmp(base + blen - 4, ".rpm") != 0) return -1;
+    if (blen >= 8 && strcmp(base + blen - 8, ".src.rpm") == 0) return -1;
+
+    char vra[256];
+    size_t vlen = blen - nlen - 1 - 4;              /* "<version>-<release>.<arch>" */
+    if (vlen == 0 || vlen >= sizeof(vra)) return -1;
+    memcpy(vra, base + nlen + 1, vlen);
+    vra[vlen] = '\0';
+
+    char *dot = strrchr(vra, '.');                   /* strip ".<arch>" */
+    if (!dot || dot == vra || dot[1] == '\0') return -1;
+    *dot = '\0';
+    char *dash = strrchr(vra, '-');                  /* <version>-<release> */
+    if (!dash || dash == vra || dash[1] == '\0') return -1;
+    *dash = '\0';
+    if (strchr(vra, '-')) return -1;                 /* version never contains '-' */
+    if (strlen(vra) >= vsz || strlen(dash + 1) >= rsz) return -1;
+    snprintf(version, vsz, "%s", vra);
+    snprintf(release, rsz, "%s", dash + 1);
+    return 0;
+}
+
+int rpm_pick_highest_nvr(const char *const *basenames, size_t count,
+                         const char *name,
+                         char *version, size_t version_size,
+                         char *release, size_t release_size) {
+    int best = -1;
+    char best_v[128] = "", best_r[128] = "";
+    for (size_t i = 0; i < count; i++) {
+        char v[128], r[128];
+        if (!basenames[i] || split_rpm_basename(basenames[i], name, v, sizeof(v), r, sizeof(r)) != 0)
+            continue;
+        int cmp = 1;
+        if (best >= 0) {
+            cmp = rpm_vercmp(v, best_v);
+            if (cmp == 0) cmp = rpm_vercmp(r, best_r);
+        }
+        if (cmp > 0) {
+            best = (int)i;
+            snprintf(best_v, sizeof(best_v), "%s", v);
+            snprintf(best_r, sizeof(best_r), "%s", r);
+        }
     }
-    if (flavor[0]) {
-        snprintf(kernel_filename, sizeof(kernel_filename), "vmlinuz-%s-%s-%s", 
-                 linux_pkg->version, linux_pkg->release, flavor);
-    } else {
-        snprintf(kernel_filename, sizeof(kernel_filename), "vmlinuz-%s-%s", 
-                 linux_pkg->version, linux_pkg->release);
+    if (best < 0) return -1;
+    if (strlen(best_v) >= version_size || strlen(best_r) >= release_size) return -1;
+    snprintf(version, version_size, "%s", best_v);
+    snprintf(release, release_size, "%s", best_r);
+    return best;
+}
+
+int rpm_select_kernel_rpm(const char *rpm_dir, const char *name,
+                          char *rpm_path, size_t rpm_path_size,
+                          char *version, size_t version_size,
+                          char *release, size_t release_size) {
+    /* rpm_dir is sometimes <stage>/RPMS/x86_64 and sometimes <stage>/RPMS */
+    const char *layouts[2] = { "%s/%s-[0-9]*.rpm", "%s/x86_64/%s-[0-9]*.rpm" };
+    for (int li = 0; li < 2; li++) {
+        char pat[1024];
+        snprintf(pat, sizeof(pat), layouts[li], rpm_dir, name);
+        glob_t gl;
+        memset(&gl, 0, sizeof(gl));
+        if (glob(pat, 0, NULL, &gl) != 0 || gl.gl_pathc == 0) {
+            globfree(&gl);
+            continue;
+        }
+        const char **bases = calloc(gl.gl_pathc, sizeof(*bases));
+        if (!bases) {
+            globfree(&gl);
+            return -1;
+        }
+        for (size_t i = 0; i < gl.gl_pathc; i++) {
+            const char *slash = strrchr(gl.gl_pathv[i], '/');
+            bases[i] = slash ? slash + 1 : gl.gl_pathv[i];
+        }
+        int idx = rpm_pick_highest_nvr(bases, gl.gl_pathc, name,
+                                       version, version_size, release, release_size);
+        free(bases);
+        if (idx < 0) {
+            globfree(&gl);
+            continue;
+        }
+        if (strlen(gl.gl_pathv[idx]) >= rpm_path_size) {
+            globfree(&gl);
+            return -1;
+        }
+        snprintf(rpm_path, rpm_path_size, "%s", gl.gl_pathv[idx]);
+        globfree(&gl);
+
+        /* The file name chose it; the RPM header must agree. */
+        char out[1024];
+        const char *const argv[] = {
+            "rpm", "-qp", "--nosignature", "--nodigest",
+            "--qf", "HABV4NVR %{NAME} %{VERSION} %{RELEASE}\\n",
+            rpm_path, NULL
+        };
+        if (run_argv_output(argv, out, sizeof(out)) != 0) {
+            log_error("rpm -qp failed for %s", rpm_path);
+            return -1;
+        }
+        char want[512];
+        snprintf(want, sizeof(want), "HABV4NVR %s %s %s", name, version, release);
+        const char *line = out;
+        int ok = 0;
+        while (line && *line) {
+            const char *nl = strchr(line, '\n');
+            size_t len = nl ? (size_t)(nl - line) : strlen(line);
+            if (len == strlen(want) && strncmp(line, want, len) == 0) {
+                ok = 1;
+                break;
+            }
+            line = nl ? nl + 1 : NULL;
+        }
+        if (!ok) {
+            log_error("%s: header does not say %s-%s-%s", rpm_path, name, version, release);
+            return -1;
+        }
+        log_info("Selected %s-%s-%s (highest version-release of %s in %s)",
+                 name, version, release, name, rpm_dir);
+        return 0;
     }
-    
-    fprintf(f,
-        "%%define debug_package %%{nil}\n"
-        "\n"
-        "# CRITICAL: Disable stripping of binaries - strip removes module signatures!\n"
-        "# Without this, RPM's brp-strip will remove the cryptographic signatures from\n"
-        "# kernel modules, causing \"Loading of unsigned module is rejected\" errors.\n"
-        "%%define __strip /bin/true\n"
-        "%%define __brp_strip /bin/true\n"
-        "\n"
-        "# Derived from %s %s-%s\n"
-        "%%define linux_name %s\n"
-        "%%define linux_version %s\n"
-        "%%define linux_release %s\n"
-        "%%define kernel_file %s\n"
-        "\n"
-        "Summary:    Linux kernel signed with MOK key\n"
-        "Name:       linux-mok\n"
-        "Version:    %%{linux_version}\n"
-        "Release:    %%{linux_release}\n"
-        "Group:      System Environment/Kernel\n"
-        "License:    GPLv2\n"
-        "Vendor:     VMware, Inc.\n"
-        "Distribution:   Photon\n"
-        "\n"
-        "# Provides same capability as original and conflicts with it\n"
-        "# Using Conflicts instead of versioned Obsoletes ensures MOK package\n"
-        "# cannot be installed alongside ANY version of the original packages.\n"
-        "# This is necessary because custom kernel builds may have older version numbers\n"
-        "# than the ISO's kernel (e.g., 6.1.159 MOK vs 6.12.60 original).\n"
-        "Provides:   %%{linux_name} = %%{linux_version}-%%{linux_release}\n"
-        "Provides:   linux = %%{linux_version}-%%{linux_release}\n"
-        "Provides:   linux-esx = %%{linux_version}-%%{linux_release}\n"
-        "Provides:   linux-secure\n"
-        "Conflicts:  linux\n"
-        "Conflicts:  linux-esx\n"
-        "Conflicts:  linux-esx-mok\n"
-        "\n"
-        "BuildRequires:  sbsigntools\n"
-        "\n"
-        "%%description\n"
-        "Linux kernel signed with Machine Owner Key (MOK) for Secure Boot.\n"
-        "This package provides the same kernel as the standard %%{linux_name} package\n"
-        "but with the vmlinuz binary signed using a custom MOK key.\n"
-        "\n"
-        "%%prep\n"
-        "# Extract only kernel boot files from original package (not /boot/efi)\n"
-        "# release already contains dist tag\n"
-        "rpm2cpio %%{source_rpm_dir}/%%{linux_name}-%%{linux_version}-%%{linux_release}.%%{_arch}.rpm | cpio -idmv './boot/vmlinuz-*' './boot/System.map-*' './boot/config-*' './boot/*.cfg' './lib/modules/*'\n"
-        "\n"
-        "# --- CUSTOM KERNEL INJECTION START ---\n"
-        "# Check if a custom built kernel exists and use it instead of the one from RPM\n"
-        "CUSTOM_KERNEL_PATH=\"%%{keys_dir}/vmlinuz-mok\"\n"
-        "KERNEL_BUILD_DIR=\"%%{kernel_build_dir}\"\n"
+    return -1;
+}
+
+/* POSIX sh; no '%' anywhere (it is emitted into rpm spec scriptlets). */
+static const char KERNEL_IDENTITY_CHECK_SH[] =
+    "# --- HABv4 kernel identity check (v1.9.88) ---\n"
+    "habv4_image_release() {\n"
+    "    _img=\"$1\"\n"
+    "    [ -f \"$_img\" ] || return 1\n"
+    "    if [ \"$(dd if=\"$_img\" bs=1 skip=514 count=4 2>/dev/null)\" = \"HdrS\" ]; then\n"
+    "        # x86 boot protocol: le16 kernel_version at 0x20e, string at 0x200 + it\n"
+    "        _b=$(od -An -v -t u1 -j 526 -N 2 \"$_img\")\n"
+    "        _lo=$(echo $_b | cut -d ' ' -f 1)\n"
+    "        _hi=$(echo $_b | cut -d ' ' -f 2)\n"
+    "        case \"$_lo$_hi\" in ''|*[!0-9]*) return 1 ;; esac\n"
+    "        _off=$((_lo + 256 * _hi))\n"
+    "        [ \"$_off\" -gt 0 ] || return 1\n"
+    "        dd if=\"$_img\" bs=1 skip=$((_off + 512)) count=256 2>/dev/null \\\n"
+    "            | tr '\\000' '\\n' | head -n 1 | cut -d ' ' -f 1\n"
+    "    else\n"
+    "        LC_ALL=C grep -a -o -m 1 'Linux version [^ ]*' \"$_img\" | head -n 1 | cut -d ' ' -f 3\n"
+    "    fi\n"
+    "}\n"
+    "habv4_ki_err() {\n"
+    "    echo \"[ERROR] kernel identity: $*\" >&2\n"
+    "    _ki_fail=1\n"
+    "}\n"
+    "habv4_check_kernel_identity() {\n"
+    "    _root=\"$1\"\n"
+    "    _krel=\"$2\"\n"
+    "    _kver=\"$3\"\n"
+    "    _ki_fail=0\n"
+    "    if [ -z \"$_root\" ] || [ -z \"$_krel\" ] || [ -z \"$_kver\" ]; then\n"
+    "        habv4_ki_err \"usage: habv4_check_kernel_identity ROOT KERNEL_RELEASE LINUX_VERSION\"\n"
+    "        return 1\n"
+    "    fi\n"
+    "    case \"$_krel\" in\n"
+    "        \"$_kver\"|\"$_kver\"-*) ;;\n"
+    "        *) habv4_ki_err \"kernel release $_krel is not a $_kver release\" ;;\n"
+    "    esac\n"
+    "    _img=\"$_root/boot/vmlinuz-$_krel\"\n"
+    "    if [ ! -f \"$_img\" ]; then\n"
+    "        habv4_ki_err \"boot/vmlinuz-$_krel missing\"\n"
+    "    else\n"
+    "        _got=$(habv4_image_release \"$_img\")\n"
+    "        [ \"$_got\" = \"$_krel\" ] || habv4_ki_err \"boot/vmlinuz-$_krel holds a '${_got:-unreadable}' kernel, the package claims $_krel\"\n"
+    "    fi\n"
+    "    for _f in \"$_root\"/boot/vmlinuz-*; do\n"
+    "        [ -e \"$_f\" ] || continue\n"
+    "        [ \"$_f\" = \"$_img\" ] || habv4_ki_err \"unexpected kernel image ${_f#$_root/}\"\n"
+    "    done\n"
+    "    for _d in \"$_root\"/lib/modules/*; do\n"
+    "        [ -e \"$_d\" ] || continue\n"
+    "        [ \"$_d\" = \"$_root/lib/modules/$_krel\" ] || habv4_ki_err \"module tree ${_d#$_root/} does not belong to kernel $_krel\"\n"
+    "    done\n"
+    "    [ -d \"$_root/lib/modules/$_krel\" ] || habv4_ki_err \"lib/modules/$_krel missing\"\n"
+    "    _cfg=\"$_root/boot/config-$_krel\"\n"
+    "    if [ ! -f \"$_cfg\" ]; then\n"
+    "        habv4_ki_err \"boot/config-$_krel missing\"\n"
+    "    else\n"
+    "        _cv=$(awk '$1 ~ /^#+$/ && $2 ~ /^Linux\\// && $4 == \"Kernel\" && $5 == \"Configuration\" { print $3; exit }' \"$_cfg\")\n"
+    "        [ \"$_cv\" = \"$_kver\" ] || habv4_ki_err \"boot/config-$_krel is a Linux '${_cv:-unknown}' config, the package claims $_kver\"\n"
+    "    fi\n"
+    "    _bcfg=\"$_root/boot/linux-$_krel.cfg\"\n"
+    "    if [ ! -f \"$_bcfg\" ]; then\n"
+    "        habv4_ki_err \"boot/linux-$_krel.cfg missing\"\n"
+    "    else\n"
+    "        grep -qxF \"photon_linux=vmlinuz-$_krel\" \"$_bcfg\" || habv4_ki_err \"linux-$_krel.cfg does not set photon_linux=vmlinuz-$_krel\"\n"
+    "        grep -qxF \"photon_initrd=initrd.img-$_krel\" \"$_bcfg\" || habv4_ki_err \"linux-$_krel.cfg does not set photon_initrd=initrd.img-$_krel\"\n"
+    "    fi\n"
+    "    [ \"$_ki_fail\" -eq 0 ] || return 1\n"
+    "    echo \"[INFO] kernel identity OK: vmlinuz, modules, config and boot cfg are all $_krel\"\n"
+    "    return 0\n"
+    "}\n"
+    "# --- end HABv4 kernel identity check ---\n";
+
+const char *rpm_kernel_identity_check_sh(void) {
+    return KERNEL_IDENTITY_CHECK_SH;
+}
+
+/* Write text, replacing every "@TAG@" with tag. The text goes into the spec
+ * verbatim (no printf format processing), so rpm macros are written as
+ * %{name}, not %%{name}. */
+static void fput_tagged(FILE *f, const char *text, const char *tag) {
+    const char *p = text;
+    const char *hit;
+    while ((hit = strstr(p, "@TAG@")) != NULL) {
+        fwrite(p, 1, (size_t)(hit - p), f);
+        fputs(tag, f);
+        p = hit + 5;
+    }
+    fputs(p, f);
+}
+
+/* %prep body after the rpm2cpio extraction, shared by linux-mok and
+ * linux-esx-mok. Replaces the extracted kernel with the custom build and
+ * proves that vmlinuz, modules, config and boot cfg are all
+ * %{kernel_release}. */
+static void emit_kernel_prep(FILE *f, const char *tag) {
+    fput_tagged(f,
+        "# --- CUSTOM KERNEL INJECTION START (@TAG@) ---\n"
+        "# The kernel build (build_linux_kernel) produces ONE signed image at\n"
+        "# %{keys_dir}/vmlinuz-mok, built from linux-%{linux_version}.tar.xz with\n"
+        "# CONFIG_LOCALVERSION=-%{linux_release}-esx, so its kernel release is exactly\n"
+        "# %{kernel_release}. v1.9.88: every file is taken by that release, never\n"
+        "# \"the first one found\".\n"
+        "CUSTOM_KERNEL_PATH=\"%{keys_dir}/vmlinuz-mok\"\n"
+        "KERNEL_BUILD_DIR=\"%{kernel_build_dir}\"\n"
+        "KREL=\"%{kernel_release}\"\n"
         "\n"
         "if [ -f \"$CUSTOM_KERNEL_PATH\" ]; then\n"
         "    echo \"[INFO] Found custom built kernel: $CUSTOM_KERNEL_PATH\"\n"
-        "    \n"
-        "    # Find the extracted vmlinuz file to replace (use head -1 to handle multiple files)\n"
-        "    VMLINUZ_FILE=$(find ./boot -name \"vmlinuz-*\" -type f | head -1)\n"
-        "    if [ -n \"$VMLINUZ_FILE\" ]; then\n"
-        "        echo \"[INFO] Overwriting $VMLINUZ_FILE with custom kernel\"\n"
-        "        cp -f \"$CUSTOM_KERNEL_PATH\" \"$VMLINUZ_FILE\"\n"
-        "    else\n"
-        "        echo \"[ERROR] Could not find vmlinuz in extracted content\"\n"
+        "    if [ ! -f \"./boot/%{kernel_file}\" ]; then\n"
+        "        echo \"[ERROR] ./boot/%{kernel_file} is not in %{linux_name}-%{linux_version}-%{linux_release}\" >&2\n"
         "        exit 1\n"
         "    fi\n"
-        "    \n"
-        "    # Now handle modules\n"
-        "    # We need to find the modules directory corresponding to the custom kernel\n"
-        "    # It should be in $KERNEL_BUILD_DIR/modules/lib/modules/<version>/\n"
-        "    # We iterate to find it.\n"
-        "    FOUND_MODULES=0\n"
-        "    for mod_path in \"$KERNEL_BUILD_DIR\"/modules/lib/modules/*; do\n"
-        "        if [ -d \"$mod_path\" ]; then\n"
-        "            echo \"[INFO] Found custom modules at: $mod_path\"\n"
-        "            \n"
-        "            # Remove extracted modules\n"
-        "            rm -rf ./lib/modules/*\n"
-        "            \n"
-        "            # Copy custom modules\n"
-        "            mkdir -p ./lib/modules\n"
-        "            cp -a \"$mod_path\" ./lib/modules/\n"
-        "            \n"
-        "            FOUND_MODULES=1\n"
-        "            break\n"
-        "        fi\n"
-        "    done\n"
-        "    \n"
-        "    if [ \"$FOUND_MODULES\" -eq 0 ]; then\n"
-        "        echo \"[WARNING] Custom kernel found but no corresponding modules found in $KERNEL_BUILD_DIR\"\n"
+        "    echo \"[INFO] Overwriting ./boot/%{kernel_file} with custom kernel\"\n"
+        "    cp -f \"$CUSTOM_KERNEL_PATH\" \"./boot/%{kernel_file}\"\n"
+        "\n"
+        "    if [ ! -d \"$KERNEL_BUILD_DIR/modules/lib/modules/$KREL\" ]; then\n"
+        "        echo \"[ERROR] custom kernel modules for $KREL not found; the kernel build installed:\" >&2\n"
+        "        ls -1 \"$KERNEL_BUILD_DIR/modules/lib/modules\" >&2 || true\n"
         "        exit 1\n"
         "    fi\n"
-        "    \n"
-        "    # Also copy the kernel .config to boot/config-* so WiFi subsystem configs are preserved\n"
-        "    # Find the kernel source directory (contains the .config used for build)\n"
+        "    echo \"[INFO] Using custom modules: $KERNEL_BUILD_DIR/modules/lib/modules/$KREL\"\n"
+        "    rm -rf ./lib/modules\n"
+        "    mkdir -p ./lib/modules\n"
+        "    cp -a \"$KERNEL_BUILD_DIR/modules/lib/modules/$KREL\" ./lib/modules/\n"
+        "\n"
+        "    # The config (WiFi/USB subsystems) and System.map must describe the\n"
+        "    # injected kernel, not the one it replaced.\n"
+        "    KSRC=\"\"\n"
         "    for kernel_src in \"$KERNEL_BUILD_DIR\"/linux-*/; do\n"
         "        if [ -f \"${kernel_src}.config\" ]; then\n"
-        "            CONFIG_FILE=$(find ./boot -name \"config-*\" | head -1)\n"
-        "            if [ -n \"$CONFIG_FILE\" ]; then\n"
-        "                echo \"[INFO] Replacing $CONFIG_FILE with custom kernel config from ${kernel_src}.config\"\n"
-        "                cp -f \"${kernel_src}.config\" \"$CONFIG_FILE\"\n"
-        "            fi\n"
+        "            KSRC=\"$kernel_src\"\n"
         "            break\n"
         "        fi\n"
         "    done\n"
+        "    if [ -z \"$KSRC\" ] || [ ! -f \"${KSRC}System.map\" ]; then\n"
+        "        echo \"[ERROR] custom kernel tree with .config and System.map not found in $KERNEL_BUILD_DIR\" >&2\n"
+        "        exit 1\n"
+        "    fi\n"
+        "    echo \"[INFO] Using config and System.map from $KSRC\"\n"
+        "    cp -f \"${KSRC}.config\" \"./boot/config-$KREL\"\n"
+        "    cp -f \"${KSRC}System.map\" \"./boot/System.map-$KREL\"\n"
         "fi\n"
         "# --- CUSTOM KERNEL INJECTION END ---\n"
-        "\n"
-        "%%build\n"
+        "\n", tag);
+    fputs(KERNEL_IDENTITY_CHECK_SH, f);
+    fputs("habv4_check_kernel_identity . \"%{kernel_release}\" \"%{linux_version}\" || exit 1\n"
+          "\n", f);
+}
+
+/* %build, %install and %files, shared by linux-mok and linux-esx-mok. */
+static void emit_kernel_build_install_files(FILE *f) {
+    fputs(
+        "%build\n"
         "# Sign kernel with MOK key\n"
-        "sbsign --key %%{mok_key} --cert %%{mok_cert} \\\n"
-        "       --output ./boot/%%{kernel_file}.signed \\\n"
-        "       ./boot/%%{kernel_file}\n"
-        "mv ./boot/%%{kernel_file}.signed ./boot/%%{kernel_file}\n"
+        "sbsign --key %{mok_key} --cert %{mok_cert} \\\n"
+        "       --output ./boot/%{kernel_file}.signed \\\n"
+        "       ./boot/%{kernel_file}\n"
+        "mv ./boot/%{kernel_file}.signed ./boot/%{kernel_file}\n"
         "\n"
-        "# Determine kernel version from ACTUAL modules directory (not vmlinuz filename)\n"
-        "# This is critical because custom kernel injection may have different version strings\n"
-        "# e.g., vmlinuz-6.1.159-7.ph5-esx but modules in 6.1.159-esx/\n"
-        "KVER=\"\"\n"
-        "for moddir in ./lib/modules/*; do\n"
-        "  if [ -d \"$moddir\" ]; then\n"
-        "    KVER=$(basename \"$moddir\")\n"
-        "    echo \"[INFO] Found modules directory: $KVER\"\n"
-        "    break\n"
+        "# v1.9.88: the initrd is named for the verified kernel release, which is\n"
+        "# what photon_initrd in linux-%{kernel_release}.cfg names. Before, KVER was\n"
+        "# the first lib/modules/* entry (6.1.183-esx) while the cfg named\n"
+        "# initrd.img-6.12.109-3.ph5-esx, so grub booted without an initramfs.\n"
+        "KVER=\"%{kernel_release}\"\n"
+        "echo \"Generating generic initrd for kernel $KVER...\"\n"
+        "# Regenerate module dependencies for the build directory\n"
+        "# This is required because we are running dracut on extracted modules\n"
+        "if ! /sbin/depmod -a -b . \"$KVER\"; then\n"
+        "  echo \"[ERROR] depmod -b . $KVER failed\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "\n"
+        "# Generate initrd using dracut with modules from the build directory.\n"
+        "# v1.9.45: dynamically build --add-drivers from the union of (USB +\n"
+        "# VMware + KVM + bare-metal) targets, but ONLY include drivers whose\n"
+        "# .ko files actually exist in this kernel build (config-esx_x86_64\n"
+        "# omits some legacy drivers like ata_piix). dracut's --add-drivers\n"
+        "# is fail-fast on missing modules.\n"
+        "AVAILABLE_DRIVERS=\"\"\n"
+        "for drv in xhci_pci ehci_pci uhci_hcd usb_storage sd_mod \\\n"
+        "           vmw_pvscsi mpt3sas mptspi ahci ata_piix \\\n"
+        "           nvme nvme_core virtio_blk virtio_scsi virtio_pci virtio_net \\\n"
+        "           hv_vmbus hv_storvsc hv_netvsc; do\n"
+        "  if find ./lib/modules/$KVER -name \"${drv}.ko*\" -print -quit 2>/dev/null | grep -q .; then\n"
+        "    AVAILABLE_DRIVERS=\"$AVAILABLE_DRIVERS $drv\"\n"
+        "  else\n"
+        "    echo \"[INFO] dracut --add-drivers: skipping ${drv} (not in this kernel build)\"\n"
         "  fi\n"
         "done\n"
-        "\n"
-        "if [ -n \"$KVER\" ]; then\n"
-        "  echo \"Generating generic initrd for kernel $KVER...\"\n"
-        "  # Regenerate module dependencies for the build directory\n"
-        "  # This is required because we are running dracut on extracted modules\n"
-        "  /sbin/depmod -a -b . \"$KVER\"\n"
-        "  \n"
-        "  # Generate initrd using dracut with modules from the build directory.\n"
-        "  # v1.9.45: dynamically build --add-drivers from the union of (USB +\n"
-        "  # VMware + KVM + bare-metal) targets, but ONLY include drivers whose\n"
-        "  # .ko files actually exist in this kernel build (config-esx_x86_64\n"
-        "  # omits some legacy drivers like ata_piix). dracut's --add-drivers\n"
-        "  # is fail-fast on missing modules — v1.9.44 hit that and shipped an\n"
-        "  # ISO with no MOK kernel RPMs because the tool didn't notice the\n"
-        "  # rpmbuild failure (cadastre Rec #1 latent).\n"
-        "  AVAILABLE_DRIVERS=\"\"\n"
-        "  for drv in xhci_pci ehci_pci uhci_hcd usb_storage sd_mod \\\n"
-        "             vmw_pvscsi mpt3sas mptspi ahci ata_piix \\\n"
-        "             nvme nvme_core virtio_blk virtio_scsi virtio_pci virtio_net \\\n"
-        "             hv_vmbus hv_storvsc hv_netvsc; do\n"
-        "    if find ./lib/modules/$KVER -name \"${drv}.ko*\" -print -quit 2>/dev/null | grep -q .; then\n"
-        "      AVAILABLE_DRIVERS=\"$AVAILABLE_DRIVERS $drv\"\n"
-        "    else\n"
-        "      echo \"[INFO] dracut --add-drivers: skipping ${drv} (not in this kernel build)\"\n"
-        "    fi\n"
-        "  done\n"
-        "  echo \"[INFO] dracut --add-drivers (filtered):$AVAILABLE_DRIVERS\"\n"
-        "  dracut --force --no-hostonly --kmoddir ./lib/modules/$KVER \\\n"
+        "echo \"[INFO] dracut --add-drivers (filtered):$AVAILABLE_DRIVERS\"\n"
+        "if ! dracut --force --no-hostonly --kmoddir ./lib/modules/$KVER \\\n"
         "    --omit \"nbd squash memstrack biosdevname\" \\\n"
         "    --add \"bash systemd systemd-initrd kernel-modules kernel-modules-extra lvm dm rootfs-block terminfo udev-rules usrmount base fs-lib shutdown\" \\\n"
         "    --add-drivers \"$AVAILABLE_DRIVERS\" \\\n"
-        "    ./boot/initrd.img-$KVER $KVER\n"
-        "else\n"
-        "  echo \"WARNING: Could not determine kernel version for initrd generation\"\n"
+        "    ./boot/initrd.img-$KVER $KVER; then\n"
+        "  echo \"[ERROR] dracut failed for $KVER\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "if [ ! -s \"./boot/initrd.img-$KVER\" ]; then\n"
+        "  echo \"[ERROR] ./boot/initrd.img-$KVER was not created\" >&2\n"
+        "  exit 1\n"
         "fi\n"
         "\n"
         "# Modify kernel .cfg for USB boot reliability and visible console output\n"
@@ -991,91 +1103,64 @@ static int generate_linux_mok_spec(rpm_build_config_t *config, rpm_package_info_
         "    fi\n"
         "  fi\n"
         "done\n"
+        "\n", f);
+    /* Re-check the image that is actually shipped (after sbsign). */
+    fputs(KERNEL_IDENTITY_CHECK_SH, f);
+    fputs(
+        "habv4_check_kernel_identity . \"%{kernel_release}\" \"%{linux_version}\" || exit 1\n"
         "\n"
-        "%%install\n"
-        "# Install kernel boot files (excluding /boot/efi which belongs to grub2-efi-image)\n"
-        "install -d %%{buildroot}/boot\n"
-        "install -m 0644 ./boot/vmlinuz-* %%{buildroot}/boot/\n"
-        "install -m 0644 ./boot/System.map-* %%{buildroot}/boot/\n"
-        "install -m 0644 ./boot/config-* %%{buildroot}/boot/\n"
-        "install -m 0644 ./boot/*.cfg %%{buildroot}/boot/ 2>/dev/null || true\n"
-        "# Install generated initrd\n"
-        "install -m 0600 ./boot/initrd.img-* %%{buildroot}/boot/ 2>/dev/null || true\n"
-        "# Install kernel modules\n"
-        "cp -a ./lib %%{buildroot}/\n"
+        "%install\n"
+        "# v1.9.88: install exactly the verified kernel set by name. Wildcards\n"
+        "# could pick up another kernel's files from a reused BUILD directory.\n"
+        "# (/boot/efi stays with grub2-efi-image.)\n"
+        "install -d %{buildroot}/boot %{buildroot}/lib/modules\n"
+        "install -m 0644 ./boot/%{kernel_file} %{buildroot}/boot/\n"
+        "install -m 0644 ./boot/System.map-%{kernel_release} %{buildroot}/boot/\n"
+        "install -m 0644 ./boot/config-%{kernel_release} %{buildroot}/boot/\n"
+        "install -m 0644 ./boot/linux-%{kernel_release}.cfg %{buildroot}/boot/\n"
+        "install -m 0600 ./boot/initrd.img-%{kernel_release} %{buildroot}/boot/\n"
+        "cp -a ./lib/modules/%{kernel_release} %{buildroot}/lib/modules/\n"
         "\n"
-        "%%files\n"
-        "%%defattr(-,root,root,-)\n"
-        "/boot/vmlinuz-*\n"
-        "/boot/System.map-*\n"
-        "/boot/config-*\n"
-        "/boot/*.cfg\n"
-        "/boot/initrd.img-*\n"
-        "/lib/modules/*\n"
-        "\n"
-        "%%post\n"
-        "# Determine kernel versions - we may have mismatched versions due to custom kernel injection:\n"
-        "# - KVER_MODULES: from /lib/modules/* (custom kernel version, e.g., 6.1.159-esx)\n"
-        "# - KVER_VMLINUZ: from /boot/vmlinuz-* filename (original RPM version, e.g., 6.1.159-7.ph5-esx)\n"
-        "# The cfg file uses KVER_VMLINUZ, initrd may use either\n"
-        "\n"
-        "KVER_MODULES=\"\"\n"
-        "KVER_VMLINUZ=\"\"\n"
-        "\n"
-        "# Get kernel version from modules directory\n"
-        "for moddir in /lib/modules/%%{linux_version}*; do\n"
-        "  if [ -d \"$moddir\" ]; then\n"
-        "    KVER_MODULES=$(basename \"$moddir\")\n"
-        "    break\n"
-        "  fi\n"
-        "done\n"
-        "\n"
-        "# Get kernel version from vmlinuz filename\n"
-        "for vmlinuz in /boot/vmlinuz-%%{linux_version}-*; do\n"
-        "  if [ -f \"$vmlinuz\" ]; then\n"
-        "    KVER_VMLINUZ=$(basename \"$vmlinuz\" | sed 's/vmlinuz-//')\n"
-        "    break\n"
-        "  fi\n"
-        "done\n"
-        "\n"
-        "echo \"linux-mok: Modules version: $KVER_MODULES\"\n"
-        "echo \"linux-mok: Vmlinuz version: $KVER_VMLINUZ\"\n"
-        "\n"
-        "# Run depmod with modules version\n"
-        "if [ -n \"$KVER_MODULES\" ]; then\n"
-        "  echo \"linux-mok: Running depmod -a $KVER_MODULES\"\n"
-        "  /sbin/depmod -a \"$KVER_MODULES\"\n"
+        "%files\n"
+        "%defattr(-,root,root,-)\n"
+        "/boot/%{kernel_file}\n"
+        "/boot/System.map-%{kernel_release}\n"
+        "/boot/config-%{kernel_release}\n"
+        "/boot/linux-%{kernel_release}.cfg\n"
+        "/boot/initrd.img-%{kernel_release}\n"
+        "/lib/modules/%{kernel_release}\n"
+        "\n", f);
+}
+
+/* %post and %postun, shared by linux-mok and linux-esx-mok. */
+static void emit_kernel_post_postun(FILE *f, const char *tag) {
+    fput_tagged(f,
+        "%post\n"
+        "# v1.9.88: the kernel release is fixed at build time and was verified\n"
+        "# against the image header, module tree, config and boot cfg. Before, the\n"
+        "# module directory was globbed as /lib/modules/%{linux_version}*, which\n"
+        "# missed a 6.1.183-esx tree in a 6.12.109 package and silently skipped\n"
+        "# depmod.\n"
+        "KREL=\"%{kernel_release}\"\n"
+        "echo \"@TAG@: kernel release $KREL\"\n"
+        "if [ ! -d \"/lib/modules/$KREL\" ]; then\n"
+        "  echo \"@TAG@: ERROR: /lib/modules/$KREL missing\" >&2\n"
+        "  exit 1\n"
         "fi\n"
-        "\n"
-        "# Create photon.cfg symlink - use vmlinuz version (matches cfg filename)\n"
-        "if [ -n \"$KVER_VMLINUZ\" ] && [ -f \"/boot/linux-${KVER_VMLINUZ}.cfg\" ]; then\n"
-        "  ln -sf \"linux-${KVER_VMLINUZ}.cfg\" /boot/photon.cfg\n"
-        "  echo \"linux-mok: Created /boot/photon.cfg -> linux-${KVER_VMLINUZ}.cfg\"\n"
-        "elif [ -n \"$KVER_MODULES\" ] && [ -f \"/boot/linux-${KVER_MODULES}.cfg\" ]; then\n"
-        "  ln -sf \"linux-${KVER_MODULES}.cfg\" /boot/photon.cfg\n"
-        "  echo \"linux-mok: Created /boot/photon.cfg -> linux-${KVER_MODULES}.cfg\"\n"
-        "else\n"
-        "  # Fallback: find any linux-*.cfg\n"
-        "  for cfg in /boot/linux-%%{linux_version}*.cfg; do\n"
-        "    if [ -f \"$cfg\" ]; then\n"
-        "      ln -sf \"$(basename $cfg)\" /boot/photon.cfg\n"
-        "      echo \"linux-mok: Created /boot/photon.cfg -> $(basename $cfg)\"\n"
-        "      break\n"
-        "    fi\n"
-        "  done\n"
+        "echo \"@TAG@: Running depmod -a $KREL\"\n"
+        "if ! /sbin/depmod -a \"$KREL\"; then\n"
+        "  echo \"@TAG@: ERROR: depmod -a $KREL failed\" >&2\n"
+        "  exit 1\n"
         "fi\n"
-        "\n"
-        "# Handle initrd version mismatch: cfg expects initrd.img-$KVER_VMLINUZ but\n"
-        "# we may have built initrd.img-$KVER_MODULES. Create symlink if needed.\n"
-        "if [ -n \"$KVER_VMLINUZ\" ] && [ -n \"$KVER_MODULES\" ] && [ \"$KVER_VMLINUZ\" != \"$KVER_MODULES\" ]; then\n"
-        "  if [ -f \"/boot/initrd.img-${KVER_MODULES}\" ] && [ ! -e \"/boot/initrd.img-${KVER_VMLINUZ}\" ]; then\n"
-        "    ln -sf \"initrd.img-${KVER_MODULES}\" \"/boot/initrd.img-${KVER_VMLINUZ}\"\n"
-        "    echo \"linux-mok: Created initrd symlink: initrd.img-${KVER_VMLINUZ} -> initrd.img-${KVER_MODULES}\"\n"
-        "  fi\n"
+        "if [ ! -f \"/boot/linux-$KREL.cfg\" ]; then\n"
+        "  echo \"@TAG@: ERROR: /boot/linux-$KREL.cfg missing\" >&2\n"
+        "  exit 1\n"
         "fi\n"
-        "\n"
-        "if [ -z \"$KVER_MODULES\" ] && [ -z \"$KVER_VMLINUZ\" ]; then\n"
-        "  echo \"linux-mok: ERROR: Could not determine kernel version!\"\n"
+        "ln -sf \"linux-$KREL.cfg\" /boot/photon.cfg\n"
+        "echo \"@TAG@: Created /boot/photon.cfg -> linux-$KREL.cfg\"\n"
+        "if [ ! -s \"/boot/initrd.img-$KREL\" ]; then\n"
+        "  echo \"@TAG@: ERROR: /boot/initrd.img-$KREL (photon_initrd) missing\" >&2\n"
+        "  exit 1\n"
         "fi\n"
         "\n"
         "# v1.9.70 D5: touch /.autorelabel on the target so SELinux relabels late-\n"
@@ -1084,7 +1169,7 @@ static int generate_linux_mok_spec(rpm_build_config_t *config, rpm_package_info_
         "# returns NULL -> auditd fails with \"Group ID is non-numeric and unknown\n"
         "# (root)\". Standard Photon SELinux first-boot relabel.\n"
         "touch /.autorelabel\n"
-        "echo \"linux-mok v1.9.70 D5: touched /.autorelabel for first-boot SELinux relabel\"\n"
+        "echo \"@TAG@ v1.9.70 D5: touched /.autorelabel for first-boot SELinux relabel\"\n"
         "\n"
         "# v1.9.71 D2: write /etc/dracut.conf.d/usb-boot.conf on the target so the\n"
         "# next dracut regenerate (next kernel update or `dracut -f`) includes\n"
@@ -1098,59 +1183,153 @@ static int generate_linux_mok_spec(rpm_build_config_t *config, rpm_package_info_
         "# Without this, kernel may not see USB-attached root devices in time.\n"
         "force_drivers+=\" usbcore usb-common xhci_hcd xhci_pci ehci_hcd ehci_pci uhci_hcd usb_storage \"\n"
         "USBBOOT_EOF\n"
-        "echo \"linux-mok v1.9.71 D2: created /etc/dracut.conf.d/usb-boot.conf on target\"\n"
+        "echo \"@TAG@ v1.9.71 D2: created /etc/dracut.conf.d/usb-boot.conf on target\"\n"
         "\n"
-        "%%postun\n"
+        "%postun\n"
         "# If photon.cfg symlink is broken, point to newest available kernel config\n"
         "if [ ! -e /boot/photon.cfg ]; then\n"
         "  list=\"$(basename \"$(ls -1 -tu /boot/linux-*.cfg 2>/dev/null | head -n1)\")\"\n"
         "  test -n \"$list\" && ln -sf \"$list\" /boot/photon.cfg\n"
         "fi\n"
         "# Clean up initrd if kernel config is removed\n"
-        "# Note: kernel_file is e.g., vmlinuz-6.1.159-7.ph5-esx, strip vmlinuz- prefix\n"
-        "KVER_FILE=\"%%{kernel_file}\"\n"
-        "KVER_FILE=\"${KVER_FILE#vmlinuz-}\"\n"
+        "KVER_FILE=\"%{kernel_release}\"\n"
         "if [ ! -s \"/boot/linux-${KVER_FILE}.cfg\" ]; then\n"
         "  rm -f \"/var/lib/rpm-state/initramfs/pending/${KVER_FILE}\" \\\n"
         "        \"/boot/initrd.img-${KVER_FILE}\"\n"
         "fi\n"
+        "\n", tag);
+}
+
+/* "<version>-<release>[-<flavor>]" for a Photon kernel package; this is the
+ * package's %{uname_r}: its vmlinuz, config, System.map, cfg, initrd and
+ * module tree are all named for it. */
+static int kernel_release_of(const rpm_package_info_t *pkg, char *out, size_t out_size) {
+    if (!pkg || !pkg->name || !pkg->version || !pkg->release ||
+        !pkg->version[0] || !pkg->release[0])
+        return -1;
+    const char *flavor = "";
+    if (strncmp(pkg->name, "linux-", 6) == 0 && pkg->name[6])
+        flavor = pkg->name + 6;
+    int n = flavor[0]
+        ? snprintf(out, out_size, "%s-%s-%s", pkg->version, pkg->release, flavor)
+        : snprintf(out, out_size, "%s-%s", pkg->version, pkg->release);
+    return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+}
+
+/**
+ * Generate linux-mok.spec
+ */
+static int generate_linux_mok_spec(rpm_build_config_t *config, rpm_package_info_t *linux_pkg) {
+    char spec_path[1024];
+    snprintf(spec_path, sizeof(spec_path), "%s/linux-mok.spec", config->specs_dir);
+
+    /* Generate date string for changelog */
+    char date_str[64];
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    strftime(date_str, sizeof(date_str), "%a %b %d %Y", tm_info);
+
+    /* v1.9.88: the kernel release (uname -r) is <version>-<release>-<flavor>
+     * of the wrapped package, e.g. 6.12.111-3.ph5-esx for linux-esx; the
+     * kernel file is vmlinuz-<that>. The spec proves the image matches. */
+    char kernel_release[256], kernel_filename[300];
+    if (kernel_release_of(linux_pkg, kernel_release, sizeof(kernel_release)) != 0) {
+        log_error("Cannot derive the kernel release of %s", linux_pkg && linux_pkg->name ? linux_pkg->name : "?");
+        return -1;
+    }
+    snprintf(kernel_filename, sizeof(kernel_filename), "vmlinuz-%s", kernel_release);
+
+    FILE *f = fopen(spec_path, "w");
+    if (!f) {
+        log_error("Failed to create %s", spec_path);
+        return -1;
+    }
+
+    fprintf(f,
+        "%%define debug_package %%{nil}\n"
         "\n"
-        "%%changelog\n"
-        "* %s HABv4 Project <habv4@local> %%{linux_version}-%%{linux_release}\n"
-        "- MOK-signed variant of %%{linux_name} kernel\n",
+        "# CRITICAL: Disable stripping of binaries - strip removes module signatures!\n"
+        "# Without this, RPM's brp-strip will remove the cryptographic signatures from\n"
+        "# kernel modules, causing \"Loading of unsigned module is rejected\" errors.\n"
+        "%%define __strip /bin/true\n"
+        "%%define __brp_strip /bin/true\n"
+        "\n"
+        "# Derived from %s %s-%s\n"
+        "%%define linux_name %s\n"
+        "%%define linux_version %s\n"
+        "%%define linux_release %s\n"
+        "%%define kernel_file %s\n"
+        "%%define kernel_release %s\n"
+        "\n"
+        "Summary:    Linux kernel signed with MOK key\n"
+        "Name:       linux-mok\n"
+        "Version:    %%{linux_version}\n"
+        "Release:    %%{linux_release}\n"
+        "Group:      System Environment/Kernel\n"
+        "License:    GPLv2\n"
+        "Vendor:     VMware, Inc.\n"
+        "Distribution:   Photon\n"
+        "\n"
+        "# Provides same capability as original and conflicts with it\n"
+        "# Using Conflicts instead of versioned Obsoletes ensures MOK package\n"
+        "# cannot be installed alongside ANY version of the original packages.\n"
+        "Provides:   %%{linux_name} = %%{linux_version}-%%{linux_release}\n"
+        "Provides:   linux = %%{linux_version}-%%{linux_release}\n"
+        "Provides:   linux-esx = %%{linux_version}-%%{linux_release}\n"
+        "Provides:   linux-secure\n"
+        "Conflicts:  linux\n"
+        "Conflicts:  linux-esx\n"
+        "Conflicts:  linux-esx-mok\n"
+        "\n"
+        "BuildRequires:  sbsigntools\n"
+        "\n"
+        "%%description\n"
+        "Linux kernel signed with Machine Owner Key (MOK) for Secure Boot.\n"
+        "This package provides the same kernel release as the standard %%{linux_name}\n"
+        "package (%%{kernel_release}), built with the HABv4 Secure Boot options and\n"
+        "with the vmlinuz binary signed using a custom MOK key.\n"
+        "\n"
+        "%%prep\n"
+        "# v1.9.88: start from an empty tree; rpmbuild may reuse BUILD/\n"
+        "rm -rf ./boot ./lib\n"
+        "# Extract only kernel boot files from original package (not /boot/efi)\n"
+        "# release already contains dist tag\n"
+        "rpm2cpio %%{source_rpm_dir}/%%{linux_name}-%%{linux_version}-%%{linux_release}.%%{_arch}.rpm | cpio -idmv './boot/vmlinuz-*' './boot/System.map-*' './boot/config-*' './boot/*.cfg' './lib/modules/*'\n"
+        "\n",
         linux_pkg->name, linux_pkg->version, linux_pkg->release,
         linux_pkg->name,
         linux_pkg->version,
         linux_pkg->release,
         kernel_filename,
+        kernel_release
+    );
+    emit_kernel_prep(f, "linux-mok");
+    emit_kernel_build_install_files(f);
+    emit_kernel_post_postun(f, "linux-mok");
+    fprintf(f,
+        "%%changelog\n"
+        "* %s HABv4 Project <habv4@local> %%{linux_version}-%%{linux_release}\n"
+        "- MOK-signed variant of %%{linux_name} kernel %%{kernel_release}\n",
         date_str
     );
-    
-    fclose(f);
-    log_info("Generated %s", spec_path);
+
+    if (fclose(f) != 0) {
+        log_error("Failed to write %s", spec_path);
+        return -1;
+    }
+    log_info("Generated %s (kernel release %s)", spec_path, kernel_release);
     return 0;
 }
 
 /**
  * Generate linux-esx-mok.spec (v1.9.39+)
  *
- * Companion to generate_linux_mok_spec, but extracts the kernel files from
- * the linux-esx source RPM instead of the generic linux RPM. This means the
- * linux-esx-mok package carries ESX-flavored modules + cfg, distinguishing
- * it from linux-mok at the package level even though both currently share
- * the same custom-built signed vmlinuz binary (since habv4_drivers.c builds
- * one kernel with config-esx_x86_64). A future commit could split the
- * kernel build to produce a truly differentiated ESX binary; for now the
- * differentiation is at the RPM identity layer (Name/Provides/Conflicts),
- * which is what the installer's flavor-selection logic and tdnf resolution
- * need.
- *
- * The spec body is intentionally a near-copy of generate_linux_mok_spec
- * (~280 lines of fprintf). The two MUST stay in sync if either is updated;
- * the only deltas are:
- *   - Name:        linux-esx-mok          (was linux-mok)
- *   - Conflicts:   linux, linux-esx, linux-mok   (cross-mutex)
- *   - %changelog tag                       (mentions linux-esx-mok)
+ * Companion to generate_linux_mok_spec. Both wrap the same linux-esx source
+ * RPM and the same custom-built signed vmlinuz (one kernel, built with
+ * config-esx_x86_64); the differentiation is at the RPM identity layer
+ * (Name/Provides/Conflicts), which is what the installer's flavor-selection
+ * logic and tdnf resolution need. v1.9.88: everything below %prep is
+ * emitted by the same helpers as linux-mok, so the two cannot drift.
  *
  * Provides set is intentionally identical to linux-mok's: both packages
  * advertise Provides: linux + linux-esx + linux-secure so either can
@@ -1167,24 +1346,17 @@ static int generate_linux_esx_mok_spec(rpm_build_config_t *config,
     struct tm *tm_info = localtime(&now);
     strftime(date_str, sizeof(date_str), "%a %b %d %Y", tm_info);
 
+    char kernel_release[256], kernel_filename[300];
+    if (kernel_release_of(linux_esx_pkg, kernel_release, sizeof(kernel_release)) != 0) {
+        log_error("Cannot derive the kernel release of %s", linux_esx_pkg && linux_esx_pkg->name ? linux_esx_pkg->name : "?");
+        return -1;
+    }
+    snprintf(kernel_filename, sizeof(kernel_filename), "vmlinuz-%s", kernel_release);
+
     FILE *f = fopen(spec_path, "w");
     if (!f) {
         log_error("Failed to create %s", spec_path);
         return -1;
-    }
-
-    /* Construct the kernel filename for linux-esx: vmlinuz-VERSION-RELEASE-esx */
-    char kernel_filename[256];
-    const char *flavor = "";
-    if (strncmp(linux_esx_pkg->name, "linux-", 6) == 0 && strlen(linux_esx_pkg->name) > 6) {
-        flavor = linux_esx_pkg->name + 6;  /* "esx" */
-    }
-    if (flavor[0]) {
-        snprintf(kernel_filename, sizeof(kernel_filename), "vmlinuz-%s-%s-%s",
-                 linux_esx_pkg->version, linux_esx_pkg->release, flavor);
-    } else {
-        snprintf(kernel_filename, sizeof(kernel_filename), "vmlinuz-%s-%s",
-                 linux_esx_pkg->version, linux_esx_pkg->release);
     }
 
     fprintf(f,
@@ -1198,6 +1370,7 @@ static int generate_linux_esx_mok_spec(rpm_build_config_t *config,
         "%%define linux_version %s\n"
         "%%define linux_release %s\n"
         "%%define kernel_file %s\n"
+        "%%define kernel_release %s\n"
         "\n"
         "Summary:    Linux ESX kernel signed with MOK key\n"
         "Name:       linux-esx-mok\n"
@@ -1223,235 +1396,39 @@ static int generate_linux_esx_mok_spec(rpm_build_config_t *config,
         "\n"
         "%%description\n"
         "Linux ESX kernel signed with Machine Owner Key (MOK) for Secure Boot.\n"
-        "This package provides the same kernel and module set as the standard\n"
-        "%%{linux_name} package but with the vmlinuz binary signed using a custom\n"
-        "MOK key. Distinct from linux-mok by carrying the ESX-flavored module tree\n"
-        "and the -esx kernel-filename suffix. Mutually exclusive with linux-mok\n"
+        "This package provides the same kernel release and module set as the\n"
+        "standard %%{linux_name} package (%%{kernel_release}) but with the vmlinuz\n"
+        "binary signed using a custom MOK key. Mutually exclusive with linux-mok\n"
         "(Conflicts).\n"
         "\n"
         "%%prep\n"
+        "# v1.9.88: start from an empty tree; rpmbuild may reuse BUILD/\n"
+        "rm -rf ./boot ./lib\n"
         "# Extract kernel boot files from the linux-esx source RPM\n"
         "rpm2cpio %%{source_rpm_dir}/%%{linux_name}-%%{linux_version}-%%{linux_release}.%%{_arch}.rpm | cpio -idmv './boot/vmlinuz-*' './boot/System.map-*' './boot/config-*' './boot/*.cfg' './lib/modules/*'\n"
-        "\n"
-        "# --- CUSTOM KERNEL INJECTION START (shared binary with linux-mok) ---\n"
-        "# The habv4_drivers.c kernel build produces ONE signed vmlinuz at\n"
-        "# %%{keys_dir}/vmlinuz-mok (built with config-esx_x86_64). We use it for\n"
-        "# both linux-mok and linux-esx-mok today. A future habv4_drivers.c change\n"
-        "# could split the build to produce a generic + ESX binary pair.\n"
-        "CUSTOM_KERNEL_PATH=\"%%{keys_dir}/vmlinuz-mok\"\n"
-        "KERNEL_BUILD_DIR=\"%%{kernel_build_dir}\"\n"
-        "\n"
-        "if [ -f \"$CUSTOM_KERNEL_PATH\" ]; then\n"
-        "    echo \"[INFO] Found custom built kernel: $CUSTOM_KERNEL_PATH\"\n"
-        "    VMLINUZ_FILE=$(find ./boot -name \"vmlinuz-*\" -type f | head -1)\n"
-        "    if [ -n \"$VMLINUZ_FILE\" ]; then\n"
-        "        echo \"[INFO] Overwriting $VMLINUZ_FILE with custom kernel\"\n"
-        "        cp -f \"$CUSTOM_KERNEL_PATH\" \"$VMLINUZ_FILE\"\n"
-        "    else\n"
-        "        echo \"[ERROR] Could not find vmlinuz in extracted content\"\n"
-        "        exit 1\n"
-        "    fi\n"
-        "    \n"
-        "    FOUND_MODULES=0\n"
-        "    for mod_path in \"$KERNEL_BUILD_DIR\"/modules/lib/modules/*; do\n"
-        "        if [ -d \"$mod_path\" ]; then\n"
-        "            echo \"[INFO] Found custom modules at: $mod_path\"\n"
-        "            rm -rf ./lib/modules/*\n"
-        "            mkdir -p ./lib/modules\n"
-        "            cp -a \"$mod_path\" ./lib/modules/\n"
-        "            FOUND_MODULES=1\n"
-        "            break\n"
-        "        fi\n"
-        "    done\n"
-        "    \n"
-        "    if [ \"$FOUND_MODULES\" -eq 0 ]; then\n"
-        "        echo \"[WARNING] Custom kernel found but no corresponding modules found in $KERNEL_BUILD_DIR\"\n"
-        "        exit 1\n"
-        "    fi\n"
-        "    \n"
-        "    for kernel_src in \"$KERNEL_BUILD_DIR\"/linux-*/; do\n"
-        "        if [ -f \"${kernel_src}.config\" ]; then\n"
-        "            CONFIG_FILE=$(find ./boot -name \"config-*\" | head -1)\n"
-        "            if [ -n \"$CONFIG_FILE\" ]; then\n"
-        "                echo \"[INFO] Replacing $CONFIG_FILE with custom kernel config\"\n"
-        "                cp -f \"${kernel_src}.config\" \"$CONFIG_FILE\"\n"
-        "            fi\n"
-        "            break\n"
-        "        fi\n"
-        "    done\n"
-        "fi\n"
-        "# --- CUSTOM KERNEL INJECTION END ---\n"
-        "\n"
-        "%%build\n"
-        "sbsign --key %%{mok_key} --cert %%{mok_cert} \\\n"
-        "       --output ./boot/%%{kernel_file}.signed \\\n"
-        "       ./boot/%%{kernel_file}\n"
-        "mv ./boot/%%{kernel_file}.signed ./boot/%%{kernel_file}\n"
-        "\n"
-        "KVER=\"\"\n"
-        "for moddir in ./lib/modules/*; do\n"
-        "  if [ -d \"$moddir\" ]; then\n"
-        "    KVER=$(basename \"$moddir\")\n"
-        "    echo \"[INFO] Found modules directory: $KVER\"\n"
-        "    break\n"
-        "  fi\n"
-        "done\n"
-        "\n"
-        "if [ -n \"$KVER\" ]; then\n"
-        "  echo \"Generating generic initrd for kernel $KVER...\"\n"
-        "  /sbin/depmod -a -b . \"$KVER\"\n"
-        /* v1.9.45: pre-filter — see generate_linux_mok_spec for full rationale.
-         * Must stay in sync with the linux-mok variant. */
-        "  AVAILABLE_DRIVERS=\"\"\n"
-        "  for drv in xhci_pci ehci_pci uhci_hcd usb_storage sd_mod \\\n"
-        "             vmw_pvscsi mpt3sas mptspi ahci ata_piix \\\n"
-        "             nvme nvme_core virtio_blk virtio_scsi virtio_pci virtio_net \\\n"
-        "             hv_vmbus hv_storvsc hv_netvsc; do\n"
-        "    if find ./lib/modules/$KVER -name \"${drv}.ko*\" -print -quit 2>/dev/null | grep -q .; then\n"
-        "      AVAILABLE_DRIVERS=\"$AVAILABLE_DRIVERS $drv\"\n"
-        "    else\n"
-        "      echo \"[INFO] dracut --add-drivers: skipping ${drv} (not in this kernel build)\"\n"
-        "    fi\n"
-        "  done\n"
-        "  echo \"[INFO] dracut --add-drivers (filtered):$AVAILABLE_DRIVERS\"\n"
-        "  dracut --force --no-hostonly --kmoddir ./lib/modules/$KVER \\\n"
-        "    --omit \"nbd squash memstrack biosdevname\" \\\n"
-        "    --add \"bash systemd systemd-initrd kernel-modules kernel-modules-extra lvm dm rootfs-block terminfo udev-rules usrmount base fs-lib shutdown\" \\\n"
-        "    --add-drivers \"$AVAILABLE_DRIVERS\" \\\n"
-        "    ./boot/initrd.img-$KVER $KVER\n"
-        "else\n"
-        "  echo \"WARNING: Could not determine kernel version for initrd generation\"\n"
-        "fi\n"
-        "\n"
-        "for cfg in ./boot/linux-*.cfg; do\n"
-        "  if [ -f \"$cfg\" ]; then\n"
-        "    sed -i 's/ quiet / /' \"$cfg\"\n"
-        "    sed -i 's/ quiet$//' \"$cfg\"\n"
-        "    sed -i 's/systemd.show_status=0/systemd.show_status=1/' \"$cfg\"\n"
-        "    if ! grep -q 'rootwait' \"$cfg\"; then\n"
-        "      sed -i 's/cpu_init_udelay=0/cpu_init_udelay=0 rootwait/' \"$cfg\"\n"
-        "    fi\n"
-        "  fi\n"
-        "done\n"
-        "\n"
-        "%%install\n"
-        "install -d %%{buildroot}/boot\n"
-        "install -m 0644 ./boot/vmlinuz-* %%{buildroot}/boot/\n"
-        "install -m 0644 ./boot/System.map-* %%{buildroot}/boot/\n"
-        "install -m 0644 ./boot/config-* %%{buildroot}/boot/\n"
-        "install -m 0644 ./boot/*.cfg %%{buildroot}/boot/ 2>/dev/null || true\n"
-        "install -m 0600 ./boot/initrd.img-* %%{buildroot}/boot/ 2>/dev/null || true\n"
-        "cp -a ./lib %%{buildroot}/\n"
-        "\n"
-        "%%files\n"
-        "%%defattr(-,root,root,-)\n"
-        "/boot/vmlinuz-*\n"
-        "/boot/System.map-*\n"
-        "/boot/config-*\n"
-        "/boot/*.cfg\n"
-        "/boot/initrd.img-*\n"
-        "/lib/modules/*\n"
-        "\n"
-        "%%post\n"
-        "KVER_MODULES=\"\"\n"
-        "KVER_VMLINUZ=\"\"\n"
-        "\n"
-        "for moddir in /lib/modules/%%{linux_version}*; do\n"
-        "  if [ -d \"$moddir\" ]; then\n"
-        "    KVER_MODULES=$(basename \"$moddir\")\n"
-        "    break\n"
-        "  fi\n"
-        "done\n"
-        "\n"
-        "for vmlinuz in /boot/vmlinuz-%%{linux_version}-*; do\n"
-        "  if [ -f \"$vmlinuz\" ]; then\n"
-        "    KVER_VMLINUZ=$(basename \"$vmlinuz\" | sed 's/vmlinuz-//')\n"
-        "    break\n"
-        "  fi\n"
-        "done\n"
-        "\n"
-        "echo \"linux-esx-mok: Modules version: $KVER_MODULES\"\n"
-        "echo \"linux-esx-mok: Vmlinuz version: $KVER_VMLINUZ\"\n"
-        "\n"
-        "if [ -n \"$KVER_MODULES\" ]; then\n"
-        "  echo \"linux-esx-mok: Running depmod -a $KVER_MODULES\"\n"
-        "  /sbin/depmod -a \"$KVER_MODULES\"\n"
-        "fi\n"
-        "\n"
-        "if [ -n \"$KVER_VMLINUZ\" ] && [ -f \"/boot/linux-${KVER_VMLINUZ}.cfg\" ]; then\n"
-        "  ln -sf \"linux-${KVER_VMLINUZ}.cfg\" /boot/photon.cfg\n"
-        "  echo \"linux-esx-mok: Created /boot/photon.cfg -> linux-${KVER_VMLINUZ}.cfg\"\n"
-        "elif [ -n \"$KVER_MODULES\" ] && [ -f \"/boot/linux-${KVER_MODULES}.cfg\" ]; then\n"
-        "  ln -sf \"linux-${KVER_MODULES}.cfg\" /boot/photon.cfg\n"
-        "  echo \"linux-esx-mok: Created /boot/photon.cfg -> linux-${KVER_MODULES}.cfg\"\n"
-        "else\n"
-        "  for cfg in /boot/linux-%%{linux_version}*.cfg; do\n"
-        "    if [ -f \"$cfg\" ]; then\n"
-        "      ln -sf \"$(basename $cfg)\" /boot/photon.cfg\n"
-        "      echo \"linux-esx-mok: Created /boot/photon.cfg -> $(basename $cfg)\"\n"
-        "      break\n"
-        "    fi\n"
-        "  done\n"
-        "fi\n"
-        "\n"
-        "if [ -n \"$KVER_VMLINUZ\" ] && [ -n \"$KVER_MODULES\" ] && [ \"$KVER_VMLINUZ\" != \"$KVER_MODULES\" ]; then\n"
-        "  if [ -f \"/boot/initrd.img-${KVER_MODULES}\" ] && [ ! -e \"/boot/initrd.img-${KVER_VMLINUZ}\" ]; then\n"
-        "    ln -sf \"initrd.img-${KVER_MODULES}\" \"/boot/initrd.img-${KVER_VMLINUZ}\"\n"
-        "    echo \"linux-esx-mok: Created initrd symlink\"\n"
-        "  fi\n"
-        "fi\n"
-        "\n"
-        "if [ -z \"$KVER_MODULES\" ] && [ -z \"$KVER_VMLINUZ\" ]; then\n"
-        "  echo \"linux-esx-mok: ERROR: Could not determine kernel version!\"\n"
-        "fi\n"
-        "\n"
-        "# v1.9.70 D5: touch /.autorelabel on the target so SELinux relabels late-\n"
-        "# created files (/etc/group, /etc/hostname) on first boot. Without this,\n"
-        "# auditd_t cannot read /etc/group (no SELinux label) -> getgrnam(\"root\")\n"
-        "# returns NULL -> auditd fails with \"Group ID is non-numeric and unknown\n"
-        "# (root)\". Standard Photon SELinux first-boot relabel.\n"
-        "touch /.autorelabel\n"
-        "echo \"linux-esx-mok v1.9.70 D5: touched /.autorelabel for first-boot SELinux relabel\"\n"
-        "\n"
-        "# v1.9.71 D2: write /etc/dracut.conf.d/usb-boot.conf on the target so the\n"
-        "# next dracut regenerate (next kernel update or `dracut -f`) includes\n"
-        "# the USB boot driver set as force_drivers. v1.9.64 wrote this into the\n"
-        "# installer initrd only; Photon installer does not copy /etc/dracut.conf.d\n"
-        "# from installer rootfs to target. Restore commit 7d04098 (Jan 28, 2026).\n"
-        "mkdir -p /etc/dracut.conf.d\n"
-        "cat > /etc/dracut.conf.d/usb-boot.conf <<'USBBOOT_EOF'\n"
-        "# v1.9.71 HABv4 patch (commit 7d04098 restore, Jan 28, 2026):\n"
-        "# force_drivers ensures USB modules are unconditionally loaded at early boot.\n"
-        "# Without this, kernel may not see USB-attached root devices in time.\n"
-        "force_drivers+=\" usbcore usb-common xhci_hcd xhci_pci ehci_hcd ehci_pci uhci_hcd usb_storage \"\n"
-        "USBBOOT_EOF\n"
-        "echo \"linux-esx-mok v1.9.71 D2: created /etc/dracut.conf.d/usb-boot.conf on target\"\n"
-        "\n"
-        "%%postun\n"
-        "if [ ! -e /boot/photon.cfg ]; then\n"
-        "  list=\"$(basename \"$(ls -1 -tu /boot/linux-*.cfg 2>/dev/null | head -n1)\")\"\n"
-        "  test -n \"$list\" && ln -sf \"$list\" /boot/photon.cfg\n"
-        "fi\n"
-        "KVER_FILE=\"%%{kernel_file}\"\n"
-        "KVER_FILE=\"${KVER_FILE#vmlinuz-}\"\n"
-        "if [ ! -s \"/boot/linux-${KVER_FILE}.cfg\" ]; then\n"
-        "  rm -f \"/var/lib/rpm-state/initramfs/pending/${KVER_FILE}\" \\\n"
-        "        \"/boot/initrd.img-${KVER_FILE}\"\n"
-        "fi\n"
-        "\n"
-        "%%changelog\n"
-        "* %s HABv4 Project <habv4@local> %%{linux_version}-%%{linux_release}\n"
-        "- MOK-signed variant of %%{linux_name} kernel (v1.9.39+)\n",
+        "\n",
         linux_esx_pkg->name, linux_esx_pkg->version, linux_esx_pkg->release,
         linux_esx_pkg->name,
         linux_esx_pkg->version,
         linux_esx_pkg->release,
         kernel_filename,
+        kernel_release
+    );
+    emit_kernel_prep(f, "linux-esx-mok");
+    emit_kernel_build_install_files(f);
+    emit_kernel_post_postun(f, "linux-esx-mok");
+    fprintf(f,
+        "%%changelog\n"
+        "* %s HABv4 Project <habv4@local> %%{linux_version}-%%{linux_release}\n"
+        "- MOK-signed variant of %%{linux_name} kernel %%{kernel_release} (v1.9.39+)\n",
         date_str
     );
 
-    fclose(f);
-    log_info("Generated %s", spec_path);
+    if (fclose(f) != 0) {
+        log_error("Failed to write %s", spec_path);
+        return -1;
+    }
+    log_info("Generated %s (kernel release %s)", spec_path, kernel_release);
     return 0;
 }
 

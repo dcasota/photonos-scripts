@@ -107,6 +107,72 @@ discovered_packages_t* rpm_discover_packages(
     const char *release
 );
 
+/* ============================================================================
+ * Kernel identity (v1.9.88)
+ * ============================================================================
+ * The custom MOK kernel is built in one step and wrapped into the
+ * linux-mok / linux-esx-mok RPMs in another. Both steps must agree on ONE
+ * kernel package, and the wrapped image must be the kernel that package's
+ * version, release and flavor claim. Before v1.9.88 the build read the
+ * first `Version:` line of linux.spec (6.1.183, the photon_subrelease <= 90
+ * branch) while discovery took whichever linux* RPM readdir() returned
+ * first (linux-esx-6.12.109-3.ph5), so linux-mok-6.12.109-3.ph5 shipped a
+ * 6.1.183-esx kernel, an initrd the boot cfg did not name, and a post
+ * scriptlet that skipped depmod. */
+
+/** Kernel package the custom kernel is built from and wrapped into. The
+ *  kernel build always uses config-esx_<arch>, so the flavor is esx. */
+#define HABV4_MOK_KERNEL_PACKAGE "linux-esx"
+#define HABV4_MOK_KERNEL_FLAVOR  "esx"
+
+/**
+ * Compare two RPM version or release strings (rpmvercmp semantics,
+ * including '~' and '^').
+ * @return <0, 0 or >0
+ */
+int rpm_vercmp(const char *a, const char *b);
+
+/**
+ * Pick the highest version-release among RPM file names of the form
+ * <name>-<version>-<release>.<arch>.rpm. Entries that are not package
+ * <name> itself (e.g. <name>-devel-...), source RPMs, and names that do
+ * not parse are ignored. Ties keep the first entry.
+ *
+ * @return index into basenames, or -1 when nothing matched
+ */
+int rpm_pick_highest_nvr(const char *const *basenames, size_t count,
+                         const char *name,
+                         char *version, size_t version_size,
+                         char *release, size_t release_size);
+
+/**
+ * Select the highest version-release RPM of package <name> in rpm_dir
+ * (or rpm_dir/x86_64), then confirm NAME/VERSION/RELEASE from the RPM
+ * header. Deterministic: does not depend on readdir() order.
+ *
+ * @return 0 on success, -1 if no matching RPM or the header disagrees
+ */
+int rpm_select_kernel_rpm(const char *rpm_dir, const char *name,
+                          char *rpm_path, size_t rpm_path_size,
+                          char *version, size_t version_size,
+                          char *release, size_t release_size);
+
+/**
+ * POSIX sh fragment defining
+ *   habv4_image_release <image>
+ *       prints the kernel release embedded in an x86 bzImage setup header
+ *       or, for an uncompressed Image, its "Linux version" banner
+ *   habv4_check_kernel_identity <root> <kernel_release> <linux_version>
+ *       fails unless <root>/boot/vmlinuz-<kernel_release> carries kernel
+ *       release <kernel_release>, the only module tree is
+ *       <root>/lib/modules/<kernel_release>, config-<kernel_release> is a
+ *       Linux <linux_version> config, and linux-<kernel_release>.cfg names
+ *       vmlinuz-<kernel_release> and initrd.img-<kernel_release>.
+ * Emitted verbatim into the linux-mok / linux-esx-mok specs; it contains
+ * no '%', so rpm macro expansion leaves it untouched.
+ */
+const char *rpm_kernel_identity_check_sh(void);
+
 /**
  * Generate MOK-signed SPEC files
  *
