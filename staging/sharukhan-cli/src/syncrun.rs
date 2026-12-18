@@ -1034,16 +1034,27 @@ fn carried_body(ctx: &Ctx, n: i64) -> Result<(String, String, Vec<String>), Stri
     Ok((current, carried, problems))
 }
 
+/// Sets one field of a pull request through GitHub's REST API (`PATCH
+/// /repos/{repo}/pulls/{n}`). `gh pr edit` sends a GraphQL query that also
+/// reads assignee and reviewer logins, which needs the `read:org` scope;
+/// this endpoint needs `repo` only, so a token scoped to repositories can
+/// publish. `from_file` sends the file's content as the value.
+fn pr_patch(repo: &str, n: &str, field: &str, value: &str, from_file: bool) -> Result<(), String> {
+    let arg = if from_file { format!("{field}=@{value}") } else { format!("{field}={value}") };
+    let flag = if from_file { "-F" } else { "-f" };
+    let o = Command::new("gh")
+        .args(["api", "-X", "PATCH", &format!("repos/{repo}/pulls/{n}"), flag, &arg, "--silent"])
+        .output()
+        .map_err(|e| format!("gh api: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("PATCH {repo}#{n} {field}: {}", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(())
+}
+
 fn put_body(ctx: &Ctx, n: i64, file: &Path, want: &str) -> Result<(), String> {
     let before = fs::read_to_string(file.with_extension("orig")).unwrap_or_default();
-    let o = Command::new("gh")
-        .args(["pr", "edit", &n.to_string(), "-R", &ctx.fork, "--body-file"])
-        .arg(file)
-        .output()
-        .map_err(|e| format!("gh pr edit: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("gh pr edit {n}: {}", String::from_utf8_lossy(&o.stderr).trim()));
-    }
+    pr_patch(&ctx.fork, &n.to_string(), "body", &file.to_string_lossy(), true)?;
     let o = Command::new("gh").args(["pr", "view", &n.to_string(), "-R", &ctx.fork, "--json", "body", "--jq", ".body"]).output().map_err(|e| format!("{e}"))?;
     let got = String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n");
     if got.trim_end() != want.trim_end() {
@@ -1080,10 +1091,7 @@ fn retarget(ctx: &Ctx, n: i64) -> Result<Option<String>, String> {
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     if view()? != base {
-        let o = Command::new("gh").args(["pr", "edit", &n.to_string(), "-R", &ctx.fork, "--base", &base]).output().map_err(|e| format!("gh: {e}"))?;
-        if !o.status.success() {
-            return Err(format!("gh pr edit {n} --base {base}: {}", String::from_utf8_lossy(&o.stderr).trim()));
-        }
+        pr_patch(&ctx.fork, &n.to_string(), "base", &base, false)?;
         if view()? != base {
             return Err(format!("#{n}: GitHub does not show base {base} after the edit"));
         }
@@ -1470,10 +1478,7 @@ fn upstream_body(ctx: &Ctx, n: i64, up: u64, allowed: &std::collections::BTreeSe
 }
 
 fn put_upstream_body(ctx: &Ctx, up: u64, file: &Path, want: &str) -> Result<(), String> {
-    let o = Command::new("gh").args(["pr", "edit", &up.to_string(), "-R", &ctx.upstream, "--body-file"]).arg(file).output().map_err(|e| format!("gh pr edit: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("gh pr edit {up} -R {}: {}", ctx.upstream, String::from_utf8_lossy(&o.stderr).trim()));
-    }
+    pr_patch(&ctx.upstream, &up.to_string(), "body", &file.to_string_lossy(), true)?;
     if gh_pr_field(&ctx.upstream, up, "body")?.trim_end() != want.trim_end() {
         return Err(format!("{}#{up}: GitHub shows a different description after the edit", ctx.upstream));
     }
@@ -2142,10 +2147,7 @@ pub fn cli(args: &[String]) -> Option<u8> {
                 let fork: String = c.query_row("SELECT fork FROM sync_run WHERE id = ?1", [id], |r| r.get(0)).map_err(sql)?;
                 let orig = results.join("sync").join(id.to_string()).join("PUBLISH").join(format!("{n}.orig"));
                 let text = fs::read_to_string(&orig).map_err(|e| format!("{}: {e}", orig.display()))?;
-                let o = Command::new("gh").args(["pr", "edit", &n.to_string(), "-R", &fork, "--body-file"]).arg(&orig).output().map_err(|e| format!("gh: {e}"))?;
-                if !o.status.success() {
-                    return Err(format!("gh pr edit {n}: {}", String::from_utf8_lossy(&o.stderr).trim()));
-                }
+                pr_patch(&fork, &n.to_string(), "body", &orig.to_string_lossy(), true)?;
                 Ok(format!("#{n}: description of before run {id} restored ({} lines)", text.lines().count()))
             }
             "body" => {
