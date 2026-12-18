@@ -23,13 +23,24 @@ HDRS = rpm_secureboot_patcher.h habv4_common.h hab/iso/hab_iso.h
 HAB_PRELOADER_DIR = hab/preloader
 HAB_ISO_DIR = hab/iso
 
-.PHONY: all clean install hab-preloader hab-iso
+.PHONY: all clean install hab-preloader hab-iso test
 
 all: $(TARGET)
 
 $(TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 	@echo "Built: $@ ($$(stat -c%s $@) bytes)"
+
+# v1.9.88: kernel identity tests (rpm_vercmp, kernel package selection and
+# the identity check emitted into the linux-mok / linux-esx-mok specs).
+TEST_BIN = tests/test_kernel_identity
+
+$(TEST_BIN): tests/test_kernel_identity.c rpm_secureboot_patcher.c rpm_secureboot_patcher.h
+	$(CC) $(CFLAGS) -o $@ tests/test_kernel_identity.c rpm_secureboot_patcher.c
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+	bash tests/test_kernel_identity.sh ./$(TEST_BIN)
 
 hab-preloader:
 	@if [ -f $(HAB_PRELOADER_DIR)/Makefile ]; then \
@@ -42,7 +53,7 @@ hab-iso:
 	fi
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(TEST_BIN)
 	@if [ -f $(HAB_PRELOADER_DIR)/Makefile ]; then \
 		$(MAKE) -C $(HAB_PRELOADER_DIR) clean; \
 	fi

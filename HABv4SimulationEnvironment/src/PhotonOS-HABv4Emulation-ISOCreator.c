@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <pwd.h>
+#include <ctype.h>
 
 #include "rpm_secureboot_patcher.h"
 
@@ -42,7 +43,7 @@
  * monolith with its own static versions of common types/functions; including
  * habv4_common.h causes static-vs-extern conflicts on dozens of symbols).
  * MUST be kept in sync with habv4_common.h:32 manually. */
-#define VERSION "1.9.87"
+#define VERSION "1.9.88"
 #define PROGRAM_NAME "PhotonOS-HABv4Emulation-ISOCreator"
 
 /* Default configuration */
@@ -1614,241 +1615,33 @@ static int extract_ia32_components(void) {
 /* ============================================================================
  * Full Kernel Build
  * ============================================================================
- * Directory structure for kernel sources:
- *   Release 4.0: /root/4.0/SPECS/linux/ (spec files and patches)
- *   Release 5.0: /root/5.0/SPECS/linux/ (legacy path)
- *   Release 6.0+: /root/common/SPECS/linux/vX.Y/ (new common path)
- * 
- * For release 6.0 and future releases, the tool automatically selects the
- * highest kernel version available in /root/common/SPECS/linux/vX.Y/
- * 
- * Kernel source tarballs: /root/{release}/stage/SOURCES/linux-{version}.tar.xz
+ * v1.9.88: the kernel version is the version of the kernel PACKAGE that the
+ * linux-mok / linux-esx-mok RPMs wrap (rpm_select_kernel_rpm: highest
+ * version-release of linux-esx in <release>/stage/RPMS/<arch>), not the first
+ * `Version:` line of a linux.spec. Photon 5.0's linux.spec carries
+ *     %if 0%{?photon_subrelease} <= 90 / Version: 6.1.183 / %else / Version: 6.12.111
+ * and the old parser took 6.1.183 while the wrapped package was 6.12.x. The
+ * build also sets CONFIG_LOCALVERSION=-<release>-esx, as Photon's own
+ * linux-esx.spec does, so `uname -r` == the package's %{uname_r}.
+ *
+ * Kernel source tarballs: <release dir>/stage/SOURCES/linux-<version>.tar.xz
+ * (or .tar.gz). There is no fallback to another tarball: a kernel of another
+ * version cannot be wrapped under this package name.
  * ============================================================================ */
 
-/* Parse Version: field from a spec file */
-static int parse_spec_version(const char *spec_path, char *version, size_t ver_size) {
-    FILE *f = fopen(spec_path, "r");
-    if (!f) {
-        return -1;
-    }
-    
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "Version:", 8) == 0) {
-            char *ver_start = line + 8;
-            while (*ver_start == ' ' || *ver_start == '\t') ver_start++;
-            
-            char *ver_end = ver_start;
-            while (*ver_end && *ver_end != '\n' && *ver_end != '\r' && *ver_end != ' ') ver_end++;
-            *ver_end = '\0';
-            
-            strncpy(version, ver_start, ver_size - 1);
-            version[ver_size - 1] = '\0';
-            fclose(f);
-            return 0;
-        }
-    }
-    
-    fclose(f);
-    return -1;
-}
-
-/* Find highest kernel version directory in /root/common/SPECS/linux/ */
-static int find_common_kernel_spec(char *spec_path, size_t path_size, char *version, size_t ver_size) {
-    const char *common_linux_dir = "/root/common/SPECS/linux";
-    
-    if (!dir_exists(common_linux_dir)) {
-        return -1;
-    }
-    
-    DIR *dir = opendir(common_linux_dir);
-    if (!dir) {
-        return -1;
-    }
-    
-    char highest_ver_dir[512] = {0};
-    int highest_major = 0, highest_minor = 0;
-    
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        /* Look for directories named v{major}.{minor} */
-        if (entry->d_name[0] == 'v' && entry->d_type == DT_DIR) {
-            int major = 0, minor = 0;
-            if (sscanf(entry->d_name, "v%d.%d", &major, &minor) == 2) {
-                /* Select highest version */
-                if (major > highest_major || 
-                    (major == highest_major && minor > highest_minor)) {
-                    highest_major = major;
-                    highest_minor = minor;
-                    snprintf(highest_ver_dir, sizeof(highest_ver_dir),
-                             "%s/%s", common_linux_dir, entry->d_name);
-                }
-            }
-        }
-    }
-    closedir(dir);
-    
-    if (highest_ver_dir[0] == '\0') {
-        return -1;
-    }
-    
-    /* Build spec path and verify it exists */
-    snprintf(spec_path, path_size, "%s/linux.spec", highest_ver_dir);
-    if (!file_exists(spec_path)) {
-        return -1;
-    }
-    
-    /* Parse version from spec */
-    if (parse_spec_version(spec_path, version, ver_size) != 0) {
-        return -1;
-    }
-    
-    log_info("Using common kernel spec: %s (v%d.%d series)", spec_path, highest_major, highest_minor);
-    return 0;
-}
-
-/* Get kernel version from spec file
- * For release 6.0+: Uses /root/common/SPECS/linux/v{highest}/ 
- * For release 4.0/5.0: Uses /root/{release}/SPECS/linux/
- */
-static int get_kernel_version_from_spec(char *version, size_t ver_size) {
-    char spec_path[512];
-    
-    /* For release 6.0 and future, use common directory with highest kernel version */
-    float release_num = atof(cfg.release);
-    if (release_num >= 6.0) {
-        if (find_common_kernel_spec(spec_path, sizeof(spec_path), version, ver_size) == 0) {
-            return 0;
-        }
-        log_warn("Common kernel spec not found, falling back to legacy path");
-    }
-    
-    /* Legacy path: /root/{release}/SPECS/linux/linux.spec */
-    snprintf(spec_path, sizeof(spec_path), "%s/SPECS/linux/linux.spec", cfg.photon_dir);
-    
-    if (parse_spec_version(spec_path, version, ver_size) == 0) {
-        log_info("Using legacy kernel spec: %s", spec_path);
-        return 0;
-    }
-    
-    log_warn("Spec file not found: %s", spec_path);
-    return -1;
-}
-
-/* Find kernel source tarball for the release */
-static int find_kernel_tarball(char *tarball_path, size_t path_size, char *version, size_t ver_size) {
+/* Find the source tarball for exactly this kernel version. */
+static int find_kernel_tarball(const char *version, char *tarball_path, size_t path_size) {
     char sources_dir[512];
     snprintf(sources_dir, sizeof(sources_dir), "%s/stage/SOURCES", cfg.photon_dir);
-    
-    /* First, try to get version from spec file */
-    char spec_version[64] = {0};
-    if (get_kernel_version_from_spec(spec_version, sizeof(spec_version)) == 0) {
-        /* Look for the specific tarball matching spec version */
-        snprintf(tarball_path, path_size, "%s/linux-%s.tar.xz", sources_dir, spec_version);
-        if (file_exists(tarball_path)) {
-            strncpy(version, spec_version, ver_size - 1);
-            version[ver_size - 1] = '\0';
-            return 0;
-        }
-        
-        /* Try .tar.gz extension */
-        snprintf(tarball_path, path_size, "%s/linux-%s.tar.gz", sources_dir, spec_version);
-        if (file_exists(tarball_path)) {
-            strncpy(version, spec_version, ver_size - 1);
-            version[ver_size - 1] = '\0';
-            return 0;
-        }
-        
-        /* Tarball for spec version not found - warn and offer download URL */
-        log_warn("Kernel tarball for spec version %s not found", spec_version);
-        log_info("Download from: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-%s.tar.xz", spec_version);
-        log_info("Place in: %s/", sources_dir);
-        log_info("Falling back to scanning for available tarballs...");
-    }
-    
-    /* Fallback: scan directory for any linux-6.x tarball */
-    DIR *dir = opendir(sources_dir);
-    if (!dir) {
-        log_warn("Sources directory not found: %s", sources_dir);
-        return -1;
-    }
-    
-    /* Parse target major.minor from spec version (e.g., 6.1 from 6.1.161) */
-    int target_major = 0, target_minor = 0;
-    if (spec_version[0] != '\0') {
-        sscanf(spec_version, "%d.%d", &target_major, &target_minor);
-    }
-    
-    /* Find the highest version tarball available, preferring same major.minor as spec */
-    char best_tarball[512] = {0};
-    char best_version[64] = {0};
-    int best_major = 0, best_minor = 0, best_patch = 0;
-    int best_matches_series = 0;
-    
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        if (strncmp(entry->d_name, "linux-6.", 8) == 0 && 
-            (strstr(entry->d_name, ".tar.xz") || strstr(entry->d_name, ".tar.gz"))) {
-            /* Skip firmware tarballs */
-            if (strstr(entry->d_name, "firmware")) continue;
-            
-            /* Extract version from filename: linux-6.1.159.tar.xz -> 6.1.159 */
-            const char *ver_start = entry->d_name + 6; /* skip "linux-" */
-            const char *ver_end = strstr(ver_start, ".tar");
-            if (!ver_end) continue;
-            
-            char this_version[64];
-            size_t len = ver_end - ver_start;
-            if (len >= sizeof(this_version)) continue;
-            strncpy(this_version, ver_start, len);
-            this_version[len] = '\0';
-            
-            /* Parse version numbers for comparison */
-            int major = 0, minor = 0, patch = 0;
-            sscanf(this_version, "%d.%d.%d", &major, &minor, &patch);
-            
-            /* Check if this version matches the spec's major.minor series */
-            int matches_series = (target_major > 0 && major == target_major && minor == target_minor);
-            
-            /* Prefer versions that match the spec's series, then highest within that */
-            int better = 0;
-            if (matches_series && !best_matches_series) {
-                /* This matches series, previous best didn't - always better */
-                better = 1;
-            } else if (matches_series == best_matches_series) {
-                /* Both match (or don't) - compare version numbers */
-                if (major > best_major || 
-                    (major == best_major && minor > best_minor) ||
-                    (major == best_major && minor == best_minor && patch > best_patch)) {
-                    better = 1;
-                }
-            }
-            /* If best matches series but this doesn't, keep best */
-            
-            if (better) {
-                best_major = major;
-                best_minor = minor;
-                best_patch = patch;
-                best_matches_series = matches_series;
-                snprintf(best_tarball, sizeof(best_tarball), "%s/%s", sources_dir, entry->d_name);
-                strncpy(best_version, this_version, sizeof(best_version) - 1);
-            }
-        }
-    }
-    closedir(dir);
-    
-    if (best_tarball[0] != '\0') {
-        strncpy(tarball_path, best_tarball, path_size - 1);
-        tarball_path[path_size - 1] = '\0';
-        strncpy(version, best_version, ver_size - 1);
-        version[ver_size - 1] = '\0';
-        
-        if (spec_version[0] != '\0' && strcmp(best_version, spec_version) != 0) {
-            log_warn("Using kernel %s (spec file expects %s)", best_version, spec_version);
-        }
-        return 0;
-    }
-    
+
+    snprintf(tarball_path, path_size, "%s/linux-%s.tar.xz", sources_dir, version);
+    if (file_exists(tarball_path)) return 0;
+    snprintf(tarball_path, path_size, "%s/linux-%s.tar.gz", sources_dir, version);
+    if (file_exists(tarball_path)) return 0;
+
+    log_error("Kernel source linux-%s.tar.xz not found in %s/", version, sources_dir);
+    log_info("Download from: https://cdn.kernel.org/pub/linux/kernel/v%c.x/linux-%s.tar.xz",
+             version[0], version);
     return -1;
 }
 
@@ -2326,16 +2119,30 @@ static int build_linux_kernel(void) {
     printf("  6. Signing all modules with kernel module signing key\n");
     printf("\n");
     
-    /* Find kernel source tarball */
-    char tarball_path[512], kernel_version[64];
-    if (find_kernel_tarball(tarball_path, sizeof(tarball_path), 
-                            kernel_version, sizeof(kernel_version)) != 0) {
-        log_error("No kernel source tarball found in %s/stage/SOURCES/", cfg.photon_dir);
-        log_info("Expected: linux-6.x.x.tar.xz");
-        log_info("Download from: https://cdn.kernel.org/pub/linux/kernel/v6.x/");
+    /* v1.9.88: build exactly the kernel the MOK RPMs will claim to contain:
+     * the version-release of the linux-esx package rpm_secureboot_patcher
+     * wraps (same selector, same directory). */
+    char kernel_rpm_dir[600], kernel_rpm[1024];
+    char kernel_version[128], kernel_pkg_release[128], kernel_release[300];
+    snprintf(kernel_rpm_dir, sizeof(kernel_rpm_dir), "%s/stage/RPMS/%s", cfg.photon_dir, arch);
+    if (rpm_select_kernel_rpm(kernel_rpm_dir, HABV4_MOK_KERNEL_PACKAGE,
+                              kernel_rpm, sizeof(kernel_rpm),
+                              kernel_version, sizeof(kernel_version),
+                              kernel_pkg_release, sizeof(kernel_pkg_release)) != 0) {
+        log_error("No %s RPM in %s - the MOK kernel must match a package it can be wrapped into",
+                  HABV4_MOK_KERNEL_PACKAGE, kernel_rpm_dir);
         return -1;
     }
-    
+    snprintf(kernel_release, sizeof(kernel_release), "%s-%s-%s",
+             kernel_version, kernel_pkg_release, HABV4_MOK_KERNEL_FLAVOR);
+    log_info("MOK kernel: %s (from %s)", kernel_release, kernel_rpm);
+
+    /* Find kernel source tarball for exactly that version */
+    char tarball_path[512];
+    if (find_kernel_tarball(kernel_version, tarball_path, sizeof(tarball_path)) != 0) {
+        return -1;
+    }
+
     log_info("Found kernel source: %s (version %s)", tarball_path, kernel_version);
     
     /* Setup build directory */
@@ -2366,7 +2173,7 @@ static int build_linux_kernel(void) {
     
     /* Find and copy kernel config */
     char config_path[512];
-    const char *flavor = "esx"; /* Default to esx for better VM support */
+    const char *flavor = HABV4_MOK_KERNEL_FLAVOR; /* esx for better VM support; must match the wrapped package */
     
     if (find_kernel_config(config_path, sizeof(config_path), arch, flavor) == 0) {
         log_info("Using kernel config: %s", config_path);
@@ -2610,9 +2417,49 @@ static int build_linux_kernel(void) {
         run_cmd(cmd);
     }
     
+    /* v1.9.88: kernel release = <version>-<package release>-esx, exactly as
+     * Photon's linux-esx.spec sets CONFIG_LOCALVERSION="-%{release}-esx", so
+     * `uname -r`, /lib/modules/<release>, vmlinuz-<release> and the boot
+     * cfg's photon_initrd=initrd.img-<release> all agree. */
+    for (const char *c = kernel_release; *c; c++) {
+        if (!(isalnum((unsigned char)*c) || *c == '.' || *c == '-' || *c == '_' || *c == '+' || *c == '~')) {
+            log_error("Refusing kernel release with unexpected characters: %s", kernel_release);
+            return -1;
+        }
+    }
+    snprintf(cmd, sizeof(cmd),
+        "cd '%s' && scripts/config --set-str CONFIG_LOCALVERSION '-%s-%s' && "
+        "scripts/config --disable CONFIG_LOCALVERSION_AUTO",
+        kernel_src, kernel_pkg_release, flavor);
+    if (run_cmd(cmd) != 0) {
+        log_error("Failed to set CONFIG_LOCALVERSION");
+        return -1;
+    }
+
     /* Update config with new options */
     snprintf(cmd, sizeof(cmd), "cd '%s' && make olddefconfig", kernel_src);
-    run_cmd(cmd);
+    if (run_cmd(cmd) != 0) {
+        log_error("make olddefconfig failed");
+        return -1;
+    }
+
+    /* The release the build will produce must be the package's. LOCALVERSION=
+     * (set, empty) keeps scripts/setlocalversion from appending "+". */
+    {
+        char want_cmd[1024], got[256] = "";
+        snprintf(want_cmd, sizeof(want_cmd), "make -s -C '%s' LOCALVERSION= kernelrelease 2>/dev/null", kernel_src);
+        FILE *kr = popen(want_cmd, "r");
+        if (kr) {
+            if (!fgets(got, sizeof(got), kr)) got[0] = '\0';
+            pclose(kr);
+        }
+        got[strcspn(got, "\r\n")] = '\0';
+        if (strcmp(got, kernel_release) != 0) {
+            log_error("Kernel tree would build release '%s', the wrapped package is %s", got, kernel_release);
+            return -1;
+        }
+        log_info("Kernel release verified before build: %s", got);
+    }
     
     /* Build kernel */
     log_step("Building Linux kernel for %s...", arch);
@@ -2626,9 +2473,9 @@ static int build_linux_kernel(void) {
     }
     
     if (strcmp(arch, "x86_64") == 0) {
-        snprintf(cmd, sizeof(cmd), "cd '%s' && make -j%d bzImage modules 2>&1", kernel_src, nproc);
+        snprintf(cmd, sizeof(cmd), "cd '%s' && make -j%d LOCALVERSION= bzImage modules 2>&1", kernel_src, nproc);
     } else if (strcmp(arch, "aarch64") == 0) {
-        snprintf(cmd, sizeof(cmd), "cd '%s' && make -j%d Image modules 2>&1", kernel_src, nproc);
+        snprintf(cmd, sizeof(cmd), "cd '%s' && make -j%d LOCALVERSION= Image modules 2>&1", kernel_src, nproc);
     } else {
         log_error("Unsupported architecture: %s", arch);
         return -1;
@@ -2647,7 +2494,7 @@ static int build_linux_kernel(void) {
     } else {
         snprintf(vmlinuz, sizeof(vmlinuz), "%s/arch/arm64/boot/Image", kernel_src);
     }
-    snprintf(vmlinuz_signed, sizeof(vmlinuz_signed), "%s/vmlinuz-%s-mok", build_dir, kernel_version);
+    snprintf(vmlinuz_signed, sizeof(vmlinuz_signed), "%s/vmlinuz-%s-mok", build_dir, kernel_release);
     
     if (file_exists(vmlinuz)) {
         log_info("Signing kernel with MOK key...");
@@ -2661,10 +2508,16 @@ static int build_linux_kernel(void) {
             char final_kernel[512];
             snprintf(final_kernel, sizeof(final_kernel), "%s/vmlinuz-mok", cfg.keys_dir);
             snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", vmlinuz_signed, final_kernel);
-            run_cmd(cmd);
+            if (run_cmd(cmd) != 0) {
+                log_error("Failed to copy the signed kernel to %s", final_kernel);
+                return -1;
+            }
             log_info("Signed kernel available at: %s", final_kernel);
         } else {
-            log_warn("Failed to sign kernel - sbsign error");
+            /* v1.9.88: fatal. Continuing left the PREVIOUS build's
+             * vmlinuz-mok in place, which the MOK RPMs then injected. */
+            log_error("Failed to sign kernel - sbsign error");
+            return -1;
         }
     } else {
         log_error("Kernel image not found: %s", vmlinuz);
@@ -2677,10 +2530,21 @@ static int build_linux_kernel(void) {
     snprintf(cmd, sizeof(cmd), "cd '%s' && make INSTALL_MOD_PATH='%s' modules_install", 
              kernel_src, modules_dir);
     log_info("Installing kernel modules...");
-    run_cmd(cmd);
+    if (run_cmd(cmd) != 0) {
+        log_error("make modules_install failed");
+        return -1;
+    }
+    {
+        char mod_tree[1024];
+        snprintf(mod_tree, sizeof(mod_tree), "%s/lib/modules/%s", modules_dir, kernel_release);
+        if (!dir_exists(mod_tree)) {
+            log_error("modules_install did not create %s", mod_tree);
+            return -1;
+        }
+    }
     
     log_info("%s kernel build complete!", arch);
-    log_info("Kernel version: %s", kernel_version);
+    log_info("Kernel version: %s (release %s)", kernel_version, kernel_release);
     log_info("Build directory: %s", build_dir);
     log_info("Signed kernel: %s/vmlinuz-mok", cfg.keys_dir);
     
