@@ -172,7 +172,7 @@
 +++ b/SPECS/92/linux/linux-6.12-changelog.inc
 @@ -1,4 +1,24 @@
  %changelog
-+* Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-5
++* Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-6
 +- Let a build link a canister other than the published one, so a kernel with no
 +  official canister at its own level can be covered by an equivalent one built
 +  locally. canister_equivalent=1 plus fips_canister_override=<NEVR> selects it;
@@ -192,9 +192,9 @@
 +  version string. Hence a 0/1 flag plus a separate value macro.
 +- With canister_equivalent=1, undo the struct-mismatch annotations that describe
 +  the published canister only; the equivalent one is built from this tree.
- * Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-4
+ * Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-5
  - Share canister_config.inc; build the canister against the current kernel
- * Fri Dec 18 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.12.122-3
+ * Fri Dec 18 2026 Srinidhi Rao <srinidhi.rao@broadcom.com> 6.12.122-4
 --- a/SPECS/92/linux/linux-6.12.inc
 +++ b/SPECS/92/linux/linux-6.12.inc
 @@ -69,9 +69,16 @@
@@ -220,8 +220,8 @@
  %global canister_build 0
  %endif
  
--Release:        4%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
-+Release:        5%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
+-Release:        5%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
++Release:        6%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
  
  %define uname_r %{version}-%{release}
  %define _modulesdir /lib/modules/%{uname_r}
@@ -293,23 +293,23 @@
 +++ b/SPECS/92/linux/linux-esx-6.12-changelog.inc
 @@ -1,4 +1,10 @@
  %changelog
-+* Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-4
++* Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-5
 +- Accept the same canister_equivalent / fips_canister_override pair as
 +  linux.spec, so this flavour - the one the ISO actually boots - can link a
 +  locally built canister too. It never builds one; it only links.
 +- With canister_equivalent=1, undo the struct-mismatch annotations that describe
 +  the published canister only; the equivalent one is built from this tree.
- * Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-3
+ * Fri Dec 18 2026 Daniel Casota <dcasota@gmail.com> 6.12.122-4
  - Share canister_config.inc; %%ghost the files depmod generates
- * Fri Dec 18 2026 Ajay Kaher <ajay.kaher@broadcom.com> 6.12.122-2
+ * Fri Dec 18 2026 Srinidhi Rao <srinidhi.rao@broadcom.com> 6.12.122-3
 --- a/SPECS/92/linux/linux-esx-6.12.inc
 +++ b/SPECS/92/linux/linux-esx-6.12.inc
 @@ -38,7 +38,7 @@
  %global canister_usage 0
  %endif
  
--Release:        3%{?dist}
-+Release:        4%{?dist}
+-Release:        4%{?dist}
++Release:        5%{?dist}
  
  %define uname_r %{version}-%{release}-esx
  %define _modulesdir /lib/modules/%{uname_r}
