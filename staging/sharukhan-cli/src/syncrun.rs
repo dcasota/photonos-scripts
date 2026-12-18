@@ -1202,6 +1202,11 @@ fn publish(ctx: &Ctx, approved: bool) -> Result<Outcome, String> {
             continue;
         }
         if pushed.contains_key(n) {
+            // a pass that pushed may have stopped before the base moved
+            if let Err(e) = retarget(ctx, *n) {
+                fs::write(ctx.dir.join("PUBLISH.log"), log.join("\n") + "\n").ok();
+                return Ok(Outcome::Failed(format!("#{n} pushed earlier, base not moved: {e}")));
+            }
             if *put {
                 if let Err(e) = put_body(ctx, *n, file, carried) {
                     fs::write(ctx.dir.join("PUBLISH.log"), log.join("\n") + "\n").ok();
@@ -1239,6 +1244,10 @@ fn publish(ctx: &Ctx, approved: bool) -> Result<Outcome, String> {
             fs::write(ctx.dir.join("PUBLISH.log"), log.join("\n") + "\n").ok();
             return Ok(Outcome::Failed(format!("#{n}: GitHub reports {gh} after the push, not {new}")));
         }
+        // record the verified push before anything else can fail: a later pass
+        // (and the moved-inputs check) must expect the PR at its new head, not
+        // take this run's own push for someone else's
+        ctx.c.execute("UPDATE sync_pr SET state = 'pushed' WHERE run_id = ?1 AND number = ?2", rusqlite::params![ctx.run, n]).map_err(sql)?;
         let moved_to = match retarget(ctx, *n) {
             Ok(b) => b,
             Err(e) => {
