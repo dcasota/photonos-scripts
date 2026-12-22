@@ -35,8 +35,14 @@ constants.setDist(p["photon-dist-tag"])
 constants.setReleaseVersion(p["photon-release-version"])
 constants.setSubreleaseVersion(p["photon-subrelease"])
 constants.setPhotonBranch(c["photon-branch"])
-# build.py's initialize_constants: the release's toolchain lists and providedBy overrides
-if preq:
+# build.py's initialize_constants: the toolchain lists and providedBy overrides.
+# common since ead463e6c5 reads common/data/builder-pkg-preq.json, always;
+# before, the release's data/builder-pkg-preq.json, when there was one.
+if hasattr(constants, "setPkgPreqPath"):
+    if not preq:
+        sys.exit("ERROR: the common tree has no common/data/builder-pkg-preq.json, which its package builder requires")
+    constants.setPkgPreqPath(preq)
+elif preq:
     constants.setReleasePkgPreqPath(preq)
 constants.initialize()
 from SpecData import SPECS
@@ -82,8 +88,14 @@ constants.setReleaseVersion(p["photon-release-version"])
 constants.setSubreleaseVersion(p["photon-subrelease"])
 constants.setPhotonBranch(c["photon-branch"])
 constants.setRpmPath(rpmdir)
-# build.py's initialize_constants: the release's toolchain lists and providedBy overrides
-if preq:
+# build.py's initialize_constants: the toolchain lists and providedBy overrides.
+# common since ead463e6c5 reads common/data/builder-pkg-preq.json, always;
+# before, the release's data/builder-pkg-preq.json, when there was one.
+if hasattr(constants, "setPkgPreqPath"):
+    if not preq:
+        sys.exit("ERROR: the common tree has no common/data/builder-pkg-preq.json, which its package builder requires")
+    constants.setPkgPreqPath(preq)
+elif preq:
     constants.setReleasePkgPreqPath(preq)
 constants.initialize()
 from SpecData import SPECS
@@ -218,7 +230,7 @@ pub fn unbuilt_runtime_deps(
         log_dir.into(),
         rpm_dir.into(),
         roots_file.clone().into(),
-        preq_arg(release_specs),
+        preq_arg(inputs, release_specs),
     ];
     args.extend(lists.iter().map(|l| l.clone().into_os_string()));
     // the driver logs into log_dir: the one directory it may write
@@ -233,12 +245,17 @@ pub fn unbuilt_runtime_deps(
     }
 }
 
-/// The release's data/builder-pkg-preq.json beside `release_specs`, passed to
-/// the drivers by path (so the builder container mounts it), or "" if absent.
-fn preq_arg(release_specs: &Path) -> OsString {
-    let p = release_specs.parent().map(|r| r.join("data/builder-pkg-preq.json"));
-    match p {
-        Some(p) if p.is_file() => p.into_os_string(),
+/// The builder-pkg-preq.json the package builder reads, passed to the drivers
+/// by path (so the builder container mounts it), or "" if there is none: the
+/// common tree's common/data/builder-pkg-preq.json, where build.py takes it
+/// from since common ead463e6c5, else the release's data/builder-pkg-preq.json
+/// beside `release_specs`, where the older package builder took it from.
+fn preq_arg(inputs: &Inputs, release_specs: &Path) -> OsString {
+    let common = inputs.package_builder.parent().and_then(Path::parent).map(|c| c.join("common/data/builder-pkg-preq.json"));
+    let release = release_specs.parent().map(|r| r.join("data/builder-pkg-preq.json"));
+    match (common, release) {
+        (Some(p), _) if p.is_file() => p.into_os_string(),
+        (_, Some(p)) if p.is_file() => p.into_os_string(),
         _ => OsString::new(),
     }
 }
@@ -320,7 +337,7 @@ pub fn check(
         inputs.build_config.clone().into(),
         log_dir.into(),
         list.clone().into(),
-        preq_arg(release_specs),
+        preq_arg(inputs, release_specs),
     ];
     // SpecData resolves some paths relative to its own directory
     // the driver logs into log_dir: the one directory it may write
@@ -434,6 +451,27 @@ mod tests {
             "Exception: ERROR: What package provides /usr/bin/tar ? Used in 'dovecot' spec."
         );
         assert_eq!(builder_error("", ""), "the spec parser failed without a message");
+    }
+
+    #[test]
+    fn the_preq_file_is_taken_where_the_package_builder_reads_it() {
+        let t = crate::safepath::test_base().join(format!("shk-specdata-preq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (common, release) = (t.join("common"), t.join("5.0"));
+        std::fs::create_dir_all(common.join("support/package-builder")).unwrap();
+        std::fs::create_dir_all(release.join("SPECS")).unwrap();
+        let i = Inputs::from_trees(&common, release.join("build-config.json"));
+        let specs = release.join("SPECS");
+        assert_eq!(preq_arg(&i, &specs), OsString::new(), "neither exists");
+        let old = release.join("data/builder-pkg-preq.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "{}").unwrap();
+        assert_eq!(preq_arg(&i, &specs), OsString::from(&old), "an older common: the release's file");
+        let new = common.join("common/data/builder-pkg-preq.json");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "{}").unwrap();
+        assert_eq!(preq_arg(&i, &specs), OsString::from(&new), "common since ead463e6c5: its own file, as build.py");
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
