@@ -80,7 +80,8 @@ pub const MANIFEST: &str = ".sharukhan-published";
 /// build.py's own downloader, which writes atomically. Only a downloaded
 /// file ever enters a cache, so a cache holds published content alone.
 pub const DRIVER: &str = r#"
-import os, shutil, sys
+import gzip, hashlib, os, shutil, sys
+import xml.etree.ElementTree as ET
 tree, rpm_cache, src_cache = (os.path.abspath(a) for a in sys.argv[1:4])
 sys.argv = ["build.py"] + sys.argv[4:]
 os.chdir(tree)
@@ -89,10 +90,57 @@ import build
 orig = build.downloader.downloadFile
 stage_rpms = os.path.join(tree, "stage", "RPMS") + os.sep
 stage_src = os.path.join(tree, "stage", "SOURCES") + os.sep
+# a published repository's own index (repodata primary): pull-stage-rpms
+# asks for every RPM the tree's specs name, most of which a given repository
+# does not hold; the index answers those without a request each, and gives
+# the sha256 a fetched RPM must have
+indexes = {}
+def index(base):
+    if base not in indexes:
+        ns = {"r": "http://linux.duke.edu/metadata/repo", "c": "http://linux.duke.edu/metadata/common"}
+        tmp = os.path.join(rpm_cache, ".index")
+        os.makedirs(tmp, exist_ok=True)
+        repomd = orig(base + "/repodata/repomd.xml", os.path.join(tmp, "repomd.xml"))
+        href = next(d.find("r:location", ns).get("href") for d in ET.parse(repomd).getroot().findall("r:data", ns) if d.get("type") == "primary")
+        primary = orig(base + "/" + href, os.path.join(tmp, "primary.xml.gz"))
+        with gzip.open(primary) as f:
+            root = ET.parse(f).getroot()
+        for x in (repomd, primary):
+            os.remove(x)
+        idx = {}
+        for pkg in root.findall("c:package", ns):
+            ck = pkg.find("c:checksum", ns)
+            if ck is not None and ck.get("type") == "sha256":
+                idx[pkg.find("c:location", ns).get("href")] = ck.text.strip()
+        if not idx:
+            raise SystemExit("sharukhan-cache: %s lists no packages" % base)
+        print("sharukhan-cache: %s lists %d packages" % (base, len(idx)))
+        indexes[base] = idx
+    return indexes[base]
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
 def cached(url, dst):
     d = os.path.abspath(dst)
     if d.startswith(stage_rpms):
-        c = os.path.join(rpm_cache, d[len(stage_rpms):])
+        rel = d[len(stage_rpms):]
+        c = os.path.join(rpm_cache, rel)
+        if not os.path.isfile(c) and url.endswith("/" + rel):
+            want = index(url[: -len(rel) - 1]).get(rel)
+            if want is None:
+                raise FileNotFoundError("%s: not in the repository's index" % rel)
+            tmp = c + ".part"
+            os.makedirs(os.path.dirname(c), exist_ok=True)
+            orig(url, tmp)
+            got = sha256(tmp)
+            if got != want:
+                os.remove(tmp)
+                raise SystemExit("sharukhan-cache: %s has sha256 %s, the index says %s" % (rel, got, want))
+            os.replace(tmp, c)
+            print("sharukhan-cache: fetched %s" % os.path.basename(c))
     elif d.startswith(stage_src):
         c = os.path.join(src_cache, os.path.basename(d))
     else:
@@ -806,21 +854,45 @@ mod tests {
         fs::create_dir_all(rc.join("x86_64")).unwrap();
         fs::create_dir_all(&sc).unwrap();
         fs::write(rc.join("x86_64/cached-1-1.ph4.x86_64.rpm"), "from-cache").unwrap();
+        // the repository: its index lists new-1-1 (with the sha256 of what it
+        // serves) and not absent-1-1
+        let served = d.join("served/RPMS");
+        fs::create_dir_all(served.join("repodata")).unwrap();
+        fs::create_dir_all(served.join("x86_64")).unwrap();
+        fs::write(served.join("x86_64/new-1-1.ph4.x86_64.rpm"), "new-rpm").unwrap();
+        fs::write(
+            served.join("repodata/repomd.xml"),
+            r#"<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary"><location href="repodata/p-primary.xml.gz"/></data></repomd>"#,
+        )
+        .unwrap();
+        let primary = r#"<metadata xmlns="http://linux.duke.edu/metadata/common"><package><checksum type="sha256" pkgid="YES">9ef0bcb1a2b22b9bc4ab6c3e1a7436ab2f9e47e25b6ab6d1a8d84a2d9d6a0bd0</checksum><location href="x86_64/new-1-1.ph4.x86_64.rpm"/></package></metadata>"#;
+        let want = String::from_utf8(Command::new("sha256sum").arg(served.join("x86_64/new-1-1.ph4.x86_64.rpm")).output().unwrap().stdout).unwrap();
+        let primary = primary.replace("9ef0bcb1a2b22b9bc4ab6c3e1a7436ab2f9e47e25b6ab6d1a8d84a2d9d6a0bd0", want.split_whitespace().next().unwrap());
+        let gz = Command::new("sh").arg("-c").arg(format!("printf '%s' '{primary}' | gzip -c > {}", served.join("repodata/p-primary.xml.gz").display())).status().unwrap();
+        assert!(gz.success());
         // the stand-in: downloads write the URL into the file and are counted
         fs::write(
             tree.join("build.py"),
             r#"
-import os, sys, types
+import os, shutil, sys, types
 calls = []
+served = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "served")
 def downloadFile(url, dst):
     calls.append(url)
-    open(dst, "w").write(url)
+    p = os.path.join(served, url[len("https://repo/"):])
+    if url.startswith("https://repo/") and os.path.isfile(p):
+        shutil.copy(p, dst)
+    else:
+        open(dst, "w").write(url)
     return dst
 downloader = types.SimpleNamespace(downloadFile=downloadFile)
 def main():
     s = os.path.join(os.getcwd(), "stage")
-    for f in ["RPMS/x86_64/cached-1-1.ph4.x86_64.rpm", "RPMS/x86_64/new-1-1.ph4.x86_64.rpm", "SOURCES/a-1.tar.gz"]:
-        downloader.downloadFile("https://repo/" + f, os.path.join(s, f))
+    for f in ["RPMS/x86_64/cached-1-1.ph4.x86_64.rpm", "RPMS/x86_64/new-1-1.ph4.x86_64.rpm", "RPMS/x86_64/absent-1-1.ph4.x86_64.rpm", "SOURCES/a-1.tar.gz"]:
+        try:
+            downloader.downloadFile("https://repo/" + f, os.path.join(s, f))
+        except Exception as e:
+            calls.append("refused " + f)
     downloader.downloadFile("https://elsewhere/x", os.path.join(os.getcwd(), "other"))
     open(os.path.join(os.getcwd(), "calls"), "w").write("\n".join(calls) + "\n" + " ".join(sys.argv))
     sys.exit(0)
@@ -834,6 +906,10 @@ def main():
         let calls = fs::read_to_string(tree.join("calls")).unwrap();
         assert!(!calls.contains("cached-1-1"), "a cached file is not downloaded again: {calls}");
         assert!(calls.contains("new-1-1") && calls.contains("a-1.tar.gz") && calls.contains("elsewhere/x"), "{calls}");
+        assert!(calls.contains("https://repo/RPMS/repodata/repomd.xml"), "the index is read: {calls}");
+        assert!(!calls.contains("https://repo/RPMS/x86_64/absent") && calls.contains("refused RPMS/x86_64/absent-1-1"), "an RPM the index lacks is refused without a request: {calls}");
+        assert_eq!(fs::read_to_string(rc.join("x86_64/new-1-1.ph4.x86_64.rpm")).unwrap(), "new-rpm");
+        assert!(!rc.join(".index/repomd.xml").exists());
         assert!(calls.ends_with("build.py -c cfg.json -t minimal-iso"), "{calls}");
         assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/cached-1-1.ph4.x86_64.rpm")).unwrap(), "from-cache");
         assert!(rc.join("x86_64/new-1-1.ph4.x86_64.rpm").is_file(), "fetched into the cache");
