@@ -397,6 +397,13 @@ fn commits_to_pick(t: &Path, base: &str, branch: &str) -> Result<Vec<String>, St
 
 /// Check out the base and cherry-pick every PR branch onto it. The working
 /// tree is reset to the base first (the stage, untracked, stays).
+///
+/// The picks are then soft-reset onto the base: HEAD stays the base commit,
+/// with the PRs' changes in the index and the working tree. build.py names
+/// the ISO after `git rev-parse --short HEAD`, so the media carry the base
+/// commit's name, as a 5.0 ISO does, and `iso-content` attributes every
+/// package that differs from it to the PR that changes it. Returns the tree
+/// id of the applied state.
 fn assemble(t: &Path, r: &str, branches: &[String], log: &mut dyn FnMut(&str)) -> Result<String, String> {
     let base = fork_ref(r);
     git(t, &["checkout", "-q", "-f", "-B", &format!("sharukhan-rel{r}"), &base])?;
@@ -414,12 +421,13 @@ fn assemble(t: &Path, r: &str, branches: &[String], log: &mut dyn FnMut(&str)) -
         }
         log(&format!("  {b}: {} commit(s) applied", picks.len()));
     }
-    rev(t, "HEAD")
+    git(t, &["reset", "-q", "--soft", &base])?;
+    git(t, &["write-tree"]).map(|s| s.trim().to_string())
 }
 
 /// The spec files the PRs change, relative to the tree.
 fn changed_specs(t: &Path, r: &str) -> Result<Vec<String>, String> {
-    let out = git(t, &["diff", "--name-only", &fork_ref(r), "HEAD", "--", "SPECS"])?;
+    let out = git(t, &["diff", "--name-only", &fork_ref(r), "--", "SPECS"])?;
     Ok(out.lines().map(str::trim).filter(|l| l.ends_with(".spec")).filter(|l| t.join(l).is_file()).map(str::to_string).collect())
 }
 
@@ -518,6 +526,17 @@ fn produced_iso(stage: &Path, since: std::time::SystemTime) -> Option<PathBuf> {
         .filter(|p| p.file_name().is_some_and(|n| n != "photon.iso"))
         .filter(|p| fs::metadata(p).and_then(|m| m.modified()).map(|m| m >= since).unwrap_or(false))
         .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// `photon-minimal-4.0-<commit>.iso` -> `photon-minimal-4.0-<commit>.<arch>.iso`;
+/// None when the name already carries an architecture.
+pub fn with_arch(iso: &Path, arch: &str) -> Option<PathBuf> {
+    let name = iso.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".iso")?;
+    if stem.ends_with(".x86_64") || stem.ends_with(".aarch64") {
+        return None;
+    }
+    Some(iso.with_file_name(format!("{stem}.{arch}.iso")))
 }
 
 /// The installer the tree's own spec builds, `photon-os-installer-<v>-<r>`.
@@ -705,6 +724,15 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
         }
     }
     let iso = produced.ok_or_else(|| format!("build.py -t {target} failed {ATTEMPTS} times (see {})", build_log.display()))?;
+    // 4.0's build.py leaves the architecture out of the name
+    // (photon-minimal-4.0-<commit>.iso); every other ISO here carries it
+    let iso = match with_arch(&iso, arch) {
+        Some(named) => {
+            fs::rename(&iso, &named).map_err(|e| format!("{} -> {}: {e}", iso.display(), named.display()))?;
+            named
+        }
+        None => iso,
+    };
     log(&format!("  built {}", iso.display()));
 
     // the media must carry the PRs' packages and the tree's installer
@@ -734,7 +762,7 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     )?;
     let delivered = crate::buildexec::deliver_existing(&spec, Some(&iso), log)?;
     let _ = fs::remove_file(&iso);
-    rec.push_str(&format!("# build-head {head}\n# installer {installer}\n"));
+    rec.push_str(&format!("# applied-tree {head}\n# installer {installer}\n"));
     fs::write(dest.join(INPUTS_FILE), &rec).map_err(|e| format!("{}: {e}", dest.join(INPUTS_FILE).display()))?;
     log(&format!("  delivered {}", delivered.display()));
     Ok(iso_link)
@@ -814,6 +842,14 @@ def main():
         assert_eq!(t[0].0, "photon-docker-image");
         assert!(t.iter().all(|(_, v)| v.starts_with("sharukhan/") && v.ends_with("4.0-aarch64")));
         assert_ne!(t[0].1, isolated_image_tags("4.0", "x86_64")[0].1);
+    }
+
+    #[test]
+    fn a_4_0_iso_gets_the_architecture_into_its_name() {
+        assert_eq!(with_arch(Path::new("/s/photon-minimal-4.0-cc903f4d6.iso"), "aarch64").unwrap(), PathBuf::from("/s/photon-minimal-4.0-cc903f4d6.aarch64.iso"));
+        assert_eq!(with_arch(Path::new("/s/photon-5.0-abc.x86_64.iso"), "x86_64"), None);
+        let n = crate::isocontent::parse_name(&format!("x__{}", with_arch(Path::new("photon-4.0-cc903f4d6.iso"), "x86_64").unwrap().display()));
+        assert_eq!((n.release.as_str(), n.commit.as_str(), n.arch.as_str()), ("4.0", "cc903f4d6", "x86_64"));
     }
 
     #[test]
@@ -956,10 +992,12 @@ def main():
             g(&["update-ref", &fork_ref(b), b]);
         }
         let mut lines = Vec::new();
-        let head = assemble(&d, "4.0", &["p1".to_string(), "p2".to_string()], &mut |l| lines.push(l.to_string())).unwrap();
-        assert_eq!(rev(&d, "HEAD").unwrap(), head);
-        let log = g(&["log", "--format=%s", "HEAD"]);
-        assert_eq!(log.lines().collect::<Vec<_>>(), vec!["p2", "p1", "base"], "p1 once although p2 carries it");
+        let tree = assemble(&d, "4.0", &["p1".to_string(), "p2".to_string()], &mut |l| lines.push(l.to_string())).unwrap();
+        // HEAD is the base; the PRs are applied in the index and the tree
+        assert_eq!(rev(&d, "HEAD").unwrap(), rev(&d, &fork_ref("4.0")).unwrap());
+        assert_eq!(g(&["rev-parse", "p2^{tree}"]).trim(), tree, "the applied state is p2's tree: p1 once although p2 carries it");
+        assert!(d.join("b").is_file() && d.join("c").is_file());
+        assert_eq!(g(&["diff", "--name-only", &fork_ref("4.0")]).lines().collect::<Vec<_>>(), vec!["b", "c"]);
         assert!(lines.iter().any(|l| l.contains("p1: 1 commit")) && lines.iter().any(|l| l.contains("p2: 1 commit")), "{lines:?}");
         // a branch that conflicts with the base is refused by name
         g(&["checkout", "-q", "-b", "bad", "4.0"]);

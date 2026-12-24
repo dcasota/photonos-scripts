@@ -53,6 +53,10 @@ pub struct RunOpts {
     /// `--reuse-since`: a row whose passed result was recorded at or after
     /// this stamp, with an identical fingerprint now, is not installed again.
     pub reuse_since: Option<String>,
+    /// `--own-release`: only the rows of the configured release, built for
+    /// the host's architecture - what a sync's gate decides on. Another
+    /// release's rows (4.0) and build-only rows are left out, named.
+    pub own_release: bool,
 }
 
 // ---------------------------------------------------------------- run ------
@@ -83,6 +87,10 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     let mut runnable: Vec<Permutation> = Vec::new();
     println!("selection: {} row(s)", sel.len());
     for p in &sel {
+        if o.own_release && (p.release.as_deref().is_some_and(|r| r != cfg.release) || p.is_build_only()) {
+            println!("  skipped {:<5} not the configured release on this architecture (--own-release)", p.id);
+            continue;
+        }
         if let Some(why) = p.unrunnable_reason() {
             // The REASON, not just the refusal: a row absent from a run is
             // only recoverable a year later if the run said why.
