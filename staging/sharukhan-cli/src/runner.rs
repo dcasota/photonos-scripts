@@ -348,7 +348,24 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
 
 /// Group rows by the ISO that serves them, keeping matrix order so the cheap
 /// rows of a cached ISO run before anything that needs another one.
+/// The order build roots are built in, so each reuses what the ones before
+/// it downloaded: the mainline root first (its stage/SOURCES is the source
+/// cache every subrelease root restores from), then the pinned subreleases,
+/// then another release (its published RPMs and sources go to the shared
+/// caches under the work directory), then the emulated architecture last -
+/// its builds are the slowest, and nothing on this host reuses their output.
+/// Within a root, the row order of the matrix.
+pub fn root_rank(p: &Permutation) -> (bool, bool, u32) {
+    (p.arch() != std::env::consts::ARCH, p.release.is_some(), p.subrelease.unwrap_or(0))
+}
+
 fn group_rows(cfg: &Config, rows: &[Permutation]) -> Vec<Group> {
+    let mut out = group_rows_in_matrix_order(cfg, rows);
+    out.sort_by_key(|g| root_rank(&g.rows[0]));
+    out
+}
+
+fn group_rows_in_matrix_order(cfg: &Config, rows: &[Permutation]) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     for p in rows {
         let key = p.iso_key();
@@ -559,6 +576,10 @@ fn prepare_media(
                 // nothing about a build started since.
                 if matches!(build::plan(cfg, &req, false, o.allow_build), Ok(build::Plan::Build(_))) {
                     wait_for_idle(o.wait_idle)?;
+                    // one build at a time, and none that would fill the disk:
+                    // the run stops here rather than start a root it cannot finish
+                    let avail = crate::disk::build_floor(&cfg.work, &format!("the build of {}", g.key))?;
+                    println!("  ok      {avail} GB free on {} (floor {} GB)", cfg.work.display(), crate::disk::min_free_gb());
                 }
                 if let Some(f) = jlog.as_deref_mut() {
                     say(f, &format!("building {} for {} row(s); the build log is named below and in the build-logs directory", g.key, g.rows.len()));
@@ -623,13 +644,22 @@ fn prepare_media(
         let patch = cfg
             .variant_patches
             .join(format!("poi-{}.patch", g.rows[0].poi));
-        match media::gate(
-            &g.iso,
-            &patch,
-            &cfg.for_subrelease(g.rows[0].subrelease).photon_tree,
-            g.rows[0].subrelease,
-            cfg.kernel.as_ref().map(|k| k.installer_release_bump).unwrap_or(0),
-        ) {
+        // another release's ISO is gated against the installer its own tree's
+        // spec builds, which its build recorded; this release's variant
+        // patches say nothing about it
+        let req = build::IsoRequest::for_row(&g.rows[0], cfg);
+        let gated = if crate::relbuild::other_release(cfg, &req).is_some() {
+            crate::relbuild::gate(&g.iso)
+        } else {
+            media::gate(
+                &g.iso,
+                &patch,
+                &cfg.for_subrelease(g.rows[0].subrelease).photon_tree,
+                g.rows[0].subrelease,
+                cfg.kernel.as_ref().map(|k| k.installer_release_bump).unwrap_or(0),
+            )
+        };
+        match gated {
             Ok(gate) => {
                 println!(
                     "  {} {:<24} media has {} (expected {}*), written {}s ago",

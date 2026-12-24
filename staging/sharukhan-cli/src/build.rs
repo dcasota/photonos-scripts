@@ -49,9 +49,8 @@ pub struct IsoRequest {
     /// `subrelease` column): built in its own root, cached as `-sr<n>`.
     pub subrelease: Option<u32>,
     /// A Photon release other than the tree's own (a matrix row's `release`
-    /// column): cached as `-rel<r>`. No build path serves it yet, so
-    /// `subrelease_cfg` refuses it with the reason instead of building the
-    /// tree's own release under its name.
+    /// column): cached as `-rel<r>`, built from that release's own tree by
+    /// crate::relbuild, never by the configured release's cascade.
     pub release: Option<String>,
 }
 
@@ -209,6 +208,9 @@ pub fn plan(
     force: bool,
     allow_build: bool,
 ) -> Result<Plan, String> {
+    if crate::relbuild::other_release(cfg, req).is_some() {
+        return crate::relbuild::plan(cfg, req, force, allow_build);
+    }
     let pinned = subrelease_cfg(cfg, req)?;
     let cfg = &pinned;
     if let Some(s) = &req.systemd {
@@ -451,14 +453,14 @@ pub const INPUTS_FILE: &str = "inputs.txt";
 /// nothing tests.
 pub fn subrelease_cfg(cfg: &Config, req: &IsoRequest) -> Result<Config, String> {
     // Another release's ISO comes from that release's tree, installer and
-    // canister. The build root holds the configured release, and the variant
-    // patches are made from origin/<release>..<branch> of it, so building
-    // here would produce this release's media under the other one's name.
+    // canister (crate::relbuild). The build root holds the configured
+    // release, and the variant patches are made from origin/<release>..<branch>
+    // of it, so this configuration must never build it: the 5.0 cascade would
+    // produce 5.0 media under the other release's name.
     if let Some(r) = req.release.as_deref().filter(|r| *r != cfg.release) {
         return Err(format!(
-            "release {r}: no build path for another release's ISO here - the build root holds \
-             the {0} tree and `variant-patches` makes its patches from origin/{0}..<branch> \
-             (variants.conf has no {r} section), so a build would produce {0} media",
+            "release {r}: another release's ISO is built from its own tree (relbuild), never \
+             with the {0} build root's configuration",
             cfg.release
         ));
     }
@@ -564,6 +566,10 @@ fn cached_inputs_differ(
 }
 
 /// The keys whose values differ between two input records.
+pub(crate) fn inputs_diff_pub(recorded: &str, now: &str) -> Option<String> {
+    inputs_diff(recorded, now)
+}
+
 fn inputs_diff(recorded: &str, now: &str) -> Option<String> {
     let parse = |t: &str| -> Vec<(String, String)> {
         t.lines()
@@ -592,6 +598,9 @@ pub fn resolve(
     allow_build: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<PathBuf, String> {
+    if crate::relbuild::other_release(cfg, req).is_some() {
+        return crate::relbuild::resolve(cfg, req, force, allow_build, log);
+    }
     let pinned = subrelease_cfg(cfg, req)?;
     let cfg = &pinned;
     if let Some(n) = req.subrelease {
@@ -2050,7 +2059,7 @@ mod tests {
     /// refused before any tree is touched: the build root holds the
     /// configured release, so a build would produce its media instead.
     #[test]
-    fn another_release_is_cached_apart_and_refused_until_it_has_a_build_path() {
+    fn another_release_is_cached_apart_and_never_built_by_this_releases_configuration() {
         let cfg = Config::load();
         let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.7".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None };
         let r40 = IsoRequest { release: Some("4.0".into()), ..mainline.clone() };
@@ -2058,7 +2067,12 @@ mod tests {
         assert!(r40.dir(&cfg).to_string_lossy().ends_with("-rel4.0"), "{}", r40.dir(&cfg).display());
         assert!(r40.key().ends_with("-rel4.0"));
         let e = match subrelease_cfg(&cfg, &r40) { Err(e) => e, Ok(_) => panic!("a 4.0 request must be refused") };
-        assert!(e.contains("release 4.0") && e.contains("origin/5.0"), "{e}");
+        assert!(e.contains("release 4.0") && e.contains("relbuild"), "{e}");
+        // plan routes it to its own path, which decides without building
+        let e = plan(&cfg, &r40, false, false).unwrap_err();
+        assert!(e.contains("4.0 ISO") && e.contains("--allow-build"), "{e}");
+        let eq = IsoRequest { canister: "equivalent".into(), ..r40.clone() };
+        assert!(plan(&cfg, &eq, false, true).unwrap_err().contains("canister=equivalent"));
         // the tree's own release named explicitly is just the tree's own
         let own = IsoRequest { release: Some(cfg.release.clone()), ..mainline.clone() };
         assert!(subrelease_cfg(&cfg, &own).is_ok());

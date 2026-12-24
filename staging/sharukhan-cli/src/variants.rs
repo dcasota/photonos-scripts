@@ -11,12 +11,19 @@
 //! fix/some-branch      # why it is here
 //! [common]
 //! fix/a-common-branch
+//! [release 4.0]
+//! fix/a-4.0-branch     # a PR on another release's line
 //! [excluded]
 //! fix/an-alternative   # the reason is required
 //! ```
 //!
 //! The first `[variant ...]` section is the default variant: what `--poi`
 //! means when it is not given, and what the fast loop builds.
+//!
+//! A `[release <r>]` section lists the PR branches of another Photon release
+//! line (4.0): that release's ISOs are built from its own tree with exactly
+//! these branches applied (crate::relbuild). It may be empty: the release's
+//! ISOs are then its upstream tree as it is.
 //!
 //! A missing or malformed file is an error, never an empty list: a variant
 //! patch built from nothing would prove nothing. `check` compares the file
@@ -38,6 +45,8 @@ pub struct Variants {
     /// Open PRs deliberately in no variant, each with its reason (the
     /// comment on its line is required).
     pub excluded: Vec<(String, String)>,
+    /// `[release <r>]`: the PR branches of another release line, by release.
+    pub releases: Vec<Variant>,
 }
 
 /// The installer branch of a variant: `fix/poi-*` or
@@ -67,8 +76,9 @@ pub fn parse(text: &str) -> Result<Variants, String> {
         Variant(usize),
         Common,
         Excluded,
+        Release(usize),
     }
-    let mut out = Variants { variants: Vec::new(), common: Vec::new(), excluded: Vec::new() };
+    let mut out = Variants { variants: Vec::new(), common: Vec::new(), excluded: Vec::new(), releases: Vec::new() };
     let mut sec = Sec::None;
     let mut seen_common = false;
     for (i, raw) in text.lines().enumerate() {
@@ -100,6 +110,20 @@ pub fn parse(text: &str) -> Result<Variants, String> {
                 }
                 out.variants.push(Variant { name: name.to_string(), branches: Vec::new() });
                 sec = Sec::Variant(out.variants.len() - 1);
+            } else if let Some(rel) = h.strip_prefix("release ").map(str::trim) {
+                // a release is MAJOR.MINOR: it names a branch line (4.0), and
+                // a typo must not quietly define a release nothing builds
+                let ok = rel.split_once('.').is_some_and(|(a, b)| {
+                    !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+                });
+                if !ok {
+                    return Err(format!("line {n}: release '{rel}' is not MAJOR.MINOR"));
+                }
+                if out.releases.iter().any(|v| v.name == rel) {
+                    return Err(format!("line {n}: release {rel} defined twice"));
+                }
+                out.releases.push(Variant { name: rel.to_string(), branches: Vec::new() });
+                sec = Sec::Release(out.releases.len() - 1);
             } else {
                 return Err(format!("line {n}: unknown section [{h}]"));
             }
@@ -112,6 +136,7 @@ pub fn parse(text: &str) -> Result<Variants, String> {
             Sec::None => return Err(format!("line {n}: branch {line} outside a section")),
             Sec::Variant(k) => &mut out.variants[k].branches,
             Sec::Common => &mut out.common,
+            Sec::Release(k) => &mut out.releases[k].branches,
             Sec::Excluded => {
                 let why = raw.find('#').map(|p| raw[p + 1..].trim()).unwrap_or("");
                 if why.is_empty() {
@@ -157,6 +182,13 @@ pub fn load_file(f: &crate::config::DataFile) -> Result<Variants, String> {
 }
 
 impl Variants {
+    /// The branches of another release line; None when the file has no
+    /// section for it (which is not the same as an empty section: the release
+    /// is then not one the file speaks for).
+    pub fn release_branches(&self, release: &str) -> Option<&[String]> {
+        self.releases.iter().find(|v| v.name == release).map(|v| v.branches.as_slice())
+    }
+
     /// The default variant: the first section of the file.
     pub fn default_variant(&self) -> &Variant {
         &self.variants[0]
@@ -188,7 +220,12 @@ pub struct Drift {
 /// on it (the range rule: the child is listed and carries its parent's
 /// commits), or when it is excluded with a reason.
 pub fn drift(v: &Variants, open: &[(u64, String, String)], release: &str, common: &str) -> Drift {
-    let listed: BTreeSet<&str> = v.all_variant_branches().into_iter().chain(v.common.iter().map(String::as_str)).collect();
+    let listed: BTreeSet<&str> = v
+        .all_variant_branches()
+        .into_iter()
+        .chain(v.common.iter().map(String::as_str))
+        .chain(v.releases.iter().flat_map(|r| r.branches.iter().map(String::as_str)))
+        .collect();
     let excluded: BTreeSet<&str> = v.excluded.iter().map(|(b, _)| b.as_str()).collect();
     let heads: BTreeSet<&str> = open.iter().map(|(_, h, _)| h.as_str()).collect();
     let base_of = |h: &str| open.iter().find(|(_, x, _)| x == h).map(|(_, _, b)| b.as_str());
@@ -203,7 +240,8 @@ pub fn drift(v: &Variants, open: &[(u64, String, String)], release: &str, common
             }
         }
     }
-    // the root an open PR stacks down to: only the release and common lines count
+    // the root an open PR stacks down to: the release and common lines count,
+    // and every other release line the file has a section for
     let root_of = |h: &str| {
         let mut cur = h;
         for _ in 0..30 {
@@ -222,7 +260,7 @@ pub fn drift(v: &Variants, open: &[(u64, String, String)], release: &str, common
             .filter(|(_, h, _)| !covered.contains(h.as_str()) && !excluded.contains(h.as_str()))
             .filter(|(_, h, _)| {
                 let r = root_of(h);
-                r == release || r == common
+                r == release || r == common || v.releases.iter().any(|x| x.name == r)
             })
             .cloned()
             .collect(),
@@ -285,6 +323,32 @@ mod tests {
         let open2: Vec<_> = open.iter().cloned().map(|(n, h, b)| if n == 2 { (n, h, "fix/poi-a".to_string()) } else { (n, h, b) }).collect();
         let d2 = drift(&v2, &open2, "5.0", "common");
         assert!(d2.unlisted.is_empty(), "{:?}", d2.unlisted);
+    }
+
+    /// Another release line's section: its branches are listed apart, its PRs
+    /// are covered by it, and a malformed release name fails the load.
+    #[test]
+    fn a_release_section_lists_another_release_line() {
+        let v = parse(&format!("{OK}[release 4.0]\nfix/linux-5.10-x  # 4.0 kernel\n")).unwrap();
+        assert_eq!(v.release_branches("4.0"), Some(&["fix/linux-5.10-x".to_string()][..]));
+        assert_eq!(v.release_branches("6.0"), None, "no section is not an empty one");
+        // an empty section is a release built as upstream has it
+        assert_eq!(parse(&format!("{OK}[release 4.0]\n")).unwrap().release_branches("4.0"), Some(&[][..]));
+        for (bad, why) in [
+            (format!("{OK}[release 4]\n"), "MAJOR.MINOR"),
+            (format!("{OK}[release 4.x]\n"), "MAJOR.MINOR"),
+            (format!("{OK}[release 4.0]\n[release 4.0]\n"), "defined twice"),
+            (format!("{OK}[release 4.0]\nfix/a\nfix/a\n"), "listed twice"),
+        ] {
+            let e = parse(&bad).unwrap_err();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+        // drift: a 4.0 PR is unlisted without the section, covered with it
+        let open = vec![(98, "fix/linux-5.10-x".to_string(), "4.0".to_string()), (99, "fix/linux-5.10-y".to_string(), "4.0".to_string())];
+        let d = drift(&v, &open, "5.0", "common");
+        assert_eq!(d.unlisted.iter().map(|x| x.0).collect::<Vec<_>>(), vec![99]);
+        let plain = parse(OK).unwrap();
+        assert!(drift(&plain, &open, "5.0", "common").unlisted.is_empty(), "a release the file has no section for is not its business");
     }
 
     /// The shipped file must parse: a broken edit fails here, not two hours

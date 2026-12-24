@@ -3650,7 +3650,7 @@ const MAKE_ATTEMPTS: u32 = 10;
 /// so a 14-core host built at 8 and a 4-core host oversubscribed at 8.
 ///
 /// `MC_BUILD_THREADS` overrides outright, for a host that must be pinned.
-fn build_threads() -> usize {
+pub(crate) fn build_threads() -> usize {
     if let Ok(v) = std::env::var("MC_BUILD_THREADS") {
         if let Ok(n) = v.trim().parse::<usize>() {
             if n > 0 {

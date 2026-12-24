@@ -236,16 +236,15 @@ impl Permutation {
             ));
         }
         if let Some(r) = &self.release {
-            // The ISO of another release comes from that release's tree, with
-            // its own installer (4.0: photon-os-installer 2.7) and canister.
-            // The variant patches (`variant-patches`, variants.conf) are made
-            // from origin/5.0..<branch> and the build root holds the 5.0 tree,
-            // so a run here would build 5.0 media and call it 4.0.
-            return Some(format!(
-                "release={r}: its ISO needs a {r} build root and {r} variant patches; \
-                 `variant-patches` builds them from origin/5.0 only and variants.conf has \
-                 no {r} section, so this host cannot build {r} media yet"
-            ));
+            // Another release's ISO comes from that release's own tree
+            // (crate::relbuild); a release without such a path is skipped
+            // with the reason, never built as this release's media.
+            if let Some(why) = crate::relbuild::unsupported(r) {
+                return Some(format!("release={r}: {why}"));
+            }
+            if let Some(why) = crate::relbuild::variant_unsupported(r, &self.variant) {
+                return Some(format!("release={r}: {why}"));
+            }
         }
         self.net
             .unrunnable_reason()
@@ -392,7 +391,7 @@ mod tests {
     /// own cache key, a typo fails the load, and a 4.0 row is recorded and
     /// skipped with the reason rather than built as 5.0 media.
     #[test]
-    fn the_release_column_is_a_build_time_axis_and_another_release_is_unrunnable_until_built() {
+    fn the_release_column_is_a_build_time_axis_and_only_a_release_with_a_build_path_runs() {
         let m = parse(
             "x01 minimal 2.7 no ext4 ks none - pass prebuilt - - - 4.0\nx02 minimal 2.8 no ext4 ks none - pass prebuilt",
             "t",
@@ -402,8 +401,10 @@ mod tests {
         assert_eq!(m[1].release, None);
         assert_eq!(m[0].iso_key(), "minimal/2.7/prebuilt/rel4.0");
         assert_eq!(m[1].iso_key(), "minimal/2.8/prebuilt");
-        let why = m[0].unrunnable_reason_with(false).expect("a 4.0 row has no build path yet");
-        assert!(why.contains("release=4.0") && why.contains("variant"), "{why}");
+        assert_eq!(m[0].unrunnable_reason_with(false), None, "4.0 builds from its own tree (relbuild)");
+        let six = parse("x03 minimal 2.7 no ext4 ks none - pass prebuilt - - - 6.0", "t").unwrap();
+        let why = six[0].unrunnable_reason_with(false).expect("6.0 has no build path");
+        assert!(why.contains("release=6.0") && why.contains("no build path"), "{why}");
         assert!(!m[0].is_build_only(), "4.0 x86_64 media would be installable once built");
         for bad in ["4", "5.1", "four"] {
             let e = parse(&format!("x01 minimal 2.7 no ext4 ks none - pass prebuilt - - - {bad}"), "t").unwrap_err();
@@ -411,6 +412,12 @@ mod tests {
         }
         let shipped = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
         let rel: Vec<&str> = shipped.iter().filter(|p| p.release.is_some()).map(|p| p.id.as_str()).collect();
+        // v03 asks for FIPS through a kickstart key 4.0's installer lacks
+        let v03 = shipped.iter().find(|p| p.id == "v03").unwrap();
+        assert!(v03.unrunnable_reason_with(false).unwrap().contains("security"));
+        for id in ["v01", "v02"] {
+            assert_eq!(shipped.iter().find(|p| p.id == id).unwrap().unrunnable_reason_with(false), None, "{id}");
+        }
         assert_eq!(rel, vec!["v01", "v02", "v03", "a08", "a09"]);
     }
 

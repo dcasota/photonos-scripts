@@ -1,0 +1,1004 @@
+//! ISOs of another Photon release line (4.0), built from that release's own
+//! tree.
+//!
+//! The 5.0 cascade (buildexec) builds a release tree together with the
+//! `common` branch: the package builder, the spec checker and build.py live
+//! there, and the media are composed by an installer image. 4.0 predates that
+//! split. Its tree carries its own build.py, package builder and spec checker,
+//! has no `common-branch-path`, and build.py composes the ISO itself with the
+//! installer it pip-installs at the tree's own photon-os-installer version
+//! (2.7 on 4.0). None of the 5.0 cascade's stages fits that tree, so this is
+//! its own, deliberately small path, and it runs Photon's own tools for every
+//! step that decides content:
+//!
+//! 1. **The tree.** `work/rel<r>-root/<r>` (a baseline: `baseline-rel<r>-root`),
+//!    cloned from the gate repository, with the fork as a second remote. The
+//!    base is the fork's `<r>` branch, the PRs are the `[release <r>]` section
+//!    of the variants file; their commits are cherry-picked onto the base,
+//!    each commit once (`--cherry-pick` drops what a stacked branch repeats).
+//!    A conflict fails the build and names the branch.
+//! 2. **Published RPMs.** A from-source 4.0 build is a thousand packages. What
+//!    the PRs do not change is exactly what vmware publishes, at the same
+//!    NEVR, so the stage is seeded with build.py's own `pull-stage-rpms`
+//!    target: it lists every RPM file name the tree's specs produce and
+//!    downloads the ones a published repository has. Only the rest is built.
+//! 3. **What must never come from a repository.** A spec the PRs change must
+//!    be built from the PR, never satisfied by a published RPM of the same
+//!    file name (a PR's Release is the target's next one, which vmware may
+//!    publish later with its own change). Every RPM of a changed spec, by
+//!    name and any version, is removed before and after the seeding.
+//! 4. **Stage hygiene.** RPMs built locally by an earlier run are not
+//!    published: the manifest of what the seeding left (`.sharukhan-published`)
+//!    is the only thing a later run keeps. Anything else in the stage, an
+//!    earlier PR's build or a baseline's, is removed first, so every build
+//!    starts from published RPMs alone and the ISO cache (inputs.txt) is what
+//!    saves a rebuild.
+//! 5. **The build** is `python3 build.py -t <minimal-iso|iso>` in the builder,
+//!    with the tree's build-config.json and the host's thread count.
+//! 7. **Downloads are shared.** build.py fetches every published RPM and
+//!    source archive through one function (PullSources.downloadFile). Each
+//!    build.py call runs under a small driver ([`DRIVER`]) that routes those
+//!    fetches through caches under the work directory - published RPMs per
+//!    release and architecture, sources for all - and hard-links the file into
+//!    the stage. A second root of the same release (the baseline beside the
+//!    gate's) downloads nothing it already has; build.py still decides which
+//!    files the tree needs and still verifies each source's sha512.
+//! 8. **Disk.** A build starts only with MC_MIN_FREE_GB (60) free on the work
+//!    filesystem (crate::disk::build_floor).
+//! 6. **The media** must carry each changed spec's packages at the spec's own
+//!    version-release (where the image carries them at all), and the
+//!    installer the tree's spec builds; otherwise the ISO is refused and no
+//!    cache entry is written.
+//!
+//! The canister is the release's default (4.0: the prebuilt 5.10 canister its
+//! linux spec links); an `equivalent` canister has no 4.0 path and is refused.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::build::{IsoRequest, Plan, INPUTS_FILE};
+use crate::config::Config;
+
+/// Releases whose tree builds itself: their own build.py, no common branch.
+/// A release is added here only once its tree has been checked to have that
+/// shape (`check_tree` re-checks it on every build).
+pub const SELF_CONTAINED: &[&str] = &["4.0"];
+
+/// The repositories the stage is seeded from, `{r}` and `{arch}` substituted.
+/// MC_PUBLISHED_REPOS (comma-separated, same placeholders) replaces them.
+const PUBLISHED_REPOS: &str = "https://packages.broadcom.com/photon/{r}/photon_release_{r}_{arch},https://packages.broadcom.com/photon/{r}/photon_updates_{r}_{arch}";
+
+/// What the seeding left in stage/RPMS: the only files a later run keeps.
+pub const MANIFEST: &str = ".sharukhan-published";
+
+/// Runs the tree's build.py with PullSources.downloadFile routed through the
+/// shared caches. argv: tree, rpm cache, source cache, then build.py's own
+/// arguments. A file already in a cache is hard-linked (copied across
+/// filesystems); one that is not is downloaded into the cache first, with
+/// build.py's own downloader, which writes atomically. Only a downloaded
+/// file ever enters a cache, so a cache holds published content alone.
+pub const DRIVER: &str = r#"
+import os, shutil, sys
+tree, rpm_cache, src_cache = (os.path.abspath(a) for a in sys.argv[1:4])
+sys.argv = ["build.py"] + sys.argv[4:]
+os.chdir(tree)
+sys.path.insert(0, tree)
+import build
+orig = build.downloader.downloadFile
+stage_rpms = os.path.join(tree, "stage", "RPMS") + os.sep
+stage_src = os.path.join(tree, "stage", "SOURCES") + os.sep
+def cached(url, dst):
+    d = os.path.abspath(dst)
+    if d.startswith(stage_rpms):
+        c = os.path.join(rpm_cache, d[len(stage_rpms):])
+    elif d.startswith(stage_src):
+        c = os.path.join(src_cache, os.path.basename(d))
+    else:
+        return orig(url, dst)
+    if not os.path.isfile(c):
+        os.makedirs(os.path.dirname(c), exist_ok=True)
+        orig(url, c)
+        print("sharukhan-cache: fetched %s" % os.path.basename(c))
+    if not os.path.exists(d):
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        try:
+            os.link(c, d)
+        except OSError:
+            shutil.copy2(c, d)
+    return dst
+build.downloader.downloadFile = cached
+build.main()
+"#;
+
+/// The shared caches: published RPMs by release and architecture, sources
+/// for every release (an archive's name carries its version, and build.py
+/// verifies its sha512 whichever root it lands in).
+pub fn rpm_cache(cfg: &Config, r: &str, arch: &str) -> PathBuf {
+    cfg.work.join("published-cache").join(format!("{r}-{arch}")).join("RPMS")
+}
+
+pub fn source_cache(cfg: &Config) -> PathBuf {
+    cfg.work.join("published-cache").join("SOURCES")
+}
+
+/// The request is for another release than the configured tree's.
+pub fn other_release<'a>(cfg: &Config, req: &'a IsoRequest) -> Option<&'a str> {
+    req.release.as_deref().filter(|r| *r != cfg.release)
+}
+
+/// Why this host cannot build release `r`, or None when it can.
+pub fn unsupported(r: &str) -> Option<String> {
+    if SELF_CONTAINED.contains(&r) {
+        None
+    } else {
+        Some(format!(
+            "release {r} has no build path here: only {} build from their own tree (their own \
+             build.py, no common branch)",
+            SELF_CONTAINED.join(", ")
+        ))
+    }
+}
+
+/// The kickstart keys a release's installer does not know, by the row
+/// variant that needs them: release, variant, key, why. Its installer
+/// refuses an unknown key outright ("Unknown install_config keys"), and the
+/// guest then waits in the installer for an answer nothing gives.
+///
+/// 4.0 ships photon-os-installer 2.7, whose `Installer.known_keys`
+/// (photon_installer/installer.py at v2.7) has no `security`: the FIPS and
+/// SELinux switches came with 2.8. On 4.0, FIPS is not an installer option.
+const MISSING_KS_KEYS: &[(&str, &str, &str)] = &[("4.0", "fips", "security"), ("4.0", "selinux", "security")];
+
+/// Why a row of release `r` with `variant` cannot be installed, if it cannot.
+pub fn variant_unsupported(r: &str, variant: &str) -> Option<String> {
+    MISSING_KS_KEYS.iter().find(|(rel, v, _)| *rel == r && *v == variant).map(|(_, v, key)| {
+        format!(
+            "variant={v} needs the kickstart key `{key}`, which release {r}'s installer does not \
+             know (photon-os-installer 2.7, Installer.known_keys) - it refuses the kickstart"
+        )
+    })
+}
+
+/// The build root of release `r`: its own, never the configured release's;
+/// a baseline's apart from the gate's.
+pub fn root(cfg: &Config, r: &str) -> PathBuf {
+    match cfg.baseline {
+        Some(_) => cfg.work.join(format!("baseline-rel{r}-root")),
+        None => cfg.work.join(format!("rel{r}-root")),
+    }
+}
+
+pub fn tree(cfg: &Config, r: &str) -> PathBuf {
+    root(cfg, r).join(r)
+}
+
+fn fork_url(cfg: &Config) -> String {
+    if cfg.fork.contains("://") || cfg.fork.starts_with('/') {
+        cfg.fork.clone()
+    } else {
+        format!("https://github.com/{}.git", cfg.fork)
+    }
+}
+
+/// The PR branches of release `r`: its `[release <r>]` section, or none for
+/// a baseline. A variants file without the section is refused: it does not
+/// speak for that release, and building it bare would report the upstream
+/// tree as if it carried the PRs.
+pub fn branches(cfg: &Config, r: &str) -> Result<Vec<String>, String> {
+    if cfg.baseline.is_some() {
+        return Ok(Vec::new());
+    }
+    let vs = crate::variants::load_file(&cfg.variants_file)?;
+    vs.release_branches(r).map(<[String]>::to_vec).ok_or_else(|| {
+        format!(
+            "{} has no [release {r}] section: it does not say which PRs a {r} ISO carries \
+             (an empty section builds the {r} tree as it is)",
+            cfg.variants_file.label()
+        )
+    })
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=sharukhan", "-c", "user.email=sharukhan@localhost"])
+        .args(args)
+        .output()
+        .map_err(|e| format!("running git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn rev(dir: &Path, r: &str) -> Result<String, String> {
+    git(dir, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).map(|s| s.trim().to_string())
+}
+
+/// The fork's ref of a branch in the release tree.
+fn fork_ref(b: &str) -> String {
+    format!("refs/remotes/fork/{b}")
+}
+
+/// Refuse a request this path cannot serve, before anything is touched.
+pub fn check_request(cfg: &Config, req: &IsoRequest, r: &str) -> Result<(), String> {
+    if let Some(why) = unsupported(r) {
+        return Err(why);
+    }
+    if req.canister != "prebuilt" {
+        return Err(format!(
+            "release {r}: canister={} has no path here; a {r} ISO links the canister its \
+             tree's kernel spec names (prebuilt)",
+            req.canister
+        ));
+    }
+    if req.kernel.is_some() || req.systemd.is_some() || req.subrelease.is_some() || !req.hyperv.is_empty() || req.compose_only {
+        return Err(format!(
+            "release {r}: kernel and systemd profiles, pinned subreleases, Hyper-V variants and \
+             --compose-only are 5.0 axes; none applies to a {r} ISO"
+        ));
+    }
+    if cfg.kernel.is_some() || cfg.systemd.is_some() {
+        return Err(format!("release {r}: a kernel or systemd profile is configured; it does not apply to {r}"));
+    }
+    req.img()?;
+    Ok(())
+}
+
+/// The tree must build itself: a build.py of its own and no common branch.
+/// The 5.0 tree has neither, and building it here would produce media this
+/// path does not understand.
+fn check_tree(tree: &Path, r: &str) -> Result<serde_json::Value, String> {
+    if !tree.join("build.py").is_file() {
+        return Err(format!("{}: no build.py - release {r} does not build from its own tree", tree.display()));
+    }
+    let p = tree.join("build-config.json");
+    let cfg: serde_json::Value = serde_json::from_str(&fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    if cfg.get("common-branch-path").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+        return Err(format!("{}: names a common-branch-path; release {r} is not self-contained", p.display()));
+    }
+    let v = cfg["photon-build-param"]["photon-release-version"].as_str().unwrap_or("");
+    if v != r {
+        return Err(format!("{}: photon-release-version is {v:?}, not {r}", p.display()));
+    }
+    Ok(cfg)
+}
+
+/// Clone the tree on first use; fetch the fork's base and PR branches.
+fn ensure_tree(cfg: &Config, r: &str, branches: &[String], fetch: bool, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    let t = tree(cfg, r);
+    if !t.join(".git").exists() {
+        if let Some(p) = t.parent() {
+            fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        log(&format!("cloning {} -> {}", cfg.gate_repo.display(), t.display()));
+        let ok = Command::new("git")
+            .args(["clone", "--quiet", "--no-checkout"])
+            .arg(&cfg.gate_repo)
+            .arg(&t)
+            .status()
+            .map_err(|e| format!("git clone: {e}"))?;
+        if !ok.success() {
+            return Err(format!("cloning {} failed", cfg.gate_repo.display()));
+        }
+    }
+    let url = fork_url(cfg);
+    match git(&t, &["remote", "get-url", "fork"]) {
+        Ok(u) if u.trim() == url => {}
+        Ok(_) => {
+            git(&t, &["remote", "set-url", "fork", &url])?;
+        }
+        Err(_) => {
+            git(&t, &["remote", "add", "fork", &url])?;
+        }
+    }
+    if fetch {
+        // one ref per fetch: a fetch naming many refs has failed against
+        // GitHub (build::assemble_variant_patches), and one at a time names
+        // the ref that could not be fetched
+        for b in std::iter::once(r.to_string()).chain(branches.iter().cloned()) {
+            git(&t, &["fetch", "-q", "fork", &format!("+refs/heads/{b}:{}", fork_ref(&b))])
+                .map_err(|e| format!("fetching {b} from {url}: {e}"))?;
+        }
+    }
+    Ok(t)
+}
+
+/// The inputs a build of this request records, from the tree's refs as they
+/// are (the build fetches first). Everything that decides the media: the
+/// base, each PR branch, the image type, the builder, the repositories the
+/// stage is seeded from.
+pub fn inputs(cfg: &Config, req: &IsoRequest, r: &str, t: &Path, branches: &[String]) -> Result<String, String> {
+    let mut out = format!("release {r}\nrelease-base {}\n", rev(t, &fork_ref(r))?);
+    for b in branches {
+        out.push_str(&format!("pr {b} {}\n", rev(t, &fork_ref(b))?));
+    }
+    out.push_str(&format!("img {}\ncanister {}\n", req.img()?, req.canister));
+    match crate::builder::mode()? {
+        crate::builder::Mode::Container => out.push_str(&format!("builder {}\n", crate::builder::current_image()?.0)),
+        crate::builder::Mode::Host => out.push_str("builder host\n"),
+    }
+    out.push_str(&format!("published {}\n", repos(r, std::env::consts::ARCH)?.join(" ")));
+    if cfg.baseline.is_some() {
+        out.push_str("baseline the release tree without any PR\n");
+    }
+    Ok(out)
+}
+
+/// The published repositories for release `r` on `arch`.
+pub fn repos(r: &str, arch: &str) -> Result<Vec<String>, String> {
+    let tmpl = std::env::var("MC_PUBLISHED_REPOS").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| PUBLISHED_REPOS.to_string());
+    let v: Vec<String> = tmpl
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace("{r}", r).replace("{arch}", arch))
+        .collect();
+    if v.is_empty() {
+        return Err("MC_PUBLISHED_REPOS names no repository".into());
+    }
+    for u in &v {
+        if !u.starts_with("https://") || u.contains(char::is_whitespace) || u.contains('{') {
+            return Err(format!("published repository {u:?}: an https URL with {{r}}/{{arch}} substituted is required"));
+        }
+    }
+    Ok(v)
+}
+
+/// The cache decision: present AND built from the inputs a build would use
+/// now. Reads the refs as they are; `resolve` fetches before deciding.
+pub fn plan(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool) -> Result<Plan, String> {
+    let r = other_release(cfg, req).ok_or("not another release's request")?;
+    check_request(cfg, req, r)?;
+    let iso = req.dir(cfg).join("photon.iso");
+    let mut stale = None;
+    if !force && iso.exists() {
+        let dir = iso.parent().unwrap_or(Path::new("/"));
+        let t = tree(cfg, r);
+        let now = branches(cfg, r).and_then(|b| inputs(cfg, req, r, &t, &b));
+        match (fs::read_to_string(dir.join(INPUTS_FILE)), now) {
+            (Ok(rec), Ok(now)) => match crate::build::inputs_diff_pub(&rec, &now) {
+                None => match crate::cachecheck::iso_matches_record(dir) {
+                    Ok(()) => return Ok(Plan::Cached(iso)),
+                    Err(e) => stale = Some(e),
+                },
+                Some(why) => stale = Some(why),
+            },
+            (Err(_), _) => stale = Some(format!("it has no {INPUTS_FILE}, so what it was built from is unknown")),
+            (_, Err(e)) => stale = Some(format!("the current inputs cannot be determined ({e})")),
+        }
+    }
+    if let (Some(why), false) = (&stale, allow_build) {
+        return Err(format!("the cached {r} ISO at {} is stale: {why}. Rebuild it with --allow-build.", iso.display()));
+    }
+    if !allow_build {
+        return Err(format!(
+            "no {r} ISO at {} and building is off by default (a {r} build takes hours). \
+             Run with --allow-build when you mean it.",
+            iso.display()
+        ));
+    }
+    Ok(Plan::Build(iso))
+}
+
+/// The commits of `branch` not yet on HEAD, oldest first, each once: a
+/// stacked branch repeats its parent's commits, and `--cherry-pick` drops a
+/// commit whose patch HEAD already carries.
+fn commits_to_pick(t: &Path, base: &str, branch: &str) -> Result<Vec<String>, String> {
+    let range = format!("HEAD...{branch}");
+    let not_base = format!("^{base}");
+    let out = git(t, &["rev-list", "--reverse", "--right-only", "--cherry-pick", "--no-merges", &range, &not_base])?;
+    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// Check out the base and cherry-pick every PR branch onto it. The working
+/// tree is reset to the base first (the stage, untracked, stays).
+fn assemble(t: &Path, r: &str, branches: &[String], log: &mut dyn FnMut(&str)) -> Result<String, String> {
+    let base = fork_ref(r);
+    git(t, &["checkout", "-q", "-f", "-B", &format!("sharukhan-rel{r}"), &base])?;
+    git(t, &["clean", "-fdq", "-e", "/stage"])?;
+    for b in branches {
+        let picks = commits_to_pick(t, &base, &fork_ref(b))?;
+        if picks.is_empty() {
+            return Err(format!("{b} adds nothing to {r}: a listed PR branch with no commits of its own is stale"));
+        }
+        for c in &picks {
+            if let Err(e) = git(t, &["cherry-pick", "-x", c]) {
+                let _ = git(t, &["cherry-pick", "--abort"]);
+                return Err(format!("CONFLICT applying {b} ({c}) onto {r}: {e}"));
+            }
+        }
+        log(&format!("  {b}: {} commit(s) applied", picks.len()));
+    }
+    rev(t, "HEAD")
+}
+
+/// The spec files the PRs change, relative to the tree.
+fn changed_specs(t: &Path, r: &str) -> Result<Vec<String>, String> {
+    let out = git(t, &["diff", "--name-only", &fork_ref(r), "HEAD", "--", "SPECS"])?;
+    Ok(out.lines().map(str::trim).filter(|l| l.ends_with(".spec")).filter(|l| t.join(l).is_file()).map(str::to_string).collect())
+}
+
+/// `name version-release` (release without the dist tag) of every binary
+/// package a spec builds, by rpmspec in the builder (a reader: no network,
+/// read-only).
+fn spec_packages(t: &Path, spec: &str, dist: &str, arch: &str, log: &mut dyn FnMut(&str)) -> Result<Vec<(String, String)>, String> {
+    let args: Vec<std::ffi::OsString> = [
+        "-q",
+        "--qf",
+        "%{NAME} %{VERSION} %{RELEASE}\\n",
+        "--define",
+        &format!("dist {dist}"),
+        "--define",
+        "with_check 0",
+        "--target",
+        arch,
+        spec,
+    ]
+    .iter()
+    .map(Into::into)
+    .collect();
+    let out = crate::builder::tool_command("rpmspec", t, &args, log)?.output().map_err(|e| format!("rpmspec {spec}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("rpmspec {spec}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    parse_spec_packages(&String::from_utf8_lossy(&out.stdout), dist)
+        .ok_or_else(|| format!("rpmspec {spec}: no package lines in its output"))
+}
+
+/// rpmspec's `NAME VERSION RELEASE` lines, the dist tag cut off the release.
+pub fn parse_spec_packages(text: &str, dist: &str) -> Option<Vec<(String, String)>> {
+    let v: Vec<(String, String)> = text
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let (n, ver, rel) = (it.next()?, it.next()?, it.next()?);
+            let rel = rel.strip_suffix(dist).unwrap_or(rel);
+            Some((n.to_string(), format!("{ver}-{rel}")))
+        })
+        .collect();
+    (!v.is_empty()).then_some(v)
+}
+
+/// Every RPM under `rpms` (relative paths), sorted.
+fn stage_rpms(rpms: &Path) -> Vec<String> {
+    let mut v: Vec<String> = crate::build::find_files_rec(rpms, "", ".rpm")
+        .into_iter()
+        .filter_map(|p| p.strip_prefix(rpms).ok().map(|q| q.to_string_lossy().to_string()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Whether an RPM file belongs to one of `names` (its debuginfo included),
+/// at any version.
+pub fn rpm_of(file: &str, names: &BTreeSet<String>) -> bool {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    match crate::buildexec::parse_rpm_name(base) {
+        Some((n, _, _)) => {
+            names.contains(&n)
+                || n.strip_suffix("-debuginfo").is_some_and(|s| names.contains(s))
+                || n.strip_suffix("-debugsource").is_some_and(|s| names.contains(s))
+        }
+        None => false,
+    }
+}
+
+/// The files of `present` a run must remove: everything the manifest does
+/// not list (a local build of an earlier run), and every RPM of a changed
+/// spec. Without a manifest nothing in the stage is known to be published.
+pub fn to_remove(present: &[String], manifest: Option<&BTreeSet<String>>, changed: &BTreeSet<String>) -> Vec<String> {
+    present
+        .iter()
+        .filter(|f| manifest.map(|m| !m.contains(*f)).unwrap_or(true) || rpm_of(f, changed))
+        .cloned()
+        .collect()
+}
+
+fn remove_all(rpms: &Path, files: &[String]) -> Result<(), String> {
+    for f in files {
+        let p = rpms.join(f);
+        fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
+fn read_manifest(rpms: &Path) -> Option<BTreeSet<String>> {
+    fs::read_to_string(rpms.join(MANIFEST)).ok().map(|t| t.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
+}
+
+/// The newest ISO under the stage written after `since`, not `photon.iso`.
+fn produced_iso(stage: &Path, since: std::time::SystemTime) -> Option<PathBuf> {
+    crate::build::find_files_rec(stage, "", ".iso")
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n != "photon.iso"))
+        .filter(|p| fs::metadata(p).and_then(|m| m.modified()).map(|m| m >= since).unwrap_or(false))
+        .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// The installer the tree's own spec builds, `photon-os-installer-<v>-<r>`.
+fn expected_installer(t: &Path, dist: &str, arch: &str, log: &mut dyn FnMut(&str)) -> Result<String, String> {
+    let spec = "SPECS/photon-os-installer/photon-os-installer.spec";
+    let pk = spec_packages(t, spec, dist, arch, log)?;
+    pk.iter()
+        .find(|(n, _)| n == "photon-os-installer")
+        .map(|(n, vr)| format!("{n}-{vr}"))
+        .ok_or_else(|| format!("{spec} builds no photon-os-installer package"))
+}
+
+/// The media carry each changed spec's packages at the spec's own
+/// version-release, wherever the image carries them at all.
+pub fn media_mismatches(on_iso: &[crate::isocontent::IsoRpm], want: &[(String, String)]) -> (Vec<String>, Vec<String>) {
+    let (mut bad, mut absent) = (Vec::new(), Vec::new());
+    for (n, vr) in want {
+        let hits: Vec<_> = on_iso.iter().filter(|x| &x.name == n).collect();
+        if hits.is_empty() {
+            absent.push(n.clone());
+        }
+        for h in hits {
+            let got = format!("{}-{}", h.version, h.release);
+            if &got != vr {
+                bad.push(format!("{n}: media {got}, the PR's spec {vr}"));
+            }
+        }
+    }
+    (bad, absent)
+}
+
+/// The installer line the runner's media gate reads: what this build
+/// expected, recorded beside the ISO.
+pub fn recorded_installer(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(INPUTS_FILE))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("# installer ").map(|s| s.trim().to_string()))
+}
+
+/// The image tags build.py imports the release's rootfs as: sharukhan's own,
+/// per release and architecture.
+pub fn isolated_image_tags(r: &str, arch: &str) -> [(&'static str, String); 2] {
+    [
+        ("photon-docker-image", format!("sharukhan/photon-rootfs:{r}-{arch}")),
+        ("ph-builder-tag", format!("sharukhan/photon-rootfs-builder:{r}-{arch}")),
+    ]
+}
+
+/// The media gate of another release's ISO: the installer on the media is
+/// the one its build expected from the tree's spec, as recorded.
+pub fn gate(iso: &Path) -> Result<crate::media::Gate, String> {
+    let dir = iso.parent().ok_or("an ISO path without a directory")?;
+    let expected = recorded_installer(dir)
+        .ok_or_else(|| format!("{}: no recorded installer; the ISO was not built by this path", dir.join(INPUTS_FILE).display()))?;
+    let actual = crate::media::installer_on_media(iso)?;
+    Ok(crate::media::Gate { ok: actual.starts_with(&expected), expected, actual })
+}
+
+/// Run build.py of the tree in the builder under [`DRIVER`], its output
+/// appended to `log_file`.
+struct Caches {
+    driver: PathBuf,
+    rpms: PathBuf,
+    sources: PathBuf,
+}
+
+fn build_py(t: &Path, caches: &Caches, cfg_file: &str, target: &str, extra: &[&str], log_file: &Path, log: &mut dyn FnMut(&str)) -> Result<i32, String> {
+    let (d, rp, sp, tt) = (
+        caches.driver.to_string_lossy().to_string(),
+        caches.rpms.to_string_lossy().to_string(),
+        caches.sources.to_string_lossy().to_string(),
+        t.to_string_lossy().to_string(),
+    );
+    let mut args = vec![d.as_str(), tt.as_str(), rp.as_str(), sp.as_str(), "-c", cfg_file, "-t", target];
+    args.extend_from_slice(extra);
+    let mut cmd = crate::builder::build_command(t, "python3", &args, log)?;
+    let st = crate::tslog::run_to_log(&mut cmd, log_file).map_err(|e| format!("running build.py -t {target}: {e}"))?;
+    Ok(st.code().unwrap_or(-1))
+}
+
+const ATTEMPTS: u32 = 3;
+
+pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    let r = other_release(cfg, req).ok_or("not another release's request")?.to_string();
+    let r = r.as_str();
+    check_request(cfg, req, r)?;
+    let br = branches(cfg, r)?;
+    let t = ensure_tree(cfg, r, &br, true, log)?;
+    // the decision after the fetch: the record must name what is built
+    let iso_link = match plan(cfg, req, force, allow_build)? {
+        Plan::Cached(iso) => {
+            log(&format!("cache hit: {} -> {}", req.key(), iso.display()));
+            return Ok(iso);
+        }
+        Plan::Build(iso) => iso,
+    };
+    crate::disk::build_floor(&cfg.work, &format!("the {r} build of {}", req.key()))?;
+    let mut rec = inputs(cfg, req, r, &t, &br)?;
+    let dest = req.dir(cfg);
+    log(&format!("release {r}: tree {} on fork/{r} with {} PR branch(es)", t.display(), br.len()));
+    let head = assemble(&t, r, &br, log)?;
+    let bc = check_tree(&t, r)?;
+    let dist = bc["photon-build-param"]["photon-dist-tag"].as_str().ok_or("build-config.json has no photon-dist-tag")?.to_string();
+    let arch = std::env::consts::ARCH;
+
+    // what the PRs change, by package name, with the version-release each must have
+    let specs = changed_specs(&t, r)?;
+    let mut want: Vec<(String, String)> = Vec::new();
+    for s in &specs {
+        want.extend(spec_packages(&t, s, &dist, arch, log)?);
+    }
+    let changed: BTreeSet<String> = want.iter().map(|(n, _)| n.clone()).collect();
+    log(&format!("  {} changed spec(s), {} package(s) to build from the PRs", specs.len(), changed.len()));
+    let installer = expected_installer(&t, &dist, arch, log)?;
+
+    let stage = t.join("stage");
+    let rpms = stage.join("RPMS");
+    fs::create_dir_all(&rpms).map_err(|e| format!("{}: {e}", rpms.display()))?;
+    let manifest = read_manifest(&rpms);
+    let gone = to_remove(&stage_rpms(&rpms), manifest.as_ref(), &changed);
+    remove_all(&rpms, &gone)?;
+    log(&format!(
+        "  stage: removed {} RPM(s) that are not published or belong to a changed spec{}",
+        gone.len(),
+        if manifest.is_none() { " (no manifest yet: nothing in the stage was known to be published)" } else { "" }
+    ));
+
+    // the configuration build.py runs with: the tree's own, at this host's thread count
+    let mut bcfg = bc.clone();
+    bcfg["photon-build-param"]["threads"] = serde_json::json!(crate::buildexec::build_threads());
+    // build.py imports the release's rootfs under these two tags and removes
+    // whatever image holds them first when its origin differs
+    // (tools/scripts/ph4-docker-img-import.sh): tags of sharukhan's own, per
+    // architecture, so no image of anyone else's is ever removed
+    for (k, v) in isolated_image_tags(r, arch) {
+        bcfg["photon-build-param"][k] = serde_json::json!(v);
+    }
+    let cfg_file = "build-config.sharukhan.json";
+    fs::write(t.join(cfg_file), serde_json::to_string_pretty(&bcfg).map_err(|e| e.to_string())? + "\n")
+        .map_err(|e| format!("{cfg_file}: {e}"))?;
+
+    let caches = Caches {
+        driver: root(cfg, r).join("sharukhan-build-driver.py"),
+        rpms: rpm_cache(cfg, r, arch),
+        sources: source_cache(cfg),
+    };
+    for d in [&caches.rpms, &caches.sources] {
+        fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    fs::write(&caches.driver, DRIVER).map_err(|e| format!("{}: {e}", caches.driver.display()))?;
+    fs::create_dir_all(&cfg.build_log_dir).map_err(|e| format!("{}: {e}", cfg.build_log_dir.display()))?;
+    let build_log = cfg.build_log_dir.join(format!("{}-{}.log", req.key(), crate::job::stamp()));
+    log(&format!("  build.py output -> {}", build_log.display()));
+    for url in repos(r, arch)? {
+        log(&format!("  seeding the stage from {url}"));
+        let rc = build_py(&t, &caches, cfg_file, "pull-stage-rpms", &[&url], &build_log, log)?;
+        if rc != 0 {
+            return Err(format!("build.py -t pull-stage-rpms {url} exited {rc} (see {})", build_log.display()));
+        }
+    }
+    let seeded_changed: Vec<String> = stage_rpms(&rpms).into_iter().filter(|f| rpm_of(f, &changed)).collect();
+    if !seeded_changed.is_empty() {
+        log(&format!("  a repository publishes {} RPM(s) of a changed spec; removed, the PRs' own are built", seeded_changed.len()));
+        remove_all(&rpms, &seeded_changed)?;
+    }
+    let published = stage_rpms(&rpms);
+    fs::write(rpms.join(MANIFEST), published.join("\n") + "\n").map_err(|e| format!("{MANIFEST}: {e}"))?;
+    log(&format!("  stage: {} published RPM(s)", published.len()));
+
+    let target = req.img()?;
+    let mut produced = None;
+    for attempt in 1..=ATTEMPTS {
+        let t0 = std::time::SystemTime::now();
+        log(&format!("  attempt {attempt}/{ATTEMPTS}: build.py -t {target}"));
+        let rc = build_py(&t, &caches, cfg_file, target, &[], &build_log, log)?;
+        let secs = t0.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+        log(&format!("  attempt {attempt}: build.py exited {rc} after {}m{:02}s", secs / 60, secs % 60));
+        if rc == 0 {
+            produced = produced_iso(&stage, t0);
+            if produced.is_none() {
+                return Err(format!("build.py -t {target} succeeded but wrote no ISO under {}", stage.display()));
+            }
+            break;
+        }
+    }
+    let iso = produced.ok_or_else(|| format!("build.py -t {target} failed {ATTEMPTS} times (see {})", build_log.display()))?;
+    log(&format!("  built {}", iso.display()));
+
+    // the media must carry the PRs' packages and the tree's installer
+    let on_iso = crate::isocontent::iso_rpms(&iso)?;
+    let (bad, absent) = media_mismatches(&on_iso, &want);
+    if !bad.is_empty() {
+        return Err(format!("the ISO does not carry the PRs' packages: {}", bad.join("; ")));
+    }
+    if !absent.is_empty() {
+        log(&format!("  not on this image (by its package list): {}", absent.join(", ")));
+    }
+    let shipped = crate::media::installer_on_media(&iso)?;
+    if !shipped.starts_with(&installer) {
+        return Err(format!("the ISO carries {shipped}, the tree's spec builds {installer}"));
+    }
+    log(&format!("  media: {} PR package(s) at the PRs' version-release, installer {shipped}", want.len() - absent.len()));
+
+    // deliver like every other ISO (cache directory, photon.iso, sha256, the store)
+    let spec = crate::buildmode::BuildSpec::from_args(
+        &root(cfg, r).to_string_lossy(),
+        "",
+        r,
+        &dest.to_string_lossy(),
+        target,
+        "prebuilt",
+        None,
+    )?;
+    let delivered = crate::buildexec::deliver_existing(&spec, Some(&iso), log)?;
+    let _ = fs::remove_file(&iso);
+    rec.push_str(&format!("# build-head {head}\n# installer {installer}\n"));
+    fs::write(dest.join(INPUTS_FILE), &rec).map_err(|e| format!("{}: {e}", dest.join(INPUTS_FILE).display()))?;
+    log(&format!("  delivered {}", delivered.display()));
+    Ok(iso_link)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_self_contained_releases_have_a_path() {
+        assert!(unsupported("4.0").is_none());
+        let e = unsupported("6.0").unwrap();
+        assert!(e.contains("6.0") && e.contains("4.0"), "{e}");
+    }
+
+    /// The driver against a stand-in build.py: a stage file comes from the
+    /// cache (no second download), a missing one is fetched into the cache
+    /// and linked, and a path outside the stage goes to the downloader as is.
+    #[test]
+    fn the_driver_routes_stage_downloads_through_the_shared_caches() {
+        if Command::new("python3").arg("-c").arg("pass").status().map(|s| !s.success()).unwrap_or(true) {
+            eprintln!("no python3 on this host; skipped");
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("relbuild-driver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (tree, rc, sc) = (d.join("tree"), d.join("rpmcache"), d.join("srccache"));
+        fs::create_dir_all(tree.join("stage/RPMS/x86_64")).unwrap();
+        fs::create_dir_all(rc.join("x86_64")).unwrap();
+        fs::create_dir_all(&sc).unwrap();
+        fs::write(rc.join("x86_64/cached-1-1.ph4.x86_64.rpm"), "from-cache").unwrap();
+        // the stand-in: downloads write the URL into the file and are counted
+        fs::write(
+            tree.join("build.py"),
+            r#"
+import os, sys, types
+calls = []
+def downloadFile(url, dst):
+    calls.append(url)
+    open(dst, "w").write(url)
+    return dst
+downloader = types.SimpleNamespace(downloadFile=downloadFile)
+def main():
+    s = os.path.join(os.getcwd(), "stage")
+    for f in ["RPMS/x86_64/cached-1-1.ph4.x86_64.rpm", "RPMS/x86_64/new-1-1.ph4.x86_64.rpm", "SOURCES/a-1.tar.gz"]:
+        downloader.downloadFile("https://repo/" + f, os.path.join(s, f))
+    downloader.downloadFile("https://elsewhere/x", os.path.join(os.getcwd(), "other"))
+    open(os.path.join(os.getcwd(), "calls"), "w").write("\n".join(calls) + "\n" + " ".join(sys.argv))
+    sys.exit(0)
+"#,
+        )
+        .unwrap();
+        let drv = d.join("driver.py");
+        fs::write(&drv, DRIVER).unwrap();
+        let st = Command::new("python3").arg(&drv).arg(&tree).arg(&rc).arg(&sc).args(["-c", "cfg.json", "-t", "minimal-iso"]).status().unwrap();
+        assert!(st.success());
+        let calls = fs::read_to_string(tree.join("calls")).unwrap();
+        assert!(!calls.contains("cached-1-1"), "a cached file is not downloaded again: {calls}");
+        assert!(calls.contains("new-1-1") && calls.contains("a-1.tar.gz") && calls.contains("elsewhere/x"), "{calls}");
+        assert!(calls.ends_with("build.py -c cfg.json -t minimal-iso"), "{calls}");
+        assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/cached-1-1.ph4.x86_64.rpm")).unwrap(), "from-cache");
+        assert!(rc.join("x86_64/new-1-1.ph4.x86_64.rpm").is_file(), "fetched into the cache");
+        assert!(sc.join("a-1.tar.gz").is_file());
+        assert!(tree.join("stage/SOURCES/a-1.tar.gz").is_file());
+        assert!(!rc.join("other").exists() && tree.join("other").is_file());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn build_py_imports_its_rootfs_under_tags_of_sharukhans_own() {
+        let t = isolated_image_tags("4.0", "aarch64");
+        assert_eq!(t[0].0, "photon-docker-image");
+        assert!(t.iter().all(|(_, v)| v.starts_with("sharukhan/") && v.ends_with("4.0-aarch64")));
+        assert_ne!(t[0].1, isolated_image_tags("4.0", "x86_64")[0].1);
+    }
+
+    #[test]
+    fn a_variant_whose_kickstart_key_the_installer_lacks_is_named() {
+        let e = variant_unsupported("4.0", "fips").unwrap();
+        assert!(e.contains("security") && e.contains("2.7"), "{e}");
+        assert!(variant_unsupported("4.0", "none").is_none());
+        assert!(variant_unsupported("5.0", "fips").is_none());
+    }
+
+    #[test]
+    fn a_changed_specs_rpms_are_matched_by_name_at_any_version_debuginfo_included() {
+        let c = names(&["linux", "linux-devel"]);
+        assert!(rpm_of("x86_64/linux-5.10.240-2.ph4.x86_64.rpm", &c));
+        assert!(rpm_of("x86_64/linux-5.10.1-1.ph4.x86_64.rpm", &c), "any version");
+        assert!(rpm_of("x86_64/linux-debuginfo-5.10.240-2.ph4.x86_64.rpm", &c));
+        assert!(rpm_of("x86_64/linux-devel-5.10.240-2.ph4.x86_64.rpm", &c));
+        assert!(!rpm_of("x86_64/linux-esx-5.10.240-2.ph4.x86_64.rpm", &c), "another spec's package");
+        assert!(!rpm_of("noarch/linux-firmware-20240101-1.ph4.noarch.rpm", &c));
+        assert!(!rpm_of("not-an-rpm", &c));
+    }
+
+    /// The stage keeps only what the last seeding published, minus anything
+    /// of a changed spec; without a manifest nothing is known to be published.
+    #[test]
+    fn the_stage_keeps_only_published_rpms_that_no_pr_changes() {
+        let present = vec![
+            "x86_64/bash-5.1-1.ph4.x86_64.rpm".to_string(),
+            "x86_64/linux-5.10.240-1.ph4.x86_64.rpm".to_string(),
+            "x86_64/linux-5.10.240-2.ph4.x86_64.rpm".to_string(),
+            "x86_64/zlib-1.3-1.ph4.x86_64.rpm".to_string(),
+        ];
+        let manifest = names(&["x86_64/bash-5.1-1.ph4.x86_64.rpm", "x86_64/linux-5.10.240-1.ph4.x86_64.rpm"]);
+        let gone = to_remove(&present, Some(&manifest), &names(&["linux"]));
+        assert_eq!(
+            gone,
+            vec![
+                "x86_64/linux-5.10.240-1.ph4.x86_64.rpm".to_string(),
+                "x86_64/linux-5.10.240-2.ph4.x86_64.rpm".to_string(),
+                "x86_64/zlib-1.3-1.ph4.x86_64.rpm".to_string(),
+            ],
+            "published but changed, a local build, and an unlisted file go; published bash stays"
+        );
+        assert_eq!(to_remove(&present, None, &BTreeSet::new()).len(), present.len());
+        assert!(to_remove(&present, Some(&names(&present.iter().map(String::as_str).collect::<Vec<_>>())), &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn rpmspec_lines_lose_the_dist_tag() {
+        let v = parse_spec_packages("linux 5.10.240 2.ph4\nlinux-devel 5.10.240 2.ph4\n", ".ph4").unwrap();
+        assert_eq!(v, vec![("linux".into(), "5.10.240-2".into()), ("linux-devel".into(), "5.10.240-2".into())]);
+        assert!(parse_spec_packages("", ".ph4").is_none());
+    }
+
+    #[test]
+    fn the_media_must_carry_each_pr_package_at_its_specs_version_release() {
+        let rpm = |n: &str, v: &str, r: &str| crate::isocontent::IsoRpm {
+            arch: "x86_64".into(),
+            file: format!("{n}-{v}-{r}.ph4.x86_64.rpm"),
+            name: n.into(),
+            version: v.into(),
+            release: r.into(),
+        };
+        let iso = vec![rpm("linux", "5.10.240", "2"), rpm("bash", "5.1", "1")];
+        let want = vec![("linux".to_string(), "5.10.240-2".to_string()), ("linux-devel".to_string(), "5.10.240-2".to_string())];
+        let (bad, absent) = media_mismatches(&iso, &want);
+        assert!(bad.is_empty());
+        assert_eq!(absent, vec!["linux-devel".to_string()]);
+        let stale = vec![rpm("linux", "5.10.240", "1")];
+        let (bad, _) = media_mismatches(&stale, &want[..1]);
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("media 5.10.240-1") && bad[0].contains("5.10.240-2"), "{}", bad[0]);
+    }
+
+    #[test]
+    fn published_repositories_are_https_with_their_placeholders_filled() {
+        let v = repos("4.0", "x86_64").unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|u| u.starts_with("https://") && u.contains("4.0") && u.contains("x86_64") && !u.contains('{')));
+        assert!(v[0].ends_with("photon_release_4.0_x86_64") && v[1].ends_with("photon_updates_4.0_x86_64"));
+    }
+
+    /// The build roots are per release, and a baseline's apart.
+    #[test]
+    fn each_release_has_its_own_root_and_a_baseline_another() {
+        let mut cfg = Config::load();
+        let gate = root(&cfg, "4.0");
+        assert!(gate.ends_with("rel4.0-root"), "{}", gate.display());
+        assert_ne!(gate, cfg.build_root);
+        assert!(tree(&cfg, "4.0").ends_with("rel4.0-root/4.0"));
+        cfg.baseline = Some(PathBuf::from("/x"));
+        assert!(root(&cfg, "4.0").ends_with("baseline-rel4.0-root"));
+    }
+
+    fn req(canister: &str) -> IsoRequest {
+        IsoRequest {
+            iso_type: "minimal".into(),
+            poi: "2.7".into(),
+            canister: canister.into(),
+            kernel: None,
+            systemd: None,
+            compose_only: false,
+            hyperv: Vec::new(),
+            subrelease: None,
+            release: Some("4.0".into()),
+        }
+    }
+
+    #[test]
+    fn only_a_prebuilt_request_without_5_0_axes_is_served() {
+        let cfg = Config::load();
+        assert!(check_request(&cfg, &req("prebuilt"), "4.0").is_ok());
+        assert!(check_request(&cfg, &req("equivalent"), "4.0").unwrap_err().contains("canister=equivalent"));
+        let pinned = IsoRequest { subrelease: Some(91), ..req("prebuilt") };
+        assert!(check_request(&cfg, &pinned, "4.0").unwrap_err().contains("5.0 axes"));
+        assert!(check_request(&cfg, &req("prebuilt"), "6.0").unwrap_err().contains("no build path"));
+    }
+
+    /// A git fixture: base, a PR on it, and a PR stacked on that one. Each
+    /// commit is picked once, oldest first, and a conflict names its branch.
+    #[test]
+    fn pr_branches_are_cherry_picked_onto_the_base_each_commit_once() {
+        let d = std::env::temp_dir().join(format!("relbuild-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| git(&d, args).unwrap();
+        g(&["init", "-q", "-b", "4.0"]);
+        fs::write(d.join("a"), "1\n").unwrap();
+        g(&["add", "a"]);
+        g(&["commit", "-q", "-m", "base"]);
+        g(&["checkout", "-q", "-b", "p1"]);
+        fs::write(d.join("b"), "1\n").unwrap();
+        g(&["add", "b"]);
+        g(&["commit", "-q", "-m", "p1"]);
+        g(&["checkout", "-q", "-b", "p2"]);
+        fs::write(d.join("c"), "1\n").unwrap();
+        g(&["add", "c"]);
+        g(&["commit", "-q", "-m", "p2"]);
+        for b in ["4.0", "p1", "p2"] {
+            g(&["update-ref", &fork_ref(b), b]);
+        }
+        let mut lines = Vec::new();
+        let head = assemble(&d, "4.0", &["p1".to_string(), "p2".to_string()], &mut |l| lines.push(l.to_string())).unwrap();
+        assert_eq!(rev(&d, "HEAD").unwrap(), head);
+        let log = g(&["log", "--format=%s", "HEAD"]);
+        assert_eq!(log.lines().collect::<Vec<_>>(), vec!["p2", "p1", "base"], "p1 once although p2 carries it");
+        assert!(lines.iter().any(|l| l.contains("p1: 1 commit")) && lines.iter().any(|l| l.contains("p2: 1 commit")), "{lines:?}");
+        // a branch that conflicts with the base is refused by name
+        g(&["checkout", "-q", "-b", "bad", "4.0"]);
+        fs::write(d.join("a"), "2\n").unwrap();
+        g(&["commit", "-q", "-am", "bad"]);
+        g(&["checkout", "-q", "4.0"]);
+        fs::write(d.join("a"), "3\n").unwrap();
+        g(&["commit", "-q", "-am", "moved"]);
+        g(&["update-ref", &fork_ref("4.0"), "4.0"]);
+        g(&["update-ref", &fork_ref("bad"), "bad"]);
+        let e = assemble(&d, "4.0", &["bad".to_string()], &mut |_| {}).unwrap_err();
+        assert!(e.contains("CONFLICT applying bad"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_tree_that_needs_a_common_branch_is_not_self_contained() {
+        let d = std::env::temp_dir().join(format!("relbuild-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        assert!(check_tree(&d, "4.0").unwrap_err().contains("no build.py"));
+        fs::write(d.join("build.py"), "").unwrap();
+        fs::write(d.join("build-config.json"), r#"{"photon-build-param":{"photon-release-version":"4.0"},"common-branch-path":"../common"}"#).unwrap();
+        assert!(check_tree(&d, "4.0").unwrap_err().contains("common-branch-path"));
+        fs::write(d.join("build-config.json"), r#"{"photon-build-param":{"photon-release-version":"5.0"}}"#).unwrap();
+        assert!(check_tree(&d, "4.0").unwrap_err().contains("not 4.0"));
+        fs::write(d.join("build-config.json"), r#"{"photon-build-param":{"photon-release-version":"4.0","photon-dist-tag":".ph4"}}"#).unwrap();
+        assert!(check_tree(&d, "4.0").is_ok());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_installer_the_build_expected_is_read_back_from_its_record() {
+        let d = std::env::temp_dir().join(format!("relbuild-rec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(recorded_installer(&d), None);
+        fs::write(d.join(INPUTS_FILE), "release 4.0\n# installer photon-os-installer-2.7-4\n").unwrap();
+        assert_eq!(recorded_installer(&d).as_deref(), Some("photon-os-installer-2.7-4"));
+        let _ = fs::remove_dir_all(&d);
+    }
+}
