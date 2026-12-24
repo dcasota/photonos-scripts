@@ -46,6 +46,22 @@ pub struct Permutation {
     /// (`-` or `mainline`, the default) is the release tree's own; a number
     /// builds the ISO in that subrelease's own root (Config::for_subrelease).
     pub subrelease: Option<u32>,
+    /// BUILD-TIME axis: a Photon release other than the tree's own (`4.0`),
+    /// None (`-`) for the tree's own release. Its ISO comes from that
+    /// release's own tree, installer and canister, so it is cached apart
+    /// (`/rel<r>` in the ISO key).
+    pub release: Option<String>,
+}
+
+/// The release column: `-` is the tree's own release, else another Photon
+/// release. Only releases with a tree of their own are accepted: a typo must
+/// not quietly test the 5.0 ISO under a row that claims 4.0.
+pub fn parse_release(tok: &str) -> Result<Option<String>, String> {
+    match tok {
+        "-" => Ok(None),
+        "4.0" | "6.0" => Ok(Some(tok.to_string())),
+        other => Err(format!("unknown release '{other}' (- for the tree's own, or 4.0 | 6.0)")),
+    }
 }
 
 /// The firmware column: `efi`, `bios`, or absent/`-` for the default.
@@ -91,10 +107,22 @@ impl Permutation {
     /// The network code is byte-identical across the poi axis, so crossing the
     /// two would re-test the same file at the price of a second ISO.
     pub fn iso_key(&self) -> String {
-        match self.subrelease {
-            Some(n) => format!("{}/{}/{}/sr{n}", self.iso_type, self.poi, self.canister),
-            None => format!("{}/{}/{}", self.iso_type, self.poi, self.canister),
+        let mut k = format!("{}/{}/{}", self.iso_type, self.poi, self.canister);
+        if let Some(n) = self.subrelease {
+            k.push_str(&format!("/sr{n}"));
         }
+        if let Some(r) = &self.release {
+            k.push_str(&format!("/rel{r}"));
+        }
+        k
+    }
+
+    /// The row's verdict is about building its ISO, never about installing
+    /// it: an aarch64 row on a host whose VMware cannot run an aarch64 guest.
+    /// `plan` says "build-only"; such a row builds its media and checks what
+    /// the ISO carries once a build path for its architecture exists.
+    pub fn is_build_only(&self) -> bool {
+        self.arch() != std::env::consts::ARCH
     }
 
     /// The canister column carries the canister mode and any BUILD VARIANTS
@@ -185,17 +213,38 @@ impl Permutation {
     /// says about building.
     pub fn unrunnable_reason_with(&self, arm64_builder: bool) -> Option<String> {
         if self.arch() == "aarch64" && std::env::consts::ARCH != "aarch64" {
+            // Build-only, and not even that yet: an ISO build here is native
+            // (build.py and its tdnf sandboxes run as amd64 containers), and
+            // `remaster` only swaps a rebuilt kernel into a PUBLISHED aarch64
+            // ISO. A registered binfmt handler makes an emulated build
+            // possible in principle - hundreds of packages at ~13x - but no
+            // code path drives build.py in arm64 containers.
             let build = if arm64_builder {
-                "its ISO could be built here through the registered qemu-aarch64 binfmt \
-                 handler, slowly, but not installed or booted"
+                "the registered qemu-aarch64 binfmt handler could run an emulated build, \
+                 but sharukhan has no aarch64 ISO build path (builds are native; remaster \
+                 only swaps a kernel into a published ISO)"
             } else {
-                "and this host has no qemu-aarch64 binfmt handler to build its ISO either"
+                "this host has no qemu-aarch64 binfmt handler, and sharukhan has no \
+                 aarch64 ISO build path either"
             };
             return Some(format!(
-                "canister={} is an aarch64 row; VMware on this {} host cannot run an \
-                 aarch64 guest - {build}. It needs aarch64 hardware",
+                "build-only: canister={} is an aarch64 row; VMware on this {} host cannot run an \
+                 aarch64 guest, so its verdict is the ISO build alone - {build}. Installing it \
+                 needs aarch64 hardware",
                 self.canister,
                 std::env::consts::ARCH
+            ));
+        }
+        if let Some(r) = &self.release {
+            // The ISO of another release comes from that release's tree, with
+            // its own installer (4.0: photon-os-installer 2.7) and canister.
+            // The variant patches (`variant-patches`, variants.conf) are made
+            // from origin/5.0..<branch> and the build root holds the 5.0 tree,
+            // so a run here would build 5.0 media and call it 4.0.
+            return Some(format!(
+                "release={r}: its ISO needs a {r} build root and {r} variant patches; \
+                 `variant-patches` builds them from origin/5.0 only and variants.conf has \
+                 no {r} section, so this host cannot build {r} media yet"
             ));
         }
         self.net
@@ -261,6 +310,8 @@ pub fn parse(text: &str, source: &str) -> Result<Vec<Permutation>, String> {
                 .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
             subrelease: parse_subrelease(f.get(12).copied().unwrap_or("-"))
                 .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
+            release: parse_release(f.get(13).copied().unwrap_or("-"))
+                .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
         });
     }
     if out.is_empty() {
@@ -313,12 +364,69 @@ mod tests {
         }
     }
 
+    /// Which rows pin a subrelease, and to what: r01-r03 at 91, r04-r06 at 90
+    /// (6.1 kernel, prebuilt and equivalent canister), r07-r08 at 93, and the
+    /// aarch64 build-only rows a02-a07. 93 has no canister at all (vmware
+    /// 0be66cb82e left the FIPS canister sections out of the 7.3.9 spec), so
+    /// no row there may ask for one.
     #[test]
-    fn the_shipped_matrix_pins_its_r_rows_to_91_and_nothing_else() {
+    fn the_shipped_matrix_pins_its_subrelease_rows_and_93_asks_for_no_canister() {
         let m = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
-        let pinned: Vec<&str> = m.iter().filter(|p| p.subrelease.is_some()).map(|p| p.id.as_str()).collect();
-        assert_eq!(pinned, vec!["r01", "r02", "r03"]);
-        assert!(m.iter().filter(|p| p.subrelease.is_some()).all(|p| p.subrelease == Some(91)));
+        let at = |n: u32| -> Vec<&str> { m.iter().filter(|p| p.subrelease == Some(n)).map(|p| p.id.as_str()).collect() };
+        assert_eq!(at(91), vec!["r01", "r02", "r03", "a02", "a03"]);
+        assert_eq!(at(90), vec!["r04", "r05", "r06", "a04", "a05"]);
+        assert_eq!(at(93), vec!["r07", "r08", "a06", "a07"]);
+        assert!(m.iter().all(|p| matches!(p.subrelease, None | Some(90) | Some(91) | Some(93))));
+        for p in m.iter().filter(|p| p.subrelease == Some(93)) {
+            assert!(p.canister != "equivalent" && p.variant != "fips", "{}: no canister exists at 93", p.id);
+        }
+        // ids are unique: perm_index derives MAC, UUID and IP from them
+        let mut ids: Vec<&str> = m.iter().map(|p| p.id.as_str()).collect();
+        ids.sort();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "duplicate permutation id");
+    }
+
+    /// The release axis: `-` is the tree's own, 4.0 is another ISO with its
+    /// own cache key, a typo fails the load, and a 4.0 row is recorded and
+    /// skipped with the reason rather than built as 5.0 media.
+    #[test]
+    fn the_release_column_is_a_build_time_axis_and_another_release_is_unrunnable_until_built() {
+        let m = parse(
+            "x01 minimal 2.7 no ext4 ks none - pass prebuilt - - - 4.0\nx02 minimal 2.8 no ext4 ks none - pass prebuilt",
+            "t",
+        )
+        .unwrap();
+        assert_eq!(m[0].release.as_deref(), Some("4.0"));
+        assert_eq!(m[1].release, None);
+        assert_eq!(m[0].iso_key(), "minimal/2.7/prebuilt/rel4.0");
+        assert_eq!(m[1].iso_key(), "minimal/2.8/prebuilt");
+        let why = m[0].unrunnable_reason_with(false).expect("a 4.0 row has no build path yet");
+        assert!(why.contains("release=4.0") && why.contains("variant"), "{why}");
+        assert!(!m[0].is_build_only(), "4.0 x86_64 media would be installable once built");
+        for bad in ["4", "5.1", "four"] {
+            let e = parse(&format!("x01 minimal 2.7 no ext4 ks none - pass prebuilt - - - {bad}"), "t").unwrap_err();
+            assert!(e.contains("x01") && e.contains("release"), "{bad}: {e}");
+        }
+        let shipped = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let rel: Vec<&str> = shipped.iter().filter(|p| p.release.is_some()).map(|p| p.id.as_str()).collect();
+        assert_eq!(rel, vec!["v01", "v02", "v03", "a08", "a09"]);
+    }
+
+    /// Every aarch64 row is build-only on x86_64 and listed with a reason, so
+    /// `run --all` (the sync gate) records it instead of failing a refused build.
+    #[test]
+    fn the_shipped_aarch64_rows_are_build_only_and_never_reach_a_run_on_x86_64() {
+        if std::env::consts::ARCH != "x86_64" {
+            return;
+        }
+        let m = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let bo: Vec<&str> = m.iter().filter(|p| p.is_build_only()).map(|p| p.id.as_str()).collect();
+        assert_eq!(bo, vec!["c02", "a01", "a02", "a03", "a04", "a05", "a06", "a07", "a08", "a09"]);
+        for p in m.iter().filter(|p| p.is_build_only()) {
+            assert!(p.unrunnable_reason().is_some_and(|w| w.starts_with("build-only")), "{}", p.id);
+        }
     }
 
     fn row_with(canister: &str, net: &str) -> Permutation {
@@ -336,6 +444,7 @@ mod tests {
             net: NetSpec::from_str(net).unwrap(),
             firmware: "efi".into(),
             subrelease: None,
+            release: None,
         }
     }
 
@@ -537,8 +646,10 @@ mod tests {
         let without = r.unrunnable_reason_with(false).expect("unrunnable without a builder");
         for why in [&with, &without] {
             assert!(why.contains("cannot run an aarch64 guest") && why.contains("aarch64 hardware"), "{why}");
+            assert!(why.starts_with("build-only"), "{why}");
         }
-        assert!(with.contains("could be built here"), "{with}");
+        assert!(with.contains("could run an emulated build"), "{with}");
         assert!(without.contains("no qemu-aarch64 binfmt handler"), "{without}");
+        assert!(r.is_build_only());
     }
 }

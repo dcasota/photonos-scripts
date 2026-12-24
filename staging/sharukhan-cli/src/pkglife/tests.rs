@@ -1003,6 +1003,7 @@ fn world(tag: &str) -> World {
         net: crate::net::NetSpec::from_str(crate::net::DEFAULT).unwrap(),
         firmware: "efi".into(),
         subrelease: None,
+        release: None,
     };
     World { dir, cfg, perm }
 }

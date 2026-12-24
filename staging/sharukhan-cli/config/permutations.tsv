@@ -53,6 +53,21 @@
 #               photon_subrelease builds other content under the same NEVR. It
 #               is cached as <iso>-sr<n>, and each distinct pin is a full build.
 #               Rows using it need "-" in net and firmware.
+#   release     BUILD-TIME axis: - (the tree's own release, 5.0) | 4.0 | 6.0. Another
+#               release's ISO comes from that release's own tree, installer (4.0:
+#               photon-os-installer 2.7) and canister (4.0: the 5.10 fips-canister
+#               tarball), cached as <iso>-rel<r>. Until a build path for it exists
+#               (a build root of that release, variant patches made from its own
+#               origin/<r>), such a row is recorded and skipped with the reason,
+#               never built as 5.0 media under its name.
+#               Rows using it need "-" in net, firmware and subrelease.
+#
+# Build-only rows. A row whose architecture is not the host's (canister
+# fips0-aarch64) is BUILD-ONLY: VMware on an x86_64 host cannot run an aarch64
+# guest, so its verdict is the ISO build and a check of what the ISO carries,
+# never an install. `plan` lists them under "build-only" with what keeps this
+# host from building the ISO today.
+#
 #   doc         the verdict ISO-PERMUTATION-MATRIX.md records (pre-PR)
 #   expect      what mission control expects WITH all PRs applied
 #
@@ -65,7 +80,7 @@
 # ks_variant=stigpkgs does. This is a genuinely different code path, not a
 # duplicate of the UI row.
 #
-#id      iso_type  poi     stig  fs     mode  ks_variant  doc        expect  canister    net
+#id      iso_type  poi     stig  fs     mode  ks_variant  doc        expect  canister    net  firmware  subrelease  release
 p01      minimal   2.8     no    ext4   ui    -           works      pass   prebuilt
 p02      minimal   2.8     no    btrfs  ui    -           untested   pass   prebuilt
 p03      minimal   2.8     yes   ext4   ui    -           fails      pass   prebuilt
@@ -292,3 +307,50 @@ b02      minimal   latest  no    ext4   ks    none        fails      pass    pre
 r01      minimal   2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    91
 r02      full      2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    91
 r03      minimal   2.8     no    ext4   ks    fips        untested   pass    equivalent  -    -    91
+
+# ===========================================================================
+# Subreleases 90 and 93, x86_64. Appended (perm_index renumbers nothing above).
+#
+# 90: SPECS/90/* copies and SPECS/90/linux (6.1.196, build_if <= 90). The
+# prebuilt canister is the 6.1 one the spec names (fips_canister_version
+# 5.0.0-6.1.75-2); the embedded canister-equivalent patch carries a 6.1 part,
+# so r06 builds an equivalent canister for the 6.1 kernel - the same three
+# rows as r01-r03.
+#
+# 93: SPECS/93/linux (7.3.9, build_if >= 93; vmware 0be66cb82e "FIPS
+# canister/acvp/kat patches are intentionally left out, and will be applied
+# later" - its %{?fips} and canister_build sections are removed). There is no
+# canister at 93, prebuilt or equivalent, so there is no fips row: only the
+# plain minimal and full ISO. Note: SPECS/92/linux/linux.spec (6.12, build_if
+# >= 91) is ALSO active at 93, so the 93 tree carries two linux specs; the
+# build decides which one the ISO installs, and r08/r07 record it.
+# ===========================================================================
+r04      minimal   2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    90
+r05      full      2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    90
+r06      minimal   2.8     no    ext4   ks    fips        untested   pass    equivalent  -    -    90
+r07      minimal   2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    93
+r08      full      2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    93
+
+# ===========================================================================
+# Release 4.0, x86_64: minimal and full on its own installer (2.7), and the
+# FIPS row on its prebuilt 5.10 canister (4.0 has no canister-equivalent path).
+# Recorded and skipped with the reason until a 4.0 build path exists.
+# ===========================================================================
+v01      minimal   2.7     no    ext4   ks    none        untested   pass    prebuilt    -    -    -    4.0
+v02      full      2.7     no    ext4   ks    none        untested   pass    prebuilt    -    -    -    4.0
+v03      minimal   2.7     no    ext4   ks    fips        untested   pass    prebuilt    -    -    -    4.0
+
+# ===========================================================================
+# aarch64, BUILD-ONLY: one minimal and one full ISO per release/subrelease
+# (fips=0 is the aarch64 default, so canister fips0-aarch64). The full
+# mainline aarch64 ISO is c02's. No ks_variant: nothing is installed.
+# ===========================================================================
+a01      minimal   2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    -
+a02      minimal   2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    91
+a03      full      2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    91
+a04      minimal   2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    90
+a05      full      2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    90
+a06      minimal   2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    93
+a07      full      2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    93
+a08      minimal   2.7     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    -    4.0
+a09      full      2.7     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    -    4.0

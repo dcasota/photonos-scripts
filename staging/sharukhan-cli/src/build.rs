@@ -48,6 +48,11 @@ pub struct IsoRequest {
     /// A photon-subrelease other than the tree's own (a matrix row's
     /// `subrelease` column): built in its own root, cached as `-sr<n>`.
     pub subrelease: Option<u32>,
+    /// A Photon release other than the tree's own (a matrix row's `release`
+    /// column): cached as `-rel<r>`. No build path serves it yet, so
+    /// `subrelease_cfg` refuses it with the reason instead of building the
+    /// tree's own release under its name.
+    pub release: Option<String>,
 }
 
 impl IsoRequest {
@@ -63,6 +68,7 @@ impl IsoRequest {
             compose_only: false,
             hyperv: Vec::new(),
             subrelease: p.subrelease,
+            release: p.release.clone(),
         }
     }
 
@@ -87,8 +93,12 @@ impl IsoRequest {
             Some(s) => format!("{base}-s{s}"),
             None => base,
         };
-        match self.subrelease {
+        let base = match self.subrelease {
             Some(n) => format!("{base}-sr{n}"),
+            None => base,
+        };
+        match &self.release {
+            Some(r) => format!("{base}-rel{r}"),
             None => base,
         }
     }
@@ -109,7 +119,12 @@ impl IsoRequest {
         // the subrelease is part of the directory NAME, not a subdirectory:
         // the ISO store names a stored ISO by its directory's last component,
         // and the same commit's mainline ISO has the same file name
-        let s = format!("{}{}", self.hyperv_suffix(), self.subrelease.map(|n| format!("-sr{n}")).unwrap_or_default());
+        let s = format!(
+            "{}{}{}",
+            self.hyperv_suffix(),
+            self.subrelease.map(|n| format!("-sr{n}")).unwrap_or_default(),
+            self.release.as_deref().map(|r| format!("-rel{r}")).unwrap_or_default()
+        );
         if s.is_empty() {
             return d;
         }
@@ -435,6 +450,18 @@ pub const INPUTS_FILE: &str = "inputs.txt";
 /// build in their own trees, and a pinned subrelease of them is a combination
 /// nothing tests.
 pub fn subrelease_cfg(cfg: &Config, req: &IsoRequest) -> Result<Config, String> {
+    // Another release's ISO comes from that release's tree, installer and
+    // canister. The build root holds the configured release, and the variant
+    // patches are made from origin/<release>..<branch> of it, so building
+    // here would produce this release's media under the other one's name.
+    if let Some(r) = req.release.as_deref().filter(|r| *r != cfg.release) {
+        return Err(format!(
+            "release {r}: no build path for another release's ISO here - the build root holds \
+             the {0} tree and `variant-patches` makes its patches from origin/{0}..<branch> \
+             (variants.conf has no {r} section), so a build would produce {0} media",
+            cfg.release
+        ));
+    }
     if req.subrelease.is_some() && (req.kernel.is_some() || req.systemd.is_some()) {
         return Err("a pinned subrelease cannot be combined with a kernel or systemd profile".into());
     }
@@ -1786,7 +1813,7 @@ mod sd_tests {
 
     #[test]
     fn a_systemd_request_names_its_cache_slot_and_flags() {
-        let r = IsoRequest { iso_type: "full".into(), poi: "latest".into(), canister: "prebuilt".into(), kernel: None, systemd: Some("262.2".into()), compose_only: false, hyperv: Vec::new(), subrelease: None };
+        let r = IsoRequest { iso_type: "full".into(), poi: "latest".into(), canister: "prebuilt".into(), kernel: None, systemd: Some("262.2".into()), compose_only: false, hyperv: Vec::new(), subrelease: None, release: None };
         assert_eq!(r.key(), "full-poilatest-prebuilt-s262.2");
         assert_eq!(r.flags(), "--iso-type full --poi latest --canister prebuilt --systemd 262.2");
     }
@@ -1971,7 +1998,7 @@ mod tests {
     #[test]
     fn a_pinned_request_has_its_own_cache_directory_and_build_root() {
         let cfg = Config::load();
-        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None };
+        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None };
         let sr = IsoRequest { subrelease: Some(91), ..mainline.clone() };
         assert_eq!(sr.key(), format!("{}-sr91", mainline.key()));
         assert_eq!(sr.dir(&cfg).parent(), mainline.dir(&cfg).parent(), "same cache, its own directory name");
@@ -1989,8 +2016,26 @@ mod tests {
         }
     }
 
+    /// Another release's request has its own cache directory and key, and is
+    /// refused before any tree is touched: the build root holds the
+    /// configured release, so a build would produce its media instead.
+    #[test]
+    fn another_release_is_cached_apart_and_refused_until_it_has_a_build_path() {
+        let cfg = Config::load();
+        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.7".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None };
+        let r40 = IsoRequest { release: Some("4.0".into()), ..mainline.clone() };
+        assert_ne!(mainline.dir(&cfg), r40.dir(&cfg));
+        assert!(r40.dir(&cfg).to_string_lossy().ends_with("-rel4.0"), "{}", r40.dir(&cfg).display());
+        assert!(r40.key().ends_with("-rel4.0"));
+        let e = match subrelease_cfg(&cfg, &r40) { Err(e) => e, Ok(_) => panic!("a 4.0 request must be refused") };
+        assert!(e.contains("release 4.0") && e.contains("origin/5.0"), "{e}");
+        // the tree's own release named explicitly is just the tree's own
+        let own = IsoRequest { release: Some(cfg.release.clone()), ..mainline.clone() };
+        assert!(subrelease_cfg(&cfg, &own).is_ok());
+    }
+
     fn plan_req() -> IsoRequest {
-        IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None }
+        IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None }
     }
 
     /// `run --dry-run --allow-build` once built an ISO: it called `resolve`,
@@ -2077,6 +2122,7 @@ mod tests {
             compose_only: false,
             hyperv: Vec::new(),
             subrelease: None,
+            release: None,
         };
         assert_eq!(r("minimal").img().unwrap(), "minimal-iso");
         assert_eq!(r("full").img().unwrap(), "iso");
@@ -2405,6 +2451,7 @@ mod tests {
             compose_only: false,
             hyperv: Vec::new(),
             subrelease: None,
+            release: None,
         };
         let b = IsoRequest {
             iso_type: "full".into(),
@@ -2415,6 +2462,7 @@ mod tests {
             compose_only: false,
             hyperv: Vec::new(),
             subrelease: None,
+            release: None,
         };
         assert_eq!(a.key(), "full-poi2.8-prebuilt");
         assert_ne!(a.key(), b.key());
@@ -2434,6 +2482,7 @@ mod tests {
             compose_only: false,
             hyperv: Vec::new(),
             subrelease: None,
+            release: None,
         };
         let azure = IsoRequest { hyperv: vec!["linux".into()], ..stock.clone() };
         let both = IsoRequest { hyperv: vec!["linux".into(), "linux-esx".into()], ..stock.clone() };

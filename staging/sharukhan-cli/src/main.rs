@@ -204,7 +204,7 @@ OPTIONS:
     --pkg-force-unverified  run the lifecycle although verify failed checks
     --purge             delete old stashes as well (teardown)
     --release <r>       4.0 | 5.0 | 6.0 (build); default 5.0
-    --subrelease <s>    mainline | 90 | 91 (build, build-iso); default mainline.
+    --subrelease <s>    mainline | 90 | 91 | 93 (build, build-iso); default mainline.
                         build-iso builds a pinned ISO in its own root
                         (work/sr<n>-root), cached as <iso>-sr<n>
     --img <t>           iso | minimal-iso | basic-iso | rt-iso (build)
@@ -1477,22 +1477,10 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
 
     println!("ISOs required ({}):", isos.len());
     for k in &isos {
-        let parts: Vec<&str> = k.split('/').collect();
-        let (t, p, c) = (
-            parts[0],
-            parts.get(1).copied().unwrap_or(""),
-            parts.get(2).copied().unwrap_or("prebuilt"),
-        );
-        let req = build::IsoRequest {
-            iso_type: t.to_string(),
-            poi: p.to_string(),
-            canister: c.to_string(),
-            kernel: cfg.kernel.as_ref().map(|k| k.name.clone()),
-            systemd: cfg.systemd.as_ref().map(|s| s.name.clone()),
-            compose_only: false,
-            hyperv: Vec::new(),
-            subrelease: parts.get(3).and_then(|s| s.strip_prefix("sr")).map(|n| n.parse::<u32>().map_err(|_| format!("ISO key {k}: subrelease '{n}'"))).transpose()?,
-        };
+        // The request of the first row this ISO serves: every row with this
+        // key has the same build-time axes, so any of them names the ISO.
+        let row = sel.iter().find(|r| &r.iso_key() == k).ok_or_else(|| format!("ISO key {k}: no row"))?;
+        let req = build::IsoRequest::for_row(row, cfg);
         // The same decision `run` takes: present AND built from today's inputs.
         let stale = match build::plan(cfg, &req, false, true) {
             Ok(build::Plan::Cached(_)) => None,
@@ -1512,7 +1500,11 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
         let usable = sel
             .iter()
             .any(|r| &r.iso_key() == k && !r.is_unrunnable_here());
+        let build_only = sel.iter().filter(|r| &r.iso_key() == k).all(|r| r.is_build_only());
         let state = match (have, usable, &stale) {
+            (_, false, _) if !have && build_only => {
+                "build-only; not buildable on this host yet (reason under build-only below)".to_string()
+            }
             (_, false, _) if !have => {
                 "not needed here (every row using it is unrunnable on this host)".to_string()
             }
@@ -1520,17 +1512,29 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
             (_, _, Some(why)) => why.clone(),
             (false, _, None) => "must be built".to_string(),
         };
-        println!("  {:<26} {}", k, state);
+        println!("  {:<34} {}", k, state);
     }
 
     let (auto, oper): (Vec<_>, Vec<_>) = sel.iter().partition(|p| !p.needs_operator());
-    let blocked: Vec<_> = sel.iter().filter(|p| p.is_unrunnable_here()).collect();
+    // Build-only rows are listed apart: their verdict is the ISO build, and
+    // the reason says whether this host can build it at all.
+    let (build_only, blocked): (Vec<_>, Vec<_>) =
+        sel.iter().filter(|p| p.is_unrunnable_here()).partition(|p| p.is_build_only());
     println!(
         "\npermutations: {} ({} autonomous, {} need an operator)",
         sel.len(),
         auto.len(),
         oper.len()
     );
+    if !build_only.is_empty() {
+        println!(
+            "  {} build-only (the ISO is built and its contents checked, never installed):",
+            build_only.len()
+        );
+        for p in &build_only {
+            println!("    {:<5} {}", p.id, p.unrunnable_reason().unwrap_or_default());
+        }
+    }
     if !blocked.is_empty() {
         println!("  {} cannot run on this host:", blocked.len());
         for p in &blocked {
@@ -1542,8 +1546,8 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
         }
     }
     println!(
-        "  {:<5} {:<8} {:<7} {:<5} {:<6} {:<5} {:<10} {:<12} {:<18} {}",
-        "ID", "ISO", "POI", "STIG", "FS", "MODE", "VARIANT", "CANISTER", "NET", "DOC"
+        "  {:<5} {:<8} {:<7} {:<5} {:<6} {:<5} {:<10} {:<14} {:<18} {:<4} {:<4} {}",
+        "ID", "ISO", "POI", "STIG", "FS", "MODE", "VARIANT", "CANISTER", "NET", "SR", "REL", "DOC"
     );
     for p in &sel {
         // The default token is what every row did before the axis existed, so
@@ -1553,9 +1557,12 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
         } else {
             p.net.token.as_str()
         };
+        let sr = p.subrelease.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+        let rel = p.release.clone().unwrap_or_else(|| "-".into());
+        let doc = if p.is_build_only() { format!("{} (build-only)", p.doc) } else { p.doc.clone() };
         println!(
-            "  {:<5} {:<8} {:<7} {:<5} {:<6} {:<5} {:<10} {:<12} {:<18} {}",
-            p.id, p.iso_type, p.poi, p.stig, p.fs, p.mode, p.variant, p.canister, net, p.doc
+            "  {:<5} {:<8} {:<7} {:<5} {:<6} {:<5} {:<10} {:<14} {:<18} {:<4} {:<4} {}",
+            p.id, p.iso_type, p.poi, p.stig, p.fs, p.mode, p.variant, p.canister, net, sr, rel, doc
         );
     }
     Ok(())
@@ -1764,7 +1771,7 @@ fn cmd_build(args: &Args, cfg: &config::Config) -> Result<(), String> {
         None | Some("mainline") => None,
         Some(sr) => Some(
             sr.parse::<u32>()
-                .map_err(|_| format!("--subrelease takes mainline, 90 or 91 (got '{sr}')"))?,
+                .map_err(|_| format!("--subrelease takes mainline or a two-digit subrelease such as 90, 91 or 93 (got '{sr}')"))?,
         ),
     };
     // a pinned build builds in that subrelease's own root, never in the
