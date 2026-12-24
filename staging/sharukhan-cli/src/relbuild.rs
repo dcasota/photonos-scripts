@@ -435,7 +435,14 @@ fn changed_specs(t: &Path, r: &str) -> Result<Vec<String>, String> {
 /// package a spec builds, by rpmspec in the builder (a reader: no network,
 /// read-only).
 fn spec_packages(t: &Path, spec: &str, dist: &str, arch: &str, log: &mut dyn FnMut(&str)) -> Result<Vec<(String, String)>, String> {
+    // a spec's %include and %{SOURCEn} name files beside it, as the package
+    // builder lays them out (`_sourcedir` = the spec's directory): the 4.0
+    // kernel specs include kernel_cve_patches.inc
+    let dir = t.join(spec).parent().map(|d| d.display().to_string()).ok_or_else(|| format!("{spec}: no directory"))?;
+    let sourcedir = format!("_sourcedir {dir}");
     let args: Vec<std::ffi::OsString> = [
+        "--define",
+        &sourcedir,
         "-q",
         "--qf",
         "%{NAME} %{VERSION} %{RELEASE}\\n",
