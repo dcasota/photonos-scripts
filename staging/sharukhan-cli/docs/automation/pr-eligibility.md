@@ -1,8 +1,8 @@
 # PR eligibility: is a PR still needed?
 
 `sharukhan pr-eligibility` answers, per PR, whether the defects the PR fixes
-are still in the base, in every copy of the PR's package. It writes one table
-per PR.
+are still in the base, in every copy of each package the defects live in. It
+writes one table per PR.
 
 ```
 sharukhan pr-eligibility                       # every PR in the data, on the release branch
@@ -39,10 +39,12 @@ probe runs on every copy in scope:
 
 | Probe | Looks at | Verdicts |
 |---|---|---|
-| `file` | lines of a file of the copy's spec directory: `present_if_all` patterns all there, `present_if_none` patterns none there; `applies_if` patterns must be there, or the defect is not applicable | present / absent / not applicable |
-| `upstream` | full SHAs of the upstream fix commits, against the commit the copy's source archive is made from (`config.yaml` `commit_id`, history fetched from `repo_url` into `$MC_WORK/pr-eligibility`): an ancestor, a `(cherry picked from commit <sha>)` trailer in the source's history, or a patch the spec lists whose header names the SHA | fixed upstream / absent (carried by the copy's patches) / present |
+| `file` | lines of a file of the copy's spec directory, or with `section` (e.g. `"%files -n clang-devel"`) only the lines of that spec section; a spec without the section is not applicable. With `version_below`, the copy's Version must sort below it in rpm order, and the patterns, if any, must hold too: `present_if_all` patterns all there, `present_if_none` patterns none there; `applies_if` patterns must be there, or the defect is not applicable | present / absent / not applicable |
+| `upstream` | full SHAs of the upstream fix commits, against the commit the copy's source archive is made from (`config.yaml` `commit_id`, history fetched from `repo_url` into `$MC_WORK/pr-eligibility`; or an explicit https `repo` with a `rev` tag such as `v%{version}`): an ancestor, a `(cherry picked from commit <sha>)` trailer in the source's history, or a patch the spec lists that carries the commit: its header names the SHA, or its `git patch-id --stable` equals the commit's | fixed upstream / absent (carried by the copy's patches) / present |
 | `upstream-file` | a file of that source, for the fixed code | fixed upstream, or undecided: a miss says nothing about the copy's own patches |
-| `series` | the copy's real `%prep` with `defines` (a build variant, e.g. `STIG_HARDEN=1`): `expect_patch` among the patches `rpmspec -P` expands, then `rpmbuild -bp --nodeps` in the builder. The sources are the spec directory staged by file name, as Photon stages it (`CVE/x.patch` is `x.patch`), plus every `config.yaml` archive, sha512-checked (from the build root's SOURCES, or downloaded into the cache). A switch fixed by a plain `%define` is set in a scratch copy of the spec (see [switches](#build-switches)) | present (does not expand, unreachable, a patch failing, with patch's own line) / absent / unknown (a source that is not verifiable, or a tool or header the builder lacks; `--nodeps` installs no build dependency). The trace is kept under `$MC_WORK/pr-eligibility/logs/` |
+| `series` | the copy's real `%prep` with `defines` (a build variant, e.g. `STIG_HARDEN=1`): `expect_patch` among the patches `rpmspec -P` expands, then `rpmbuild -bp --nodeps` in the builder. The sources are the spec directory staged by file name, as Photon stages it (`CVE/x.patch` is `x.patch`), plus every `config.yaml` archive, sha512-checked (from the build root's SOURCES, or downloaded into the cache). A switch fixed by a plain `%define` is set in a scratch copy of the spec (see [switches](#build-switches)) | present (does not expand, unreachable, a patch failing, with patch's own line) / absent / unknown (%prep fails after every patch applied, e.g. the kernel's .config check reacting to the builder's rustc or pahole: that says nothing about the series, so the command that failed is named; a source that is not verifiable, or a tool or header the builder lacks; `--nodeps` installs no build dependency). The trace is kept under `$MC_WORK/pr-eligibility/logs/` |
+| `prep-file` | a file of the tree the copy's real `%prep` leaves (as `series` runs it, with `defines`), matched like `file`. `path` is relative to a source directory under BUILD, found up to three levels down, and must be found exactly once | present / absent / not applicable / unknown (%prep fails, or the file is missing or found twice) |
+| `tree-file` | a file of the repository at the base (`support/...`), matched like `file`; for tooling PRs, which have no package | present / absent / not applicable |
 | `rpm-overlap` | two packages of the gate's baseline build (`$MC_WORK/baseline-root/<release>/stage/RPMS`), only if their name-version-release is exactly the copy's: a build of other code is no evidence | present / absent / unknown |
 
 A pattern is exactly one of `line` (the whole line), `prefix` or `contains`,
@@ -114,10 +116,14 @@ shadow's `STIG_HARDEN` builds.
 `config/pr-defects.json` is compiled in; `SHARUKHAN_PR_DEFECTS` or `--defects`
 names an edited copy. Each PR entry has `pr`, `package`, `title`, an optional
 `subreleases` `{ "from": N, "to": M }`, and `defects`. Each defect has `id`,
-`summary`, an optional `symptom_check` (a check id of `check-prs.tsv`) and
-`probes`. The parser refuses repeated PRs or defect ids, empty probe lists, a
+`summary`, an optional `package` (for a PR that changes several packages; the
+PR's `package` otherwise), an optional `symptom_check` (a check id of
+`check-prs.tsv`) and `probes`. A tooling PR has no `package`, and its defects
+use `tree-file` probes only; its table has the one column `(tree)`. A column
+of another package's copy shows `–` for a defect. The parser refuses repeated PRs or defect ids, empty probe lists, a
 pattern with no or two kinds, abbreviated SHAs, paths that leave the spec
-directory, and an empty subrelease scope.
+directory, an unknown spec section, a `repo` without `rev` or not https, an
+option-like `rev`, and an empty subrelease scope.
 
 Write the fix commits from the upstream commits themselves, not from a patch
 header's prose. A header that says "Follow-up for <sha>" names the commit
