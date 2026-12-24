@@ -24,11 +24,22 @@ the 5.0 build root's configuration.
 | published RPMs | build.py's `pull-stage-rpms` seeds the stage with every RPM the tree's specs produce that Broadcom publishes (`photon_release_4.0_<arch>`, then `photon_updates_4.0_<arch>`; `MC_PUBLISHED_REPOS` replaces the list). Every RPM of a spec the PRs change is removed before and after the seeding, so the PRs' packages are always built from the PRs. |
 | stage | only the files the last seeding recorded (`stage/RPMS/.sharukhan-published`) survive into the next build; a local build of an earlier run never does. |
 | build | `build.py -t minimal-iso` or `-t iso` in the builder container, at the host's thread count. |
-| media | the ISO must carry each changed spec's packages at the spec's own version-release, and the installer the tree's spec builds; it is then delivered like any other ISO (cache, `photon.iso`, sha256, `MC_ISO_STORE`). `inputs.txt` records the fork's 4.0 commit, each PR branch commit, the image type, the builder image and the repositories. |
+| media | the ISO must carry each changed spec's packages at the spec's own version-release, and the installer the tree's spec builds; it is then delivered like any other ISO (cache, `photon.iso`, sha256, `MC_ISO_STORE`). `inputs.txt` records the fork's 4.0 commit, each PR branch's commit (one `pr:<branch>` line each), the image type, the installer version, the builder image and the repositories. |
 
 The canister of a 4.0 ISO is the one its kernel spec links (the prebuilt 5.10
 canister). `canister=equivalent`, kernel and systemd profiles, pinned
-subreleases and Hyper-V variants are 5.0 axes and are refused for 4.0.
+subreleases and Hyper-V variants are 5.0 axes and are refused for 4.0. A
+request's installer (`poi`) must be the one the tree's photon-os-installer
+spec builds (2.7 on 4.0); another one is refused, since build.py composes the
+media with the tree's own installer only.
+
+A PR changes a package when it changes any file under its `SPECS/<pkg>`
+directory: a spec builds from what lies beside it, such as the kernel's
+`kernel_cve_patches.inc`, its patches and its configs. Every spec of that
+directory is then built from the PR, never taken from a repository. A PR
+branch whose commits an earlier branch already brought (a stacked parent
+listed after its child) is noted as already applied; only a branch with
+nothing over the base is refused as stale.
 
 ## Which checks apply to 4.0
 
@@ -43,16 +54,22 @@ an unknown key, so the row could only ever stall in the installer.
 
 ## Downloads are shared, builds run one at a time
 
-build.py fetches every published RPM and every source archive through one
-function (`PullSources.downloadFile`). relbuild runs each build.py call under
-a small driver that routes those fetches through caches under the work
-directory and hard-links the file into the stage:
+relbuild runs each build.py call under a small driver that routes build.py's
+fetches through caches under the work directory and hard-links the file into
+the stage:
 
-- `work/published-cache/<release>-<arch>/RPMS`, published RPMs;
-- `work/published-cache/SOURCES`, source archives of every release.
+- `work/published-cache/<release>-<arch>/RPMS`, published RPMs. Each
+  repository's own index (repodata primary) is read once: an RPM it does not
+  list is refused without a request, and a fetched RPM must have the sha256
+  the index gives.
+- `work/published-cache/SOURCES/<algo>/<checksum>/<file>`, source archives,
+  keyed by the checksum the spec names. A file name another release pins to
+  other bytes never meets this one; a cached file that fails its checksum is
+  evicted and fetched again.
 
-build.py still decides which files the tree needs, and still verifies each
-source's sha512. A second root of the same release, such as the baseline
+build.py still decides which files the tree needs. The build runs in the
+builder container, which mounts the shared root only; a path argument outside
+it is refused before the build starts. A second root of the same release, such as the baseline
 beside the gate's, downloads only what the first did not have. Only a
 downloaded file enters a cache, so a cache holds published content alone.
 

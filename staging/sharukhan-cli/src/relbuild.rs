@@ -35,14 +35,17 @@
 //!    saves a rebuild.
 //! 5. **The build** is `python3 build.py -t <minimal-iso|iso>` in the builder,
 //!    with the tree's build-config.json and the host's thread count.
-//! 7. **Downloads are shared.** build.py fetches every published RPM and
-//!    source archive through one function (PullSources.downloadFile). Each
-//!    build.py call runs under a small driver ([`DRIVER`]) that routes those
-//!    fetches through caches under the work directory - published RPMs per
-//!    release and architecture, sources for all - and hard-links the file into
-//!    the stage. A second root of the same release (the baseline beside the
-//!    gate's) downloads nothing it already has; build.py still decides which
-//!    files the tree needs and still verifies each source's sha512.
+//! 7. **Downloads are shared.** Each build.py call runs under a small driver
+//!    ([`DRIVER`]) that routes build.py's fetches through caches under the
+//!    work directory and hard-links the file into the stage. Published RPMs
+//!    (PullSources.downloadFile) are cached per release and architecture,
+//!    checked against the repository's own index and its sha256. Sources
+//!    (PullSources.get) are cached by the checksum the spec names
+//!    (`SOURCES/<algo>/<hex>/<file>`), so a file name that another release
+//!    pins to other bytes never meets this one; a cached file that fails its
+//!    checksum is evicted. A second root of the same release (the baseline
+//!    beside the gate's) downloads nothing it already has; build.py still
+//!    decides which files the tree needs.
 //! 8. **Disk.** A build starts only with MC_MIN_FREE_GB (60) free on the work
 //!    filesystem (crate::disk::build_floor).
 //! 6. **The media** must carry each changed spec's packages at the spec's own
@@ -89,7 +92,6 @@ sys.path.insert(0, tree)
 import build
 orig = build.downloader.downloadFile
 stage_rpms = os.path.join(tree, "stage", "RPMS") + os.sep
-stage_src = os.path.join(tree, "stage", "SOURCES") + os.sep
 # a published repository's own index (repodata primary): pull-stage-rpms
 # asks for every RPM the tree's specs name, most of which a given repository
 # does not hold; the index answers those without a request each, and gives
@@ -141,8 +143,6 @@ def cached(url, dst):
                 raise SystemExit("sharukhan-cache: %s has sha256 %s, the index says %s" % (rel, got, want))
             os.replace(tmp, c)
             print("sharukhan-cache: fetched %s" % os.path.basename(c))
-    elif d.startswith(stage_src):
-        c = os.path.join(src_cache, os.path.basename(d))
     else:
         return orig(url, dst)
     if not os.path.isfile(c):
@@ -157,6 +157,44 @@ def cached(url, dst):
             shutil.copy2(c, d)
     return dst
 build.downloader.downloadFile = cached
+# sources: keyed by the checksum the spec names (<algo>/<hex>/<file>), so a
+# file name another release or spec pins to other bytes never meets it; a
+# cached file that fails its checksum is evicted, a stage copy that fails
+# it is replaced, and only a file that passes enters the cache
+orig_get = build.downloader.get
+ALGOS = ("sha512", "sha256", "sha1", "md5")
+def link(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".sharukhan-link"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+def cached_get(package, source, checksum, sourcesPath, URLs, logger):
+    algo = next((a for a in ALGOS if a in checksum), None)
+    if algo is None or os.sep in source:
+        return orig_get(package, source, checksum, sourcesPath, URLs, logger)
+    want = {algo: checksum[algo]}
+    ok = lambda p: build.downloader.isFileHashOkay(p, want)
+    c = os.path.join(src_cache, algo, checksum[algo], source)
+    d = os.path.join(sourcesPath, source)
+    if os.path.isfile(c) and not ok(c):
+        os.remove(c)
+        print("sharukhan-cache: evicted %s (fails its %s)" % (source, algo))
+    if os.path.lexists(d) and not (os.path.isfile(d) and ok(d)):
+        os.remove(d)
+    if os.path.isfile(c):
+        if not os.path.exists(d):
+            link(c, d)
+        return
+    orig_get(package, source, checksum, sourcesPath, URLs, logger)
+    if os.path.isfile(d) and ok(d):
+        link(d, c)
+        print("sharukhan-cache: fetched %s" % source)
+build.downloader.get = cached_get
 build.main()
 "#;
 
@@ -276,6 +314,13 @@ pub fn check_request(cfg: &Config, req: &IsoRequest, r: &str) -> Result<(), Stri
     if let Some(why) = unsupported(r) {
         return Err(why);
     }
+    if req.canister.ends_with("-aarch64") && std::env::consts::ARCH != "aarch64" {
+        return Err(format!(
+            "release {r}: canister={} asks for aarch64 media; this path builds for this {} host only",
+            req.canister,
+            std::env::consts::ARCH
+        ));
+    }
     if req.canister != "prebuilt" {
         return Err(format!(
             "release {r}: canister={} has no path here; a {r} ISO links the canister its \
@@ -363,9 +408,9 @@ fn ensure_tree(cfg: &Config, r: &str, branches: &[String], fetch: bool, log: &mu
 pub fn inputs(cfg: &Config, req: &IsoRequest, r: &str, t: &Path, branches: &[String]) -> Result<String, String> {
     let mut out = format!("release {r}\nrelease-base {}\n", rev(t, &fork_ref(r))?);
     for b in branches {
-        out.push_str(&format!("pr {b} {}\n", rev(t, &fork_ref(b))?));
+        out.push_str(&pr_line(b, &rev(t, &fork_ref(b))?));
     }
-    out.push_str(&format!("img {}\ncanister {}\n", req.img()?, req.canister));
+    out.push_str(&format!("img {}\npoi {}\ncanister {}\n", req.img()?, req.poi, req.canister));
     match crate::builder::mode()? {
         crate::builder::Mode::Container => out.push_str(&format!("builder {}\n", crate::builder::current_image()?.0)),
         crate::builder::Mode::Host => out.push_str("builder host\n"),
@@ -375,6 +420,14 @@ pub fn inputs(cfg: &Config, req: &IsoRequest, r: &str, t: &Path, branches: &[Str
         out.push_str("baseline the release tree without any PR\n");
     }
     Ok(out)
+}
+
+/// One input line per PR branch. The record is compared key by key (the
+/// key is the text before the first space), so the branch is part of the
+/// key: with one shared `pr` key, two branches would read as one key whose
+/// value moved, and every ISO of two or more PRs would always be stale.
+pub fn pr_line(branch: &str, sha: &str) -> String {
+    format!("pr:{branch} {sha}\n")
 }
 
 /// The published repositories for release `r` on `arch`.
@@ -443,6 +496,14 @@ fn commits_to_pick(t: &Path, base: &str, branch: &str) -> Result<Vec<String>, St
     Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
+/// The branch has no commit over the base that the base does not already
+/// carry (by patch, `--cherry-pick`).
+fn adds_nothing(t: &Path, base: &str, branch: &str) -> Result<bool, String> {
+    let range = format!("{base}...{branch}");
+    let out = git(t, &["rev-list", "--right-only", "--cherry-pick", "--no-merges", &range])?;
+    Ok(out.trim().is_empty())
+}
+
 /// Check out the base and cherry-pick every PR branch onto it. The working
 /// tree is reset to the base first (the stage, untracked, stays).
 ///
@@ -459,7 +520,14 @@ fn assemble(t: &Path, r: &str, branches: &[String], log: &mut dyn FnMut(&str)) -
     for b in branches {
         let picks = commits_to_pick(t, &base, &fork_ref(b))?;
         if picks.is_empty() {
-            return Err(format!("{b} adds nothing to {r}: a listed PR branch with no commits of its own is stale"));
+            // nothing left to pick: either every commit of the branch is
+            // already applied (a stacked parent listed after its child), or
+            // the branch adds nothing over the base at all - only that is stale
+            if adds_nothing(t, &base, &fork_ref(b))? {
+                return Err(format!("{b} adds nothing to {r}: a listed PR branch with no commits of its own is stale"));
+            }
+            log(&format!("  {b}: already applied (its commits came with an earlier branch)"));
+            continue;
         }
         for c in &picks {
             if let Err(e) = git(t, &["cherry-pick", "-x", c]) {
@@ -473,10 +541,45 @@ fn assemble(t: &Path, r: &str, branches: &[String], log: &mut dyn FnMut(&str)) -
     git(t, &["write-tree"]).map(|s| s.trim().to_string())
 }
 
-/// The spec files the PRs change, relative to the tree.
+/// The specs the PRs change, relative to the tree: every spec of each
+/// package directory (`SPECS/<pkg>`) in which the PRs change any file. A
+/// spec builds from what lies beside it - an `%include` such as the kernel's
+/// kernel_cve_patches.inc, its patches, its configs - so a PR that changes
+/// only such a file changes what the directory's specs build, and those
+/// specs must be built from the PR, never taken as published.
 fn changed_specs(t: &Path, r: &str) -> Result<Vec<String>, String> {
     let out = git(t, &["diff", "--name-only", &fork_ref(r), "--", "SPECS"])?;
-    Ok(out.lines().map(str::trim).filter(|l| l.ends_with(".spec")).filter(|l| t.join(l).is_file()).map(str::to_string).collect())
+    Ok(specs_of_changes(t, out.lines().map(str::trim).filter(|l| !l.is_empty())))
+}
+
+/// The specs under the package directory of each changed path (see
+/// [`changed_specs`]); a directory the PRs removed has none.
+pub fn specs_of_changes<'a>(t: &Path, changed: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for c in changed {
+        let mut parts = c.split('/');
+        if let (Some("SPECS"), Some(pkg), Some(_)) = (parts.next(), parts.next(), parts.next()) {
+            dirs.insert(format!("SPECS/{pkg}"));
+        }
+    }
+    let mut specs = BTreeSet::new();
+    for d in dirs {
+        let mut stack = vec![t.join(&d)];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "spec") {
+                    if let Ok(rel) = p.strip_prefix(t) {
+                        specs.insert(rel.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    specs.into_iter().collect()
 }
 
 /// `name version-release` (release without the dist tag) of every binary
@@ -604,6 +707,18 @@ fn expected_installer(t: &Path, dist: &str, arch: &str, log: &mut dyn FnMut(&str
         .ok_or_else(|| format!("{spec} builds no photon-os-installer package"))
 }
 
+/// A request's installer (`poi`) against the one the tree builds
+/// (`photon-os-installer-<v>-<r>`): a release tree composes its media with
+/// its own installer only, so a request for another one cannot be served.
+pub fn poi_mismatch(poi: &str, installer: &str) -> Option<String> {
+    let v = installer.strip_prefix("photon-os-installer-").and_then(|s| s.split('-').next()).unwrap_or("");
+    if poi == v {
+        None
+    } else {
+        Some(format!("poi={poi} asked for, but the tree's photon-os-installer spec builds {v} ({installer}); its media can carry only that one"))
+    }
+}
+
 /// The media carry each changed spec's packages at the spec's own
 /// version-release, wherever the image carries them at all.
 pub fn media_mismatches(on_iso: &[crate::isocontent::IsoRpm], want: &[(String, String)]) -> (Vec<String>, Vec<String>) {
@@ -707,6 +822,9 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     let changed: BTreeSet<String> = want.iter().map(|(n, _)| n.clone()).collect();
     log(&format!("  {} changed spec(s), {} package(s) to build from the PRs", specs.len(), changed.len()));
     let installer = expected_installer(&t, &dist, arch, log)?;
+    if let Some(why) = poi_mismatch(&req.poi, &installer) {
+        return Err(format!("release {r}: {why}"));
+    }
 
     let stage = t.join("stage");
     let rpms = stage.join("RPMS");
@@ -874,7 +992,7 @@ mod tests {
         fs::write(
             tree.join("build.py"),
             r#"
-import os, shutil, sys, types
+import hashlib, os, shutil, sys, types
 calls = []
 served = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "served")
 def downloadFile(url, dst):
@@ -885,10 +1003,26 @@ def downloadFile(url, dst):
     else:
         open(dst, "w").write(url)
     return dst
-downloader = types.SimpleNamespace(downloadFile=downloadFile)
+def isFileHashOkay(path, checksum):
+    return hashlib.sha512(open(path, "rb").read()).hexdigest() == checksum["sha512"]
+def get(package, source, checksum, sourcesPath, URLs, logger):
+    # as PullSources.get: a stage copy that passes is used, else downloaded
+    d = os.path.join(sourcesPath, source)
+    if os.path.isfile(d) and isFileHashOkay(d, checksum):
+        return
+    os.makedirs(sourcesPath, exist_ok=True)
+    downloader.downloadFile(URLs[0] + "/" + source, d)
+    if not isFileHashOkay(d, checksum):
+        raise Exception("Invalid checksum for " + source)
+def sha(url):
+    return hashlib.sha512(url.encode()).hexdigest()
+downloader = types.SimpleNamespace(downloadFile=downloadFile, get=get, isFileHashOkay=isFileHashOkay)
 def main():
     s = os.path.join(os.getcwd(), "stage")
-    for f in ["RPMS/x86_64/cached-1-1.ph4.x86_64.rpm", "RPMS/x86_64/new-1-1.ph4.x86_64.rpm", "RPMS/x86_64/absent-1-1.ph4.x86_64.rpm", "SOURCES/a-1.tar.gz"]:
+    src = os.path.join(s, "SOURCES")
+    for f in ["a-1.tar.gz", "bad-1.tar.gz", "good-1.tar.gz"]:
+        downloader.get("p", f, {"sha512": sha("https://src/" + f)}, src, ["https://src"], None)
+    for f in ["RPMS/x86_64/cached-1-1.ph4.x86_64.rpm", "RPMS/x86_64/new-1-1.ph4.x86_64.rpm", "RPMS/x86_64/absent-1-1.ph4.x86_64.rpm"]:
         try:
             downloader.downloadFile("https://repo/" + f, os.path.join(s, f))
         except Exception as e:
@@ -899,13 +1033,33 @@ def main():
 "#,
         )
         .unwrap();
+        // sources: one cached under its checksum with the right bytes, one
+        // under its checksum with wrong bytes, one under the other bytes'
+        // checksum of the same name (another release's)
+        let sha = |s: &str| {
+            let o = Command::new("sh").arg("-c").arg(format!("printf '%s' '{s}' | sha512sum")).output().unwrap();
+            String::from_utf8(o.stdout).unwrap().split_whitespace().next().unwrap().to_string()
+        };
+        let put = |h: &str, f: &str, body: &str| {
+            fs::create_dir_all(sc.join("sha512").join(h)).unwrap();
+            fs::write(sc.join("sha512").join(h).join(f), body).unwrap();
+        };
+        put(&sha("https://src/good-1.tar.gz"), "good-1.tar.gz", "https://src/good-1.tar.gz");
+        put(&sha("https://src/bad-1.tar.gz"), "bad-1.tar.gz", "corrupt");
+        put(&sha("other-release-bytes"), "a-1.tar.gz", "other-release-bytes");
         let drv = d.join("driver.py");
         fs::write(&drv, DRIVER).unwrap();
         let st = Command::new("python3").arg(&drv).arg(&tree).arg(&rc).arg(&sc).args(["-c", "cfg.json", "-t", "minimal-iso"]).status().unwrap();
         assert!(st.success());
         let calls = fs::read_to_string(tree.join("calls")).unwrap();
         assert!(!calls.contains("cached-1-1"), "a cached file is not downloaded again: {calls}");
-        assert!(calls.contains("new-1-1") && calls.contains("a-1.tar.gz") && calls.contains("elsewhere/x"), "{calls}");
+        assert!(calls.contains("new-1-1") && calls.contains("https://src/a-1.tar.gz") && calls.contains("elsewhere/x"), "{calls}");
+        assert!(!calls.contains("https://src/good-1"), "a cached source that passes its checksum is not fetched: {calls}");
+        assert!(calls.contains("https://src/bad-1"), "a cached source that fails its checksum is evicted and fetched: {calls}");
+        assert_eq!(fs::read_to_string(sc.join("sha512").join(sha("https://src/bad-1.tar.gz")).join("bad-1.tar.gz")).unwrap(), "https://src/bad-1.tar.gz");
+        assert_eq!(fs::read_to_string(sc.join("sha512").join(sha("other-release-bytes")).join("a-1.tar.gz")).unwrap(), "other-release-bytes", "another checksum's file of the same name is left alone");
+        assert_eq!(fs::read_to_string(sc.join("sha512").join(sha("https://src/a-1.tar.gz")).join("a-1.tar.gz")).unwrap(), "https://src/a-1.tar.gz");
+        assert_eq!(fs::read_to_string(tree.join("stage/SOURCES/good-1.tar.gz")).unwrap(), "https://src/good-1.tar.gz");
         assert!(calls.contains("https://repo/RPMS/repodata/repomd.xml"), "the index is read: {calls}");
         assert!(!calls.contains("https://repo/RPMS/x86_64/absent") && calls.contains("refused RPMS/x86_64/absent-1-1"), "an RPM the index lacks is refused without a request: {calls}");
         assert_eq!(fs::read_to_string(rc.join("x86_64/new-1-1.ph4.x86_64.rpm")).unwrap(), "new-rpm");
@@ -913,7 +1067,7 @@ def main():
         assert!(calls.ends_with("build.py -c cfg.json -t minimal-iso"), "{calls}");
         assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/cached-1-1.ph4.x86_64.rpm")).unwrap(), "from-cache");
         assert!(rc.join("x86_64/new-1-1.ph4.x86_64.rpm").is_file(), "fetched into the cache");
-        assert!(sc.join("a-1.tar.gz").is_file());
+        assert!(!sc.join("a-1.tar.gz").exists(), "sources are never cached by name alone");
         assert!(tree.join("stage/SOURCES/a-1.tar.gz").is_file());
         assert!(!rc.join("other").exists() && tree.join("other").is_file());
         let _ = fs::remove_dir_all(&d);
@@ -1049,6 +1203,27 @@ def main():
         let pinned = IsoRequest { subrelease: Some(91), ..req("prebuilt") };
         assert!(check_request(&cfg, &pinned, "4.0").unwrap_err().contains("5.0 axes"));
         assert!(check_request(&cfg, &req("prebuilt"), "6.0").unwrap_err().contains("no build path"));
+        if std::env::consts::ARCH == "x86_64" {
+            assert!(check_request(&cfg, &req("fips0-aarch64"), "4.0").unwrap_err().contains("aarch64 media"));
+        }
+    }
+
+    /// The shipped 4.0 aarch64 rows are skipped with their reason: no row
+    /// is offered that the 4.0 path would refuse.
+    #[test]
+    fn the_4_0_aarch64_rows_are_skipped_with_a_reason_not_offered() {
+        if std::env::consts::ARCH != "x86_64" {
+            return;
+        }
+        let m = crate::matrix::parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let cfg = Config::load();
+        for id in ["a08", "a09"] {
+            let p = m.iter().find(|p| p.id == id).unwrap();
+            let why = p.unrunnable_reason_with(true).unwrap_or_default();
+            assert!(why.contains("no aarch64 ISO build path"), "{id}: {why}");
+            let rq = crate::build::IsoRequest::for_row(p, &cfg);
+            assert!(check_request(&cfg, &rq, "4.0").is_err(), "{id} would be refused by the 4.0 path");
+        }
     }
 
     /// A git fixture: base, a PR on it, and a PR stacked on that one. Each
@@ -1093,6 +1268,77 @@ def main():
         g(&["update-ref", &fork_ref("bad"), "bad"]);
         let e = assemble(&d, "4.0", &["bad".to_string()], &mut |_| {}).unwrap_err();
         assert!(e.contains("CONFLICT applying bad"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Two PR branches: each has its own key, so an unchanged record is
+    /// not stale, and moving one branch names that one.
+    #[test]
+    fn each_pr_branch_is_its_own_input_key() {
+        let rec = format!("release 4.0\n{}{}img minimal-iso\n", pr_line("fix/a", "111"), pr_line("fix/b", "222"));
+        assert_eq!(crate::build::inputs_diff_pub(&rec, &rec), None, "two branches recorded as they are now are not stale");
+        let moved = format!("release 4.0\n{}{}img minimal-iso\n", pr_line("fix/a", "111"), pr_line("fix/b", "333"));
+        let why = crate::build::inputs_diff_pub(&rec, &moved).unwrap();
+        assert!(why.contains("pr:fix/b") && !why.contains("pr:fix/a"), "{why}");
+        let fewer = format!("release 4.0\n{}img minimal-iso\n", pr_line("fix/a", "111"));
+        assert!(crate::build::inputs_diff_pub(&rec, &fewer).unwrap().contains("pr:fix/b"));
+    }
+
+    /// A PR that changes only a file beside the specs (the kernel CVE
+    /// include, a patch) changes every spec of that package directory.
+    #[test]
+    fn a_change_beside_a_spec_rebuilds_the_specs_of_its_directory() {
+        let d = std::env::temp_dir().join(format!("relbuild-specs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for f in ["SPECS/linux/linux.spec", "SPECS/linux/linux-esx.spec", "SPECS/linux/kernel_cve_patches.inc", "SPECS/linux/CVE/0001.patch", "SPECS/bash/bash.spec"] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), "").unwrap();
+        }
+        let got = specs_of_changes(&d, ["SPECS/linux/kernel_cve_patches.inc"].into_iter());
+        assert_eq!(got, vec!["SPECS/linux/linux-esx.spec", "SPECS/linux/linux.spec"]);
+        let got = specs_of_changes(&d, ["SPECS/linux/CVE/0001.patch", "SPECS/bash/bash.spec", "SPECS/gone/gone.spec", "SPECS/README", "README"].into_iter());
+        assert_eq!(got, vec!["SPECS/bash/bash.spec", "SPECS/linux/linux-esx.spec", "SPECS/linux/linux.spec"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_request_for_another_installer_than_the_trees_is_refused() {
+        assert_eq!(poi_mismatch("2.7", "photon-os-installer-2.7-4"), None);
+        let e = poi_mismatch("2.8", "photon-os-installer-2.7-4").unwrap();
+        assert!(e.contains("poi=2.8") && e.contains("2.7"), "{e}");
+        assert!(poi_mismatch("latest", "photon-os-installer-2.7-4").is_some());
+    }
+
+    /// A stacked parent listed after its child is already applied; only a
+    /// branch with nothing over the base is stale.
+    #[test]
+    fn a_branch_already_applied_by_an_earlier_one_is_not_stale() {
+        let d = std::env::temp_dir().join(format!("relbuild-stack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| git(&d, args).unwrap();
+        g(&["init", "-q", "-b", "4.0"]);
+        fs::write(d.join("a"), "1\n").unwrap();
+        g(&["add", "a"]);
+        g(&["commit", "-q", "-m", "base"]);
+        g(&["checkout", "-q", "-b", "parent"]);
+        fs::write(d.join("b"), "1\n").unwrap();
+        g(&["add", "b"]);
+        g(&["commit", "-q", "-m", "parent"]);
+        g(&["checkout", "-q", "-b", "child"]);
+        fs::write(d.join("c"), "1\n").unwrap();
+        g(&["add", "c"]);
+        g(&["commit", "-q", "-m", "child"]);
+        g(&["branch", "-q", "empty", "4.0"]);
+        for b in ["4.0", "parent", "child", "empty"] {
+            g(&["update-ref", &fork_ref(b), b]);
+        }
+        let mut lines = Vec::new();
+        let tree = assemble(&d, "4.0", &["child".to_string(), "parent".to_string()], &mut |l| lines.push(l.to_string())).unwrap();
+        assert_eq!(g(&["rev-parse", "child^{tree}"]).trim(), tree);
+        assert!(lines.iter().any(|l| l.contains("parent: already applied")), "{lines:?}");
+        let e = assemble(&d, "4.0", &["empty".to_string()], &mut |_| {}).unwrap_err();
+        assert!(e.contains("empty adds nothing"), "{e}");
         let _ = fs::remove_dir_all(&d);
     }
 
