@@ -100,7 +100,16 @@ A row whose canister is `fips0-aarch64` asks for aarch64 media. VMware on this
 x86_64 host cannot run an aarch64 guest, so such a row is **build-only**: its
 verdict is the ISO build, the media gate and the media checks
 (`oracle::media`), recorded as evidence like any row's, with `install`
-recorded as skipped.
+recorded as skipped. `build.iso` passes only for media of the row's
+architecture: every RPM is aarch64 or noarch, every EFI loader (in
+`efiboot.img` and under `EFI/BOOT`) is an aarch64 PE image, and so is every
+kernel with an EFI stub.
+
+The one emulated path is aarch64 media on an x86_64 host. It needs the
+qemu-aarch64 binfmt handler registered, `enabled` and with flag `F`; the
+builder and the matrix read that one probe. On an aarch64 host, aarch64
+media build natively (the same base image, no `--platform`), and a row of
+any other architecture is skipped with "no emulated path".
 
 A 4.0 aarch64 row (a08, a09) is built by the same relbuild path, in its own
 root (`work/rel4.0-root-aarch64`), by the aarch64 builder under the host's

@@ -121,6 +121,117 @@ pub fn iso_rpms(iso: &Path) -> Result<Vec<IsoRpm>, String> {
     Ok(v)
 }
 
+/// The machine a PE image (an EFI loader, an EFI-stub kernel) is built
+/// for, from its COFF header; None when `b` is no PE image.
+pub fn pe_machine(b: &[u8]) -> Option<&'static str> {
+    if b.len() < 0x40 || &b[..2] != b"MZ" {
+        return None;
+    }
+    let off = u32::from_le_bytes([b[0x3c], b[0x3d], b[0x3e], b[0x3f]]) as usize;
+    if b.len() < off + 6 || &b[off..off + 4] != b"PE\0\0" {
+        return None;
+    }
+    match u16::from_le_bytes([b[off + 4], b[off + 5]]) {
+        0x8664 => Some("x86_64"),
+        0xaa64 => Some("aarch64"),
+        0x014c => Some("i386"),
+        _ => Some("other"),
+    }
+}
+
+/// The machines of every PE image in a FAT boot image (efiboot.img): a
+/// FAT file starts on a sector, and a PE image's headers lie in its first
+/// sectors, so each 512-byte boundary is tried. No mount, no mtools.
+pub fn pe_machines_in_image(img: &[u8]) -> BTreeSet<&'static str> {
+    (0..img.len()).step_by(512).filter_map(|o| pe_machine(&img[o..])).collect()
+}
+
+/// The RPMs on media that are for neither `arch` nor noarch, and whether
+/// any is for `arch` at all.
+pub fn rpm_arch_problems(rpms: &[IsoRpm], arch: &str) -> Vec<String> {
+    let mut v: Vec<String> = rpms.iter().filter(|r| r.arch != arch && r.arch != "noarch").map(|r| format!("{} is {}", r.file, r.arch)).collect();
+    if !rpms.iter().any(|r| r.arch == arch) {
+        v.insert(0, format!("no {arch} RPM on the media"));
+    }
+    v
+}
+
+fn media_find(iso: &Path, pattern: &str) -> Result<Vec<String>, String> {
+    let o = Command::new("xorriso")
+        .args(["-osirrox", "on", "-indev"])
+        .arg(iso)
+        .args(["-find", "/", "-type", "f", "-name", pattern])
+        .output()
+        .map_err(|e| format!("running xorriso: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("xorriso could not list {}: {}", iso.display(), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().trim_matches('\'').to_string()).filter(|l| l.starts_with('/')).collect())
+}
+
+fn media_read(iso: &Path, inside: &str) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("sharukhan-media-{}-{}", std::process::id(), inside.replace('/', "_")));
+    let _ = fs::remove_file(&tmp);
+    let st = Command::new("xorriso")
+        .args(["-osirrox", "on", "-indev"])
+        .arg(iso)
+        .args(["-extract", inside])
+        .arg(&tmp)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("running xorriso: {e}"))?;
+    let b = if st.success() { fs::read(&tmp).map_err(|e| format!("{inside}: {e}")) } else { Err(format!("xorriso could not extract {inside}")) };
+    let _ = fs::remove_file(&tmp);
+    b
+}
+
+/// Whether the media are for `arch`: every RPM is `arch` or noarch (and one
+/// is `arch`); the EFI loaders - in the UEFI boot image (efiboot.img) and
+/// under EFI/BOOT on the media - are PE images for `arch`, and there is at
+/// least one; every kernel (`vmlinuz*`) that is a PE image (an EFI stub) is
+/// for `arch`. Returns the problems, and what was inspected.
+pub fn media_arch(iso: &Path, arch: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut bad = rpm_arch_problems(&iso_rpms(iso)?, arch);
+    let mut seen = Vec::new();
+    let mut loaders = 0;
+    for img in media_find(iso, "efiboot.img")? {
+        let m = pe_machines_in_image(&media_read(iso, &img)?);
+        loaders += m.len();
+        for x in &m {
+            if *x == arch {
+                seen.push(format!("{img}: {x} EFI loader"));
+            } else {
+                bad.push(format!("{img} holds a {x} EFI image"));
+            }
+        }
+    }
+    let mut files = media_find(iso, "*.efi")?;
+    files.extend(media_find(iso, "*.EFI")?);
+    files.retain(|p| p.to_ascii_lowercase().contains("/efi/boot/"));
+    files.sort();
+    files.dedup();
+    for l in &files {
+        loaders += 1;
+        match pe_machine(&media_read(iso, l)?) {
+            Some(m) if m == arch => seen.push(format!("{l}: {m}")),
+            Some(m) => bad.push(format!("{l} is a {m} EFI image")),
+            None => bad.push(format!("{l} is no PE image")),
+        }
+    }
+    if loaders == 0 {
+        bad.push("no EFI loader on the media (efiboot.img, EFI/BOOT)".into());
+    }
+    for k in media_find(iso, "vmlinuz*")? {
+        match pe_machine(&media_read(iso, &k)?) {
+            Some(m) if m == arch => seen.push(format!("{k}: {m}")),
+            Some(m) => bad.push(format!("{k} is a {m} kernel")),
+            None => seen.push(format!("{k}: no EFI stub, not inspected")),
+        }
+    }
+    Ok((bad, seen))
+}
+
 /// `git cat-file --batch` on one repository: one process for every read.
 struct Batch {
     child: Child,
@@ -1041,6 +1152,49 @@ pub fn cli(args: &[String]) -> u8 {
 
 #[cfg(test)]
 mod tests {
+
+    fn pe(machine: u16) -> Vec<u8> {
+        let mut b = vec![0u8; 0x100];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c] = 0x80;
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        b
+    }
+
+    /// On a real ISO (MC_TEST_ISO=<path> MC_TEST_ISO_ARCH=<arch>): its own
+    /// architecture passes, the other one does not.
+    #[test]
+    #[ignore]
+    fn a_real_isos_architecture_is_read() {
+        let (Ok(iso), Ok(arch)) = (std::env::var("MC_TEST_ISO"), std::env::var("MC_TEST_ISO_ARCH")) else { return };
+        let (bad, seen) = media_arch(Path::new(&iso), &arch).unwrap();
+        assert!(bad.is_empty() && !seen.is_empty(), "{bad:?} {seen:?}");
+        let other = if arch == "x86_64" { "aarch64" } else { "x86_64" };
+        let (bad, _) = media_arch(Path::new(&iso), other).unwrap();
+        assert!(bad.iter().any(|b| b.contains("EFI")) && bad.iter().any(|b| b.contains("RPM")), "{bad:?}");
+        eprintln!("{seen:?}");
+    }
+
+    #[test]
+    fn the_media_architecture_is_read_from_rpms_and_pe_headers() {
+        assert_eq!(pe_machine(&pe(0xaa64)), Some("aarch64"));
+        assert_eq!(pe_machine(&pe(0x8664)), Some("x86_64"));
+        assert_eq!(pe_machine(b"\x1f\x8b gzip kernel"), None);
+        let mut img = vec![0u8; 4096];
+        img[1024..1024 + 0x100].copy_from_slice(&pe(0xaa64));
+        img[3072..3072 + 0x100].copy_from_slice(&pe(0xaa64));
+        assert_eq!(pe_machines_in_image(&img).into_iter().collect::<Vec<_>>(), vec!["aarch64"]);
+        img[2048..2048 + 0x100].copy_from_slice(&pe(0x8664));
+        assert_eq!(pe_machines_in_image(&img).len(), 2, "an x86_64 loader among aarch64 ones is seen");
+        let rpm = |f: &str, a: &str| IsoRpm { arch: a.into(), file: f.into(), name: String::new(), version: String::new(), release: String::new() };
+        let ok = vec![rpm("bash-5.aarch64.rpm", "aarch64"), rpm("tzdata-1.noarch.rpm", "noarch")];
+        assert!(rpm_arch_problems(&ok, "aarch64").is_empty());
+        let mixed = vec![rpm("bash-5.x86_64.rpm", "x86_64"), rpm("tzdata-1.noarch.rpm", "noarch")];
+        let p = rpm_arch_problems(&mixed, "aarch64");
+        assert!(p[0].contains("no aarch64 RPM") && p[1].contains("bash-5.x86_64.rpm is x86_64"), "{p:?}");
+    }
+
     use super::*;
 
     #[test]
