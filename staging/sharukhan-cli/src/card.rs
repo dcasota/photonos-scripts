@@ -80,6 +80,7 @@ mod tests {
             net: crate::net::NetSpec::default(),
             firmware: "efi".into(),
             subrelease: None,
+            release: None,
         }
     }
 

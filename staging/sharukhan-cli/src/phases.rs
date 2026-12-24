@@ -278,6 +278,7 @@ pub fn cmd_build_iso(
         compose_only,
         hyperv,
         subrelease,
+        release: None,
     };
     // A cache hit starts nothing, so only an actual build waits for others.
     if let build::Plan::Build(_) = build::plan(cfg, &req, force, allow_build)? {

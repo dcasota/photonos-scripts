@@ -346,6 +346,7 @@ mod tests {
             net: crate::net::NetSpec::from_str(net).unwrap(),
             firmware: "efi".into(),
             subrelease: None,
+            release: None,
         }
     }
 

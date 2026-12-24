@@ -141,6 +141,7 @@ mod tests {
             net: crate::net::NetSpec::from_str("v4-dhcp-untag").unwrap(),
             firmware: "efi".into(),
             subrelease: None,
+            release: None,
         }
     }
 
