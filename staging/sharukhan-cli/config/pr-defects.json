@@ -1,6 +1,129 @@
 {
   "prs": [
     {
+      "pr": 19,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.8-3: interactive install, STIG package set, initrd locale",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "interactive-nonetype",
+          "summary": "interactive (no-kickstart) ISO install crashes: `_load_ks_config_*()` return `None`, `live` stamped on an empty config (upstream 72e0448d, v2.9)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "72e0448d1640c7b504d992714a0a0cecde9d1777"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "btrfs-progs",
+          "summary": "a btrfs partition does not add `btrfs-progs` to the package set (upstream 770ce982, v2.9)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "770ce982ded42df1048ce39335499d75d6b3e085"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tdnf-output",
+          "summary": "`Tdnf.execute(do_json=False)` inherits stdout/stderr: tdnf output overlays the curses UI and misses the log (upstream f1b15dd0, v2.9)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "f1b15dd0893c3be9eb96eff83b68598914177d1d"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "initrd-locale",
+          "summary": "`m_locale` writes /etc/locale.conf at POST_INSTALL, after the initramfs trigger ran dracut (`i18n_vars not set!`) (upstream 3f88041d, master after v2.9)",
+          "symptom_check": "install.no_i18n_error",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "3f88041d2df44b51b4dd853297305feeee0c2ef0"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stig-redundant",
+          "summary": "`KS_STIG_PACKAGES` lists `libselinux-utils`, `ntp`, `libgcrypt` (redundant); fix proposed upstream as vmware/photon-os-installer#47 (open)",
+          "symptom_check": "guest.stig_pkg_count",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "964162b4a23494bda4580dcbb5fbe4d0c7b3b2a0"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stig-media",
+          "summary": "isoBuilder does not put `KS_STIG_PACKAGES` / `--initrd-pkgs` on the media (`Error(1011)` on a minimal ISO); fix proposed upstream as vmware/photon-os-installer#49 (open)",
+          "symptom_check": "media.stig_packages",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "b5b16275171fb764241c881344bc9f052cc7a7ea"
+              ]
+            },
+            {
+              "kind": "upstream-file",
+              "path": "photon_installer/isoBuilder.py",
+              "fixed_if": {
+                "contains": "KS_STIG_PACKAGES"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 21,
+      "package": "aide",
+      "title": "aide 0.19-3: require libgcrypt >= 1.10.4 on subrelease 91+",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "libgcrypt-unversioned",
+          "summary": "aide requires libgcrypt unversioned: an installed libgcrypt 1.10.1 satisfies it and is never upgraded to the 1.10.4 aide is built against",
+          "symptom_check": "guest.aide_libgcrypt",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "aide.spec",
+              "applies_if": [
+                {
+                  "prefix": "Requires: libgcrypt"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "libgcrypt >="
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "pr": 22,
       "package": "systemd",
       "title": "systemd: render and systemd-journal groups, STIG variant",
@@ -100,6 +223,4697 @@
       ]
     },
     {
+      "pr": 23,
+      "package": "Linux-PAM",
+      "title": "specs: make STIG_HARDEN reachable instead of permanently pinned off (probes Linux-PAM only; libpwquality, openssh, shadow: see gaps-00.md)",
+      "defects": [
+        {
+          "id": "stig-define",
+          "summary": "Linux-PAM: a body `%define`/`%global STIG_HARDEN 0` beats `-D`, so the STIG variant is unreachable",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "Linux-PAM.spec",
+              "applies_if": [
+                {
+                  "contains": "STIG_HARDEN"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%define STIG_HARDEN 0"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "Linux-PAM.spec",
+              "applies_if": [
+                {
+                  "contains": "STIG_HARDEN"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%global STIG_HARDEN 0"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stig-define-libpwquality",
+          "summary": "libpwquality: a body `%define STIG_HARDEN 0` beats `-D`, so the STIG variant is unreachable",
+          "package": "libpwquality",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libpwquality.spec",
+              "applies_if": [
+                {
+                  "contains": "STIG_HARDEN"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%define STIG_HARDEN 0"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stig-define-openssh",
+          "summary": "openssh: a body `%define STIG_HARDEN 0` beats `-D`, so the STIG variant is unreachable",
+          "package": "openssh",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openssh.spec",
+              "applies_if": [
+                {
+                  "contains": "STIG_HARDEN"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%define STIG_HARDEN 0"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stig-define-shadow",
+          "summary": "shadow: a body `%define STIG_HARDEN 0` beats `-D`, so the STIG variant is unreachable",
+          "package": "shadow",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "shadow.spec",
+              "applies_if": [
+                {
+                  "contains": "STIG_HARDEN"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%define STIG_HARDEN 0"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 24,
+      "package": "linux",
+      "title": "linux, linux-esx: share the canister/.config logic via canister_config.inc",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "fips0-config-cleanup",
+          "summary": "linux.spec has no fips=0 branch: the `# CONFIG_GCC_PLUGIN_{MATCH,PAD}_CANISTER_STRUCTS is not set` lines of config_x86_64 stay in .config and the config-applicability guard fails %prep",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "linux.spec",
+              "present_if_all": [
+                {
+                  "contains": "CONFIG_GCC_PLUGIN_MATCH_CANISTER_STRUCTS is not set"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "/# CONFIG_GCC_PLUGIN_PAD_CANISTER_STRUCTS is not set/d"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "config_x86_64",
+              "applies_if": [
+                {
+                  "contains": "# CONFIG_GCC_PLUGIN_PAD_CANISTER_STRUCTS is not set"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "# CONFIG_GCC_PLUGIN_PAD_CANISTER_STRUCTS is not set"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 25,
+      "title": "spec-checker: sweep build toggles and subreleases, not just the default cell",
+      "defects": [
+        {
+          "id": "default-cell-only",
+          "summary": "check_spec.py parses each spec once, in the default cell; no toggle/subrelease matrix",
+          "probes": [
+            {
+              "kind": "tree-file",
+              "path": "support/spec-checker/check_spec.py",
+              "applies_if": [
+                {
+                  "contains": "def check_specs("
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "parse_matrix"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 26,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer: upgrade to v2.9",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "interactive-nonetype",
+          "summary": "interactive (no-kickstart) ISO install crashes: `_load_ks_config_*()` return `None`, `live` stamped on an empty config (upstream 72e0448d, v2.9)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "72e0448d1640c7b504d992714a0a0cecde9d1777"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "btrfs-progs",
+          "summary": "a btrfs partition does not add `btrfs-progs` to the package set (upstream 770ce982, v2.9)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "770ce982ded42df1048ce39335499d75d6b3e085"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tdnf-output",
+          "summary": "`Tdnf.execute(do_json=False)` inherits stdout/stderr: tdnf output overlays the curses UI and misses the log (upstream f1b15dd0, v2.9)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "f1b15dd0893c3be9eb96eff83b68598914177d1d"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "initrd-locale",
+          "summary": "`m_locale` writes /etc/locale.conf at POST_INSTALL, after the initramfs trigger ran dracut (`i18n_vars not set!`) (upstream 3f88041d, master after v2.9)",
+          "symptom_check": "install.no_i18n_error",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "3f88041d2df44b51b4dd853297305feeee0c2ef0"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stig-redundant",
+          "summary": "`KS_STIG_PACKAGES` lists `libselinux-utils`, `ntp`, `libgcrypt` (redundant); fix proposed upstream as vmware/photon-os-installer#47 (open)",
+          "symptom_check": "guest.stig_pkg_count",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "964162b4a23494bda4580dcbb5fbe4d0c7b3b2a0"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stig-media",
+          "summary": "isoBuilder does not put `KS_STIG_PACKAGES` / `--initrd-pkgs` on the media (`Error(1011)` on a minimal ISO); fix proposed upstream as vmware/photon-os-installer#49 (open)",
+          "symptom_check": "media.stig_packages",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "b5b16275171fb764241c881344bc9f052cc7a7ea"
+              ]
+            },
+            {
+              "kind": "upstream-file",
+              "path": "photon_installer/isoBuilder.py",
+              "fixed_if": {
+                "contains": "KS_STIG_PACKAGES"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 27,
+      "package": "kea",
+      "title": "kea: Add systemd units and fix keactrl config paths (keactrl defect: see gaps-00.md)",
+      "defects": [
+        {
+          "id": "no-units",
+          "summary": "kea ships no systemd unit for kea-dhcp4, kea-dhcp6, kea-dhcp-ddns",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "kea.spec",
+              "present_if_none": [
+                {
+                  "contains": "%{_unitdir}"
+                },
+                {
+                  "contains": ".service"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "keactrl-paths",
+          "summary": "keactrl's meson.build prefixes the absolute sysconfdir/localstatedir with `${prefix}/`, giving `/usr//etc` paths",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "src/bin/keactrl/meson.build",
+              "present_if_all": [
+                {
+                  "line": "keactrl_conf_data.set('sysconfdir', '${prefix}/' + SYSCONFDIR)"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 28,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.8-3: restrict sshd to FIPS-approved algorithms",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "sshd-not-fips",
+          "summary": "the installer leaves sshd's KexAlgorithms/Ciphers/MACs at the defaults, which include non-FIPS algorithms",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "photon_installer/installer.py",
+              "applies_if": [
+                {
+                  "contains": "class Installer"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "KexAlgorithms"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 29,
+      "package": "linux",
+      "title": "linux: make canister_build work against the current kernel (acvp/kat arch refusal: see gaps-00.md)",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "canister-series",
+          "summary": "with canister_build=1 the canister patch series (1000/1004/1006/1010) does not apply to the current 6.12 source at fuzz 0",
+          "probes": [
+            {
+              "kind": "series",
+              "defines": {
+                "canister_build": "1"
+              },
+              "applies_if": [
+                {
+                  "contains": "%if 0%{?canister_build}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "bss-ondx",
+          "summary": "gen_canister_relocs gives `.bss` (begin marker only) an ondx: sections after it are reversed against the wrong si[] entry and the canister fails its integrity check at boot",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "gen_canister_relocs.c",
+              "present_if_all": [
+                {
+                  "line": "\t\tsection_symbols[ndx]->ondx = ondx++;"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 30,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.9-1: restrict sshd to FIPS-approved algorithms",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "sshd-not-fips",
+          "summary": "the installer leaves sshd's KexAlgorithms/Ciphers/MACs at the defaults, which include non-FIPS algorithms",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "photon_installer/installer.py",
+              "applies_if": [
+                {
+                  "contains": "class Installer"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "KexAlgorithms"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 31,
+      "package": "stig-hardening",
+      "title": "stig-hardening: first-boot SELinux relabel, and FIPS PAM for the 2.1 playbook",
+      "defects": [
+        {
+          "id": "no-first-boot-relabel",
+          "summary": "the playbook enables SELinux but nothing relabels the file system on the first boot",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "tasks/photon.yml",
+              "present_if_none": [
+                {
+                  "contains": "selinux-relabel"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "v21-no-fipsinstall",
+          "summary": "2.1 playbook: no `openssl fipsinstall -out`, so the FIPS module has no configuration",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "tasks/photon.yml",
+              "applies_if": [
+                {
+                  "contains": "PHTN-50-000080 - Add audit=1 in /boot/grub2/grub.cfg"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "openssl fipsinstall -out"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "v21-no-ima-hash",
+          "summary": "2.1 playbook: no ima_hash=sha256 next to fips=1",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "tasks/photon.yml",
+              "applies_if": [
+                {
+                  "contains": "PHTN-50-000080 - Add audit=1 in /boot/grub2/grub.cfg"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "ima_hash="
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "v21-preauth-undefined",
+          "summary": "2.1 playbook: `preauthsearch == \"\"` fails when the search registered nothing (no `| default('')`)",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "tasks/photon.yml",
+              "present_if_all": [
+                {
+                  "contains": "preauthsearch == \"\""
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 34,
+      "title": "spec-checker: check a spec as the subrelease being checked sees it",
+      "defects": [
+        {
+          "id": "altered-spec-subrelease-blind",
+          "summary": "sibling specs are read through create_altered_spec() without the subrelease, inlining %include one level",
+          "probes": [
+            {
+              "kind": "tree-file",
+              "path": "support/spec-checker/check_spec.py",
+              "present_if_all": [
+                {
+                  "contains": "fn = create_altered_spec(f\"{dirname}/{fn}\")"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 35,
+      "title": "spec-generator: read kernel specs as the current subrelease sees them",
+      "defects": [
+        {
+          "id": "first-version-wins",
+          "summary": "the generator takes the first Version:/Release: and evaluates one build_if comparison only",
+          "probes": [
+            {
+              "kind": "tree-file",
+              "path": "support/spec-generator/create-kernel-deps-specs-from-template.py",
+              "present_if_all": [
+                {
+                  "contains": "build_for_value.strip()"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 36,
+      "package": "linux",
+      "title": "linux, linux-esx: build every 5.0 subrelease from one spec",
+      "defects": [
+        {
+          "id": "split-kernel-spec",
+          "summary": "the kernel spec is split into per-subrelease copies (`%global build_if`), so every non-kernel-specific change has to be made in each copy",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "linux.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%global build_if"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 37,
+      "title": "package-builder: let a sans-snapshot BuildRequires see a locally built package",
+      "defects": [
+        {
+          "id": "sans-snapshot-no-local",
+          "summary": "_installExtraToolchainRPMS installs sans-snapshot ExtraBRs from `packages` only, never REPO_LOCAL",
+          "probes": [
+            {
+              "kind": "tree-file",
+              "path": "support/package-builder/ToolChainUtils.py",
+              "applies_if": [
+                {
+                  "contains": "def _installExtraToolchainRPMS"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "REPO_LOCAL"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 38,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.9-1: build the BIOS El Torito image with the theme's image loaders",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "eltorito-no-png",
+          "summary": "the BIOS El Torito grub image has no png/tga modules, so the theme's images do not load",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "photon_installer/isoBuilder.py",
+              "applies_if": [
+                {
+                  "contains": "i386-pc-eltorito"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "f\"png tga\""
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 39,
+      "package": "fuse3",
+      "title": "fuse3: fuse_main() returns 0 when a signal stops the file system",
+      "defects": [
+        {
+          "id": "signal-exit-8",
+          "summary": "fuse_main_real_versioned() turns every nonzero loop result, including a SIGTERM stop, into exit status 8",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "lib/helper.c",
+              "present_if_all": [
+                {
+                  "line": "\tif (res)"
+                },
+                {
+                  "line": "\t\tres = 8;"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 40,
+      "package": "audit",
+      "title": "audit: -b 8192 in audit.STIG.rules",
+      "defects": [
+        {
+          "id": "stig-backlog-640",
+          "summary": "audit.STIG.rules sets the kernel audit backlog to 640: an rpm transaction under its perm_mod rules overflows it (audit_lost)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "audit.STIG.rules",
+              "present_if_all": [
+                {
+                  "line": "-b 640"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 41,
+      "package": "apparmor",
+      "title": "apparmor: aa-exec: terminate the long option array",
+      "defects": [
+        {
+          "id": "long-opts-unterminated",
+          "summary": "aa-exec's long_opts has no {NULL, 0, 0, 0} entry; an unknown long option makes getopt_long() read past it (SIGSEGV)",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "binutils/aa_exec.c",
+              "applies_if": [
+                {
+                  "contains": "{\"verbose\", no_argument, 0, 'v'},"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "{NULL, 0,"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 42,
+      "package": "cassandra",
+      "title": "cassandra: let the tools find their installation; ship stop-server as an example",
+      "defects": [
+        {
+          "id": "tools-include",
+          "summary": "tools/bin/* goes to /usr/bin with tools/bin's own cassandra.in.sh, which takes CASSANDRA_HOME from /usr/bin/../..",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "cassandra.spec",
+              "present_if_all": [
+                {
+                  "contains": "tools/bin/* %{buildroot}%{_bindir}"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "tools/bin/%{name}.in.sh"
+                },
+                {
+                  "contains": "tools/bin/cassandra.in.sh"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "include-home",
+          "summary": "the installed cassandra.in.sh derives CASSANDRA_HOME/CASSANDRA_CONF from the script's location, not /var/opt/cassandra and /etc/cassandra",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "cassandra.spec",
+              "present_if_all": [
+                {
+                  "contains": "bin/%{name}.in.sh %{buildroot}%{_datadir}/%{name}/"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "%{_datadir}/%{name}/%{name}.in.sh"
+                },
+                {
+                  "contains": "%{_datadir}/cassandra/cassandra.in.sh"
+                },
+                {
+                  "contains": "/usr/share/cassandra/cassandra.in.sh"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "fqltool-jar",
+          "summary": "fqltool.jar is not installed: fqltool cannot load its classes",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "cassandra.spec",
+              "present_if_all": [
+                {
+                  "contains": "build/tools/lib/stress.jar"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "fqltool.jar"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "stop-server",
+          "summary": "upstream's example bin/stop-server (no #! line) is installed as /usr/bin/stop-server",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "cassandra.spec",
+              "present_if_all": [
+                {
+                  "contains": "cp -p bin/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "stop-server"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 43,
+      "package": "llvm",
+      "title": "llvm: ship libscanbuild and libear with clang",
+      "defects": [
+        {
+          "id": "scanbuild-in-devel",
+          "summary": "libscanbuild and libear sit in clang-devel, but scan-build (clang) imports them",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "llvm.spec",
+              "section": "%files -n clang-devel",
+              "present_if_all": [
+                {
+                  "line": "%{python3_sitelib}/libscanbuild"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "scanbuild-in-devel-90",
+          "summary": "SPECS/90/clang: libscanbuild and libear sit in clang-devel",
+          "package": "clang",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "clang.spec",
+              "section": "%files devel",
+              "present_if_all": [
+                {
+                  "line": "%{python3_sitelib}/libscanbuild"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 44,
+      "package": "dwarves",
+      "title": "dwarves: backport the dtagnames, prefcnt and syscse crash fixes; require diffutils",
+      "defects": [
+        {
+          "id": "btfdiff-diffutils",
+          "summary": "btfdiff runs diff, but dwarves does not require diffutils",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "dwarves.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: diffutils"
+                },
+                {
+                  "prefix": "Requires:  diffutils"
+                },
+                {
+                  "prefix": "Requires:   diffutils"
+                },
+                {
+                  "prefix": "Requires:    diffutils"
+                },
+                {
+                  "prefix": "Requires:     diffutils"
+                },
+                {
+                  "prefix": "Requires:      diffutils"
+                },
+                {
+                  "prefix": "Requires:       diffutils"
+                },
+                {
+                  "prefix": "Requires:        diffutils"
+                },
+                {
+                  "prefix": "Requires:         diffutils"
+                },
+                {
+                  "prefix": "Requires:          diffutils"
+                },
+                {
+                  "prefix": "Requires:           diffutils"
+                },
+                {
+                  "prefix": "Requires:            diffutils"
+                },
+                {
+                  "prefix": "Requires:             diffutils"
+                },
+                {
+                  "prefix": "Requires:              diffutils"
+                },
+                {
+                  "prefix": "Requires:               diffutils"
+                },
+                {
+                  "prefix": "Requires:                diffutils"
+                },
+                {
+                  "prefix": "Requires:\tdiffutils"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tools-null-conf-load",
+          "summary": "dtagnames, prefcnt and syscse pass a NULL conf_load and segfault",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "f86ed770b5396cd510660fb455415ac92083c7f6",
+                "90201c2bde4b0ca83cb07b7cc500885444ecef05",
+                "b2e0f084eca03613ce55dcbcac11bb58821f7b2d"
+              ],
+              "repo": "https://git.kernel.org/pub/scm/devel/pahole/pahole.git",
+              "rev": "v%{version}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 45,
+      "package": "gcc",
+      "title": "gcc: require binutils and glibc-devel",
+      "defects": [
+        {
+          "id": "no-binutils",
+          "summary": "gcc does not require binutils: the driver cannot run as/ld",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "gcc.spec",
+              "present_if_none": [
+                {
+                  "prefix": "Requires: binutils"
+                },
+                {
+                  "prefix": "Requires:  binutils"
+                },
+                {
+                  "prefix": "Requires:   binutils"
+                },
+                {
+                  "prefix": "Requires:    binutils"
+                },
+                {
+                  "prefix": "Requires:     binutils"
+                },
+                {
+                  "prefix": "Requires:      binutils"
+                },
+                {
+                  "prefix": "Requires:       binutils"
+                },
+                {
+                  "prefix": "Requires:        binutils"
+                },
+                {
+                  "prefix": "Requires:         binutils"
+                },
+                {
+                  "prefix": "Requires:          binutils"
+                },
+                {
+                  "prefix": "Requires:           binutils"
+                },
+                {
+                  "prefix": "Requires:            binutils"
+                },
+                {
+                  "prefix": "Requires:             binutils"
+                },
+                {
+                  "prefix": "Requires:              binutils"
+                },
+                {
+                  "prefix": "Requires:               binutils"
+                },
+                {
+                  "prefix": "Requires:                binutils"
+                },
+                {
+                  "prefix": "Requires:\tbinutils"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "no-glibc-devel",
+          "summary": "gcc does not require glibc-devel: no crt*.o, libc.so or C headers",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "gcc.spec",
+              "present_if_none": [
+                {
+                  "prefix": "Requires: glibc-devel"
+                },
+                {
+                  "prefix": "Requires:  glibc-devel"
+                },
+                {
+                  "prefix": "Requires:   glibc-devel"
+                },
+                {
+                  "prefix": "Requires:    glibc-devel"
+                },
+                {
+                  "prefix": "Requires:     glibc-devel"
+                },
+                {
+                  "prefix": "Requires:      glibc-devel"
+                },
+                {
+                  "prefix": "Requires:       glibc-devel"
+                },
+                {
+                  "prefix": "Requires:        glibc-devel"
+                },
+                {
+                  "prefix": "Requires:         glibc-devel"
+                },
+                {
+                  "prefix": "Requires:          glibc-devel"
+                },
+                {
+                  "prefix": "Requires:           glibc-devel"
+                },
+                {
+                  "prefix": "Requires:            glibc-devel"
+                },
+                {
+                  "prefix": "Requires:             glibc-devel"
+                },
+                {
+                  "prefix": "Requires:              glibc-devel"
+                },
+                {
+                  "prefix": "Requires:               glibc-devel"
+                },
+                {
+                  "prefix": "Requires:                glibc-devel"
+                },
+                {
+                  "prefix": "Requires:\tglibc-devel"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 46,
+      "package": "glibc",
+      "title": "glibc: refresh the linker cache with a file trigger; glibc-tools requires perl",
+      "defects": [
+        {
+          "id": "ldconfig-trigger",
+          "summary": "no file trigger runs ldconfig when another package adds or removes libraries in /lib, /lib64, /usr/lib, /usr/lib64",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "glibc.spec",
+              "present_if_none": [
+                {
+                  "prefix": "%transfiletriggerin"
+                },
+                {
+                  "prefix": "%filetriggerin"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tools-perl",
+          "summary": "glibc-tools (2.43, subrelease 91+) ships the Perl-run mtrace without requiring perl",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "glibc.spec",
+              "applies_if": [
+                {
+                  "line": "%global build_if %{photon_subrelease} >= 91"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/mtrace"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: perl"
+                },
+                {
+                  "prefix": "Requires:  perl"
+                },
+                {
+                  "prefix": "Requires:   perl"
+                },
+                {
+                  "prefix": "Requires:    perl"
+                },
+                {
+                  "prefix": "Requires:     perl"
+                },
+                {
+                  "prefix": "Requires:      perl"
+                },
+                {
+                  "prefix": "Requires:       perl"
+                },
+                {
+                  "prefix": "Requires:        perl"
+                },
+                {
+                  "prefix": "Requires:         perl"
+                },
+                {
+                  "prefix": "Requires:          perl"
+                },
+                {
+                  "prefix": "Requires:           perl"
+                },
+                {
+                  "prefix": "Requires:            perl"
+                },
+                {
+                  "prefix": "Requires:             perl"
+                },
+                {
+                  "prefix": "Requires:              perl"
+                },
+                {
+                  "prefix": "Requires:               perl"
+                },
+                {
+                  "prefix": "Requires:                perl"
+                },
+                {
+                  "prefix": "Requires:\tperl"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 47,
+      "package": "calico",
+      "title": "calico, cri-tools, glide: build with the package version",
+      "defects": [
+        {
+          "id": "calico-buildinfo",
+          "summary": "calico components are built without the buildinfo version (-X .../pkg/buildinfo.Version), so they print an empty version",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "calico.spec",
+              "present_if_all": [
+                {
+                  "contains": "go build"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "pkg/buildinfo.Version="
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "cri-tools-make-version",
+          "summary": "cri-tools: the Makefile takes VERSION from `git describe` of the %autosetup -Sgit repository, so crictl reports `<hash>-dirty`",
+          "package": "cri-tools",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "cri-tools.spec",
+              "present_if_all": [
+                {
+                  "contains": "%autosetup -Sgit"
+                },
+                {
+                  "prefix": "make install"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "VERSION="
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "glide-install-rebuild",
+          "summary": "glide: `make install` in %install rebuilds glide with an empty VERSION from `git describe`",
+          "package": "glide",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "glide.spec",
+              "present_if_all": [
+                {
+                  "prefix": "make install"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 48,
+      "package": "grub2",
+      "title": "grub2: grub2-kbdcomp: define PACKAGE_NAME and PACKAGE_VERSION",
+      "defects": [
+        {
+          "id": "kbdcomp-version-empty",
+          "summary": "grub-kbdcomp prints `${PACKAGE_NAME} ${PACKAGE_VERSION}`, which the script never defines: `grub2-kbdcomp ()`",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "util/grub-kbdcomp.in",
+              "applies_if": [
+                {
+                  "contains": "${PACKAGE_VERSION}"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "PACKAGE_VERSION="
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 49,
+      "package": "iptables",
+      "title": "iptables: package the alternatives-managed commands as ghost files",
+      "defects": [
+        {
+          "id": "alternatives-links-shipped",
+          "summary": "the twelve alternatives-managed commands are shipped as real links by the %{_sbindir}/* glob, so rpm -V always reports them",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "iptables.spec",
+              "present_if_all": [
+                {
+                  "contains": "alternatives --install %{_sbindir}/${target}"
+                },
+                {
+                  "line": "%{_sbindir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "%ghost"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 50,
+      "package": "jq",
+      "title": "jq: report the version",
+      "defects": [
+        {
+          "id": "empty-version",
+          "summary": "configure.ac takes the version from scripts/version (git describe); the tag archive is no git checkout and nothing sets it, so jq --version prints 'jq-'",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "jq.spec",
+              "present_if_all": [
+                {
+                  "contains": "-n %{name}-%{name}-%{version}"
+                },
+                {
+                  "prefix": "autoreconf"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "scripts/version"
+                },
+                {
+                  "contains": "jq_version"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 51,
+      "package": "kubernetes",
+      "title": "kubernetes: build pause with its version",
+      "defects": [
+        {
+          "id": "pause-version",
+          "summary": "pause.c is compiled without -DVERSION, so pause -V prints HEAD",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "kubernetes.spec",
+              "present_if_all": [
+                {
+                  "contains": "linux/pause.c"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "-DVERSION"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 52,
+      "package": "libcbor",
+      "title": "libcbor: build the release configuration, without sanitizers",
+      "defects": [
+        {
+          "id": "sanitizers",
+          "summary": "Debug build with SANITIZE at its default ON: libcbor links ASan/UBSan into itself and everything that loads it",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libcbor.spec",
+              "present_if_all": [
+                {
+                  "contains": "-DCMAKE_BUILD_TYPE=Debug"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "-DSANITIZE=OFF"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "debug-build",
+          "summary": "the shipped library is the Debug configuration (-O0, DEBUG defined)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libcbor.spec",
+              "present_if_all": [
+                {
+                  "contains": "-DCMAKE_BUILD_TYPE=Debug"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 53,
+      "package": "libvirt",
+      "title": "libvirt: require dnsmasq, dmidecode and gettext; add systemd scriptlets",
+      "defects": [
+        {
+          "id": "no-dnsmasq",
+          "summary": "the network driver runs dnsmasq, which libvirt does not require",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libvirt.spec",
+              "present_if_none": [
+                {
+                  "prefix": "Requires: dnsmasq"
+                },
+                {
+                  "prefix": "Requires:  dnsmasq"
+                },
+                {
+                  "prefix": "Requires:   dnsmasq"
+                },
+                {
+                  "prefix": "Requires:    dnsmasq"
+                },
+                {
+                  "prefix": "Requires:     dnsmasq"
+                },
+                {
+                  "prefix": "Requires:      dnsmasq"
+                },
+                {
+                  "prefix": "Requires:       dnsmasq"
+                },
+                {
+                  "prefix": "Requires:        dnsmasq"
+                },
+                {
+                  "prefix": "Requires:         dnsmasq"
+                },
+                {
+                  "prefix": "Requires:          dnsmasq"
+                },
+                {
+                  "prefix": "Requires:           dnsmasq"
+                },
+                {
+                  "prefix": "Requires:            dnsmasq"
+                },
+                {
+                  "prefix": "Requires:             dnsmasq"
+                },
+                {
+                  "prefix": "Requires:              dnsmasq"
+                },
+                {
+                  "prefix": "Requires:               dnsmasq"
+                },
+                {
+                  "prefix": "Requires:                dnsmasq"
+                },
+                {
+                  "prefix": "Requires:\tdnsmasq"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "no-dmidecode",
+          "summary": "the daemons run dmidecode, which libvirt does not require",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libvirt.spec",
+              "present_if_none": [
+                {
+                  "prefix": "Requires: dmidecode"
+                },
+                {
+                  "prefix": "Requires:  dmidecode"
+                },
+                {
+                  "prefix": "Requires:   dmidecode"
+                },
+                {
+                  "prefix": "Requires:    dmidecode"
+                },
+                {
+                  "prefix": "Requires:     dmidecode"
+                },
+                {
+                  "prefix": "Requires:      dmidecode"
+                },
+                {
+                  "prefix": "Requires:       dmidecode"
+                },
+                {
+                  "prefix": "Requires:        dmidecode"
+                },
+                {
+                  "prefix": "Requires:         dmidecode"
+                },
+                {
+                  "prefix": "Requires:          dmidecode"
+                },
+                {
+                  "prefix": "Requires:           dmidecode"
+                },
+                {
+                  "prefix": "Requires:            dmidecode"
+                },
+                {
+                  "prefix": "Requires:             dmidecode"
+                },
+                {
+                  "prefix": "Requires:              dmidecode"
+                },
+                {
+                  "prefix": "Requires:               dmidecode"
+                },
+                {
+                  "prefix": "Requires:                dmidecode"
+                },
+                {
+                  "prefix": "Requires:\tdmidecode"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "no-gettext",
+          "summary": "libvirt-guests.sh sources gettext.sh, but libvirt does not require gettext",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libvirt.spec",
+              "present_if_none": [
+                {
+                  "prefix": "Requires: gettext"
+                },
+                {
+                  "prefix": "Requires:  gettext"
+                },
+                {
+                  "prefix": "Requires:   gettext"
+                },
+                {
+                  "prefix": "Requires:    gettext"
+                },
+                {
+                  "prefix": "Requires:     gettext"
+                },
+                {
+                  "prefix": "Requires:      gettext"
+                },
+                {
+                  "prefix": "Requires:       gettext"
+                },
+                {
+                  "prefix": "Requires:        gettext"
+                },
+                {
+                  "prefix": "Requires:         gettext"
+                },
+                {
+                  "prefix": "Requires:          gettext"
+                },
+                {
+                  "prefix": "Requires:           gettext"
+                },
+                {
+                  "prefix": "Requires:            gettext"
+                },
+                {
+                  "prefix": "Requires:             gettext"
+                },
+                {
+                  "prefix": "Requires:              gettext"
+                },
+                {
+                  "prefix": "Requires:               gettext"
+                },
+                {
+                  "prefix": "Requires:                gettext"
+                },
+                {
+                  "prefix": "Requires:\tgettext"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "no-unit-scriptlets",
+          "summary": "no systemd scriptlets: an erase stops nothing, an upgrade restarts nothing",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libvirt.spec",
+              "present_if_none": [
+                {
+                  "contains": "%systemd_post"
+                },
+                {
+                  "contains": "%systemd_preun"
+                },
+                {
+                  "contains": "%systemd_postun"
+                },
+                {
+                  "contains": "try-restart"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "networks-outlive-erase",
+          "summary": "active virtual networks (dnsmasq, bridge, firewall rules) survive an erase of libvirt",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libvirt.spec",
+              "present_if_none": [
+                {
+                  "contains": "net-destroy"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "rewritten-config-replaced",
+          "summary": "nwfilter XMLs and the default network, which libvirt rewrites, are not %config(noreplace): an upgrade replaces them",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "libvirt.spec",
+              "present_if_all": [
+                {
+                  "contains": "qemu/networks/default.xml"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "%config(noreplace) %{_sysconfdir}/%{name}/qemu/networks/default.xml"
+                },
+                {
+                  "contains": "%config(noreplace) %{_sysconfdir}/libvirt/qemu/networks/default.xml"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 54,
+      "package": "linux",
+      "title": "linux-esx: package the files depmod generates as %ghost",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "depmod-files-shipped",
+          "summary": "linux-esx ships the depmod output of modules_install, which names x.ko before compression (x.ko.xz installed): rpm -V always fails",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "linux-esx.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_modulesdir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "%ghost %{_modulesdir}/modules."
+                },
+                {
+                  "contains": "%{_modulesdir}/modules.dep"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 55,
+      "package": "linuxptp",
+      "title": "linuxptp: phc2sys exits cleanly when stopped while waiting for ptp4l",
+      "defects": [
+        {
+          "id": "poll-eintr-error",
+          "summary": "a SIGTERM during pmc_agent's poll() logs `poll failed` and phc2sys exits 255 instead of 0",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "pmc_agent.c",
+              "present_if_all": [
+                {
+                  "line": "\t\t\tpr_err(\"poll failed\");"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "\t\t\tif (errno != EINTR)"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 56,
+      "package": "lxcfs",
+      "title": "lxcfs: unmount with fusermount3 in lxcfs.service",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "fusermount-missing",
+          "summary": "lxcfs.service's ExecStopPost runs /bin/fusermount, which fuse3 does not ship",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "config/init/systemd/lxcfs.service.in",
+              "present_if_all": [
+                {
+                  "contains": "/bin/fusermount -u"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 57,
+      "package": "mariadb",
+      "title": "mariadb: ship each tool where it can run",
+      "defects": [
+        {
+          "id": "dbd-tools",
+          "summary": "mytop, mariadb-setpermission, mariadb-hotcopy, mariadb-convert-table-format (and mysql_* aliases) are shipped, but need a DBD::mysql/DBD::MariaDB driver the spec never pulls in",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "mariadb.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/mytop"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "DBD"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "mariadb.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/%{name}-setpermission"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "DBD"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tools-in-wrong-package",
+          "summary": "mariadbd-safe(-helper) ship in the client package, my_print_defaults in the server",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "mariadb.spec",
+              "section": "%files",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/mariadbd-safe"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "mariadb.spec",
+              "section": "%files server",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/my_print_defaults"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 58,
+      "package": "mkinitcpio",
+      "title": "mkinitcpio: build with the version",
+      "defects": [
+        {
+          "id": "empty-version",
+          "summary": "the cgit snapshot has no VERSION file and no git: mkinitcpio/lsinitcpio --version print no version",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "mkinitcpio.spec",
+              "present_if_all": [
+                {
+                  "contains": "/snapshot/%{name}-%{version}.tar.gz"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "VERSION"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 59,
+      "package": "net-snmp",
+      "title": "net-snmp: ship the MIBs with the tools, and the Perl tools with their modules",
+      "defects": [
+        {
+          "id": "perl-tools-without-modules",
+          "summary": "main package ships mib2c, mib2c-update, snmp-bridge-mib (whole `%{_bindir}`) without requiring net-snmp-perl, whose NetSNMP modules they load",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "net-snmp.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "%exclude %{_bindir}/mib2c"
+                },
+                {
+                  "line": "%exclude %{_bindir}/snmp-bridge-mib"
+                },
+                {
+                  "prefix": "Requires: %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:  %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:   %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:    %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:     %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:      %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:       %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:        %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:         %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:          %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:           %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:            %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:             %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:              %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:               %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:                %{name}-perl"
+                },
+                {
+                  "prefix": "Requires:\t%{name}-perl"
+                },
+                {
+                  "prefix": "Requires: net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:  net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:   net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:    net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:     net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:      net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:       net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:        net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:         net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:          net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:           net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:            net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:             net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:              net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:               net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:                net-snmp-perl"
+                },
+                {
+                  "prefix": "Requires:\tnet-snmp-perl"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tkmib-shipped",
+          "summary": "tkmib (Perl/Tk) is shipped; Photon ships no perl-Tk, so it can only fail",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "net-snmp.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "tkmib"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "checkbandwidth-shipped",
+          "summary": "checkbandwidth is shipped; it needs Mail::Sender, which Photon does not ship",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "net-snmp.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "checkbandwidth"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "devel-owns-perl-modules",
+          "summary": "net-snmp-devel lists `%{_libdir}/perl5`, the Perl modules net-snmp-perl already ships",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "net-snmp.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_libdir}/perl5"
+                },
+                {
+                  "contains": "-f net-snmp-perl-files"
+                }
+              ]
+            },
+            {
+              "kind": "rpm-overlap",
+              "packages": [
+                "net-snmp-devel",
+                "net-snmp-perl"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "mibs-in-devel",
+          "summary": "the MIBs and mib2c templates sit in net-snmp-devel, so the tools resolve no MIB names",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "net-snmp.spec",
+              "section": "%files devel",
+              "present_if_all": [
+                {
+                  "line": "%{_datadir}/snmp/mibs"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 60,
+      "package": "nss-pam-ldapd",
+      "title": "nss-pam-ldapd: fix nslcd abort on stop",
+      "defects": [
+        {
+          "id": "shutdown-abort",
+          "summary": "nslcd aborts on every stop (FD_SET(-1) after the main thread resets nslcd_serversocket); fixed upstream in 0.9.13 (b7841fc, ed4041c)",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "nslcd/nslcd.c",
+              "present_if_all": [
+                {
+                  "line": "  nslcd_serversocket = -1;"
+                }
+              ]
+            },
+            {
+              "kind": "upstream",
+              "commits": [
+                "b7841fc5647fafcea9258e13190ee2058dd4e7b0",
+                "ed4041ca4cd8a7642340b791f3782d2df52c1a8e"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 61,
+      "package": "ntpsec",
+      "title": "ntpsec: require python3-ntp, drop ignored restrict flags, ghost the drift file",
+      "defects": [
+        {
+          "id": "python-module-unrequired",
+          "summary": "ntpq, ntpdig, ntptrace, ntpwait... ship in ntpsec but import the ntp module of python3-ntp, which ntpsec does not require",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "ntpsec.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/ntp*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-ntp"
+                },
+                {
+                  "prefix": "Requires:  python3-ntp"
+                },
+                {
+                  "prefix": "Requires:   python3-ntp"
+                },
+                {
+                  "prefix": "Requires:    python3-ntp"
+                },
+                {
+                  "prefix": "Requires:     python3-ntp"
+                },
+                {
+                  "prefix": "Requires:      python3-ntp"
+                },
+                {
+                  "prefix": "Requires:       python3-ntp"
+                },
+                {
+                  "prefix": "Requires:        python3-ntp"
+                },
+                {
+                  "prefix": "Requires:         python3-ntp"
+                },
+                {
+                  "prefix": "Requires:          python3-ntp"
+                },
+                {
+                  "prefix": "Requires:           python3-ntp"
+                },
+                {
+                  "prefix": "Requires:            python3-ntp"
+                },
+                {
+                  "prefix": "Requires:             python3-ntp"
+                },
+                {
+                  "prefix": "Requires:              python3-ntp"
+                },
+                {
+                  "prefix": "Requires:               python3-ntp"
+                },
+                {
+                  "prefix": "Requires:                python3-ntp"
+                },
+                {
+                  "prefix": "Requires:\tpython3-ntp"
+                },
+                {
+                  "prefix": "Requires: python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:  python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:   python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:    python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:     python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:      python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:       python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:        python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:         python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:          python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:           python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:            python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:             python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:              python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:               python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:                python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:\tpython3-%{name}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "restrict-notrap",
+          "summary": "generated ntp.conf uses `notrap`, removed by ntpsec (`restrict notrap ignored` at error priority)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "ntpsec.spec",
+              "present_if_all": [
+                {
+                  "prefix": "restrict default"
+                },
+                {
+                  "contains": "notrap"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "restrict-nopeer",
+          "summary": "generated ntp.conf uses `nopeer`, removed by ntpsec (`restrict nopeer ignored` at error priority)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "ntpsec.spec",
+              "present_if_all": [
+                {
+                  "prefix": "restrict default"
+                },
+                {
+                  "contains": "nopeer"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "empty-drift-file",
+          "summary": "an empty /var/lib/ntp/ntp.drift is shipped as a real file where ntp.conf points ntpd (`format error frequency file`)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "ntpsec.spec",
+              "applies_if": [
+                {
+                  "line": "driftfile /var/lib/ntp/ntp.drift"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%attr(644,ntp,ntp) %{_sharedstatedir}/ntp/ntp.drift"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 62,
+      "package": "openldap",
+      "title": "openldap: backport ITS#10130, fail cleanly when no password can be read",
+      "defects": [
+        {
+          "id": "getpassphrase-null",
+          "summary": "slappasswd/ldappasswd/ldapvc and -W use getpassphrase()'s NULL unchecked (ITS#10130, fixed in 2.6.7, 8cb36ebc4918)",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "servers/slapd/slappasswd.c",
+              "present_if_all": [
+                {
+                  "contains": "ch_strdup(getpassphrase("
+                }
+              ]
+            },
+            {
+              "kind": "upstream",
+              "commits": [
+                "8cb36ebc491868e638e0c7ccc7e529db762b6483"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 63,
+      "package": "openscap",
+      "title": "openscap: ship oscap-docker in openscap-python3, require docker-py3",
+      "defects": [
+        {
+          "id": "oscap-docker-in-main",
+          "summary": "main package ships oscap-docker (via `%{_bindir}/*`) while its oscap_docker_python module is in openscap-python3",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openscap.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "oscap-docker"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "docker-sdk-unrequired",
+          "summary": "nothing requires docker-py3, which oscap_docker_python imports",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openscap.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files python3"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: docker-py3"
+                },
+                {
+                  "prefix": "Requires:  docker-py3"
+                },
+                {
+                  "prefix": "Requires:   docker-py3"
+                },
+                {
+                  "prefix": "Requires:    docker-py3"
+                },
+                {
+                  "prefix": "Requires:     docker-py3"
+                },
+                {
+                  "prefix": "Requires:      docker-py3"
+                },
+                {
+                  "prefix": "Requires:       docker-py3"
+                },
+                {
+                  "prefix": "Requires:        docker-py3"
+                },
+                {
+                  "prefix": "Requires:         docker-py3"
+                },
+                {
+                  "prefix": "Requires:          docker-py3"
+                },
+                {
+                  "prefix": "Requires:           docker-py3"
+                },
+                {
+                  "prefix": "Requires:            docker-py3"
+                },
+                {
+                  "prefix": "Requires:             docker-py3"
+                },
+                {
+                  "prefix": "Requires:              docker-py3"
+                },
+                {
+                  "prefix": "Requires:               docker-py3"
+                },
+                {
+                  "prefix": "Requires:                docker-py3"
+                },
+                {
+                  "prefix": "Requires:\tdocker-py3"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "requests-unrequired",
+          "summary": "nothing requires python3-requests, which oscap_docker_python imports",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openscap.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files python3"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-requests"
+                },
+                {
+                  "prefix": "Requires:  python3-requests"
+                },
+                {
+                  "prefix": "Requires:   python3-requests"
+                },
+                {
+                  "prefix": "Requires:    python3-requests"
+                },
+                {
+                  "prefix": "Requires:     python3-requests"
+                },
+                {
+                  "prefix": "Requires:      python3-requests"
+                },
+                {
+                  "prefix": "Requires:       python3-requests"
+                },
+                {
+                  "prefix": "Requires:        python3-requests"
+                },
+                {
+                  "prefix": "Requires:         python3-requests"
+                },
+                {
+                  "prefix": "Requires:          python3-requests"
+                },
+                {
+                  "prefix": "Requires:           python3-requests"
+                },
+                {
+                  "prefix": "Requires:            python3-requests"
+                },
+                {
+                  "prefix": "Requires:             python3-requests"
+                },
+                {
+                  "prefix": "Requires:              python3-requests"
+                },
+                {
+                  "prefix": "Requires:               python3-requests"
+                },
+                {
+                  "prefix": "Requires:                python3-requests"
+                },
+                {
+                  "prefix": "Requires:\tpython3-requests"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 64,
+      "package": "openssl",
+      "title": "openssl: do not verify the content of distro.cnf",
+      "defects": [
+        {
+          "id": "distro-cnf-verified",
+          "summary": "distro.cnf, rewritten by the FIPS provider's and openssl-libs' scriptlets, is packaged with its digest verified (`rpm -V` reports S.5....T.)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openssl.spec",
+              "present_if_all": [
+                {
+                  "contains": "%{_sysconfdir}/ssl/distro.cnf"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "%verify(not md5"
+                },
+                {
+                  "contains": "%ghost %{_sysconfdir}/ssl/distro.cnf"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 65,
+      "package": "open-vm-tools",
+      "title": "open-vm-tools: vmware-alias-import: use the arguments left after option parsing",
+      "defects": [
+        {
+          "id": "alias-import-argv",
+          "summary": "vgauthImport main() tests argc and passes argv[1] after g_option_context_parse() rewrote the shared array: `vmware-alias-import -v` segfaults",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "open-vm-tools/vgauthImport/vgauthImport.c",
+              "present_if_all": [
+                {
+                  "contains": "ProcessNamespace(argv[1]"
+                }
+              ]
+            },
+            {
+              "kind": "upstream-file",
+              "path": "open-vm-tools/vgauthImport/vgauthImport.c",
+              "fixed_if": {
+                "contains": "ProcessNamespace(argvCopy[1]"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 66,
+      "package": "openvswitch",
+      "title": "openvswitch: make the Python utilities runnable",
+      "defects": [
+        {
+          "id": "ovs-module-unrequired",
+          "summary": "ovs-tcpdump, ovs-dpctl-top import the ovs module of python3-openvswitch, which openvswitch does not require",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openvswitch.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/ovs-*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:  python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:   python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:    python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:     python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:      python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:       python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:        python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:         python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:          python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:           python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:            python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:             python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:              python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:               python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:                python3-openvswitch"
+                },
+                {
+                  "prefix": "Requires:\tpython3-openvswitch"
+                },
+                {
+                  "prefix": "Requires: python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:  python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:   python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:    python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:     python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:      python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:       python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:        python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:         python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:          python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:           python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:            python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:             python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:              python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:               python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:                python3-%{name}"
+                },
+                {
+                  "prefix": "Requires:\tpython3-%{name}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "curses-unrequired",
+          "summary": "ovs-dpctl-top imports curses; python3-curses is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openvswitch.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/ovs-*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "python3-curses"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ovstest-outside-path",
+          "summary": "ovs-l3ping imports ovstest, installed only under /usr/share/openvswitch/python, outside sys.path",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openvswitch.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/ovs-*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "ovstest"
+                },
+                {
+                  "contains": "ovs-l3ping"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ovstest-version-placeholder",
+          "summary": "ovstest's args.py keeps `@VERSION@` (the build substitutes it only in python/ovs)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openvswitch.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/ovs-*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "@VERSION@"
+                },
+                {
+                  "contains": "ovs-l3ping"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ovs-test-python2",
+          "summary": "ovs-test is Python 2 code in OVS 3.x (print statements) and ships though no Python 3 can run it",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "openvswitch.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/ovs-*"
+                },
+                {
+                  "prefix": "Version:        3."
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "ovs-test"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 67,
+      "package": "pgbouncer",
+      "title": "pgbouncer: upgrade to 1.26.0; start, reload and stop the service cleanly",
+      "defects": [
+        {
+          "id": "security-fixes",
+          "summary": "1.17.0 lacks nine security fixes released up to 1.26.0 (CVE-2025-2291, CVE-2025-12819, CVE-2026-6664..6669, CVE-2026-19888)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "pgbouncer.spec",
+              "version_below": "1.26.0"
+            }
+          ]
+        },
+        {
+          "id": "forking-without-daemon",
+          "summary": "unit is Type=forking but ExecStart has no -d: start times out",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "pgbouncer.service",
+              "present_if_all": [
+                {
+                  "line": "Type=forking"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": " -d "
+                },
+                {
+                  "contains": "--daemon"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sigterm-stop",
+          "summary": "systemd stops with SIGTERM, pgbouncer's immediate shutdown, which fails the unit",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "pgbouncer.service",
+              "present_if_all": [
+                {
+                  "prefix": "ExecStart="
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "KillSignal="
+                },
+                {
+                  "prefix": "SuccessExitStatus="
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "reload-usr2",
+          "summary": "ExecReload sends SIGUSR2 (resume) instead of SIGHUP (reload configuration)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "pgbouncer.service",
+              "present_if_all": [
+                {
+                  "contains": "-USR2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "auth-file-missing",
+          "summary": "default pgbouncer.ini names /etc/pgbouncer/userlist.txt, which is not shipped: every start logs an ERROR",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "pgbouncer.spec",
+              "present_if_all": [
+                {
+                  "contains": "etc/pgbouncer.ini"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "userlist.txt"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "rundir-packaged",
+          "summary": "/var/run/pgbouncer (tmpfs) is packaged: `rpm -V` reports it missing after a stop",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "pgbouncer.spec",
+              "present_if_all": [
+                {
+                  "line": "%dir %attr(-,%{name},%{name}) %{_var}/run/%{name}"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "unit-in-etc-no-scriptlets",
+          "summary": "unit is installed in /etc/systemd/system and the package has no systemd scriptlets",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "pgbouncer.spec",
+              "present_if_all": [
+                {
+                  "contains": "%{_sysconfdir}/systemd/system/%{name}.service"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "pgbouncer.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "%systemd_preun"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 68,
+      "package": "pmd-ng",
+      "title": "pmd-ng: photon-mgmtd: shut down gracefully within a bounded time",
+      "defects": [
+        {
+          "id": "fatal-on-server-closed",
+          "summary": "photon-mgmtd passes http.ErrServerClosed to log.Fatal: every stop exits 1 and the unit fails (pmd-next-gen v0.1, archived upstream)",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "pkg/server/http_server.go",
+              "present_if_all": [
+                {
+                  "contains": "log.Fatal(httpSrv.Serve("
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 69,
+      "package": "procps-ng",
+      "title": "procps-ng: build the release tarball; ship the translations once",
+      "defects": [
+        {
+          "id": "version-unknown",
+          "summary": "autogen.sh regenerates configure on a tag archive without .tarball-version: every tool reports version UNKNOWN",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "procps-ng.spec",
+              "present_if_all": [
+                {
+                  "line": "sh autogen.sh"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": ".tarball-version"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "translations-twice",
+          "summary": "main package lists `%_datadir/locale/*`, the .mo files procps-ng-lang ships through %find_lang",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "procps-ng.spec",
+              "present_if_all": [
+                {
+                  "line": "%_datadir/locale/*"
+                },
+                {
+                  "contains": "%find_lang"
+                }
+              ]
+            },
+            {
+              "kind": "rpm-overlap",
+              "packages": [
+                "procps-ng",
+                "procps-ng-lang"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "selinux-option-ignored",
+          "summary": "`--with-selinux` is not a 4.0.6 configure option (it offers `--enable-libselinux`): ps is built without libselinux",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "procps-ng.spec",
+              "present_if_all": [
+                {
+                  "contains": "--with-selinux"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "--enable-libselinux"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 70,
+      "package": "fio",
+      "title": "python tools: require the modules they import",
+      "defects": [
+        {
+          "id": "fio-python3-unrequired",
+          "summary": "fio ships the Python scripts fio2gnuplot and fio_jsonplus_clat2csv but does not require python3",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "fio.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "Requires: python3"
+                },
+                {
+                  "prefix": "Requires: python3 "
+                },
+                {
+                  "line": "Requires:  python3"
+                },
+                {
+                  "prefix": "Requires:  python3 "
+                },
+                {
+                  "line": "Requires:   python3"
+                },
+                {
+                  "prefix": "Requires:   python3 "
+                },
+                {
+                  "line": "Requires:    python3"
+                },
+                {
+                  "prefix": "Requires:    python3 "
+                },
+                {
+                  "line": "Requires:     python3"
+                },
+                {
+                  "prefix": "Requires:     python3 "
+                },
+                {
+                  "line": "Requires:      python3"
+                },
+                {
+                  "prefix": "Requires:      python3 "
+                },
+                {
+                  "line": "Requires:       python3"
+                },
+                {
+                  "prefix": "Requires:       python3 "
+                },
+                {
+                  "line": "Requires:        python3"
+                },
+                {
+                  "prefix": "Requires:        python3 "
+                },
+                {
+                  "line": "Requires:         python3"
+                },
+                {
+                  "prefix": "Requires:         python3 "
+                },
+                {
+                  "line": "Requires:          python3"
+                },
+                {
+                  "prefix": "Requires:          python3 "
+                },
+                {
+                  "line": "Requires:           python3"
+                },
+                {
+                  "prefix": "Requires:           python3 "
+                },
+                {
+                  "line": "Requires:            python3"
+                },
+                {
+                  "prefix": "Requires:            python3 "
+                },
+                {
+                  "line": "Requires:             python3"
+                },
+                {
+                  "prefix": "Requires:             python3 "
+                },
+                {
+                  "line": "Requires:              python3"
+                },
+                {
+                  "prefix": "Requires:              python3 "
+                },
+                {
+                  "line": "Requires:               python3"
+                },
+                {
+                  "prefix": "Requires:               python3 "
+                },
+                {
+                  "line": "Requires:                python3"
+                },
+                {
+                  "prefix": "Requires:                python3 "
+                },
+                {
+                  "line": "Requires:\tpython3"
+                },
+                {
+                  "prefix": "Requires:\tpython3 "
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "fio-six-unrequired",
+          "summary": "fio2gnuplot and fio_jsonplus_clat2csv import six; python3-six is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "fio.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-six"
+                },
+                {
+                  "prefix": "Requires:  python3-six"
+                },
+                {
+                  "prefix": "Requires:   python3-six"
+                },
+                {
+                  "prefix": "Requires:    python3-six"
+                },
+                {
+                  "prefix": "Requires:     python3-six"
+                },
+                {
+                  "prefix": "Requires:      python3-six"
+                },
+                {
+                  "prefix": "Requires:       python3-six"
+                },
+                {
+                  "prefix": "Requires:        python3-six"
+                },
+                {
+                  "prefix": "Requires:         python3-six"
+                },
+                {
+                  "prefix": "Requires:          python3-six"
+                },
+                {
+                  "prefix": "Requires:           python3-six"
+                },
+                {
+                  "prefix": "Requires:            python3-six"
+                },
+                {
+                  "prefix": "Requires:             python3-six"
+                },
+                {
+                  "prefix": "Requires:              python3-six"
+                },
+                {
+                  "prefix": "Requires:               python3-six"
+                },
+                {
+                  "prefix": "Requires:                python3-six"
+                },
+                {
+                  "prefix": "Requires:\tpython3-six"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "fio-pandas-tool",
+          "summary": "fiologparser_hist.py imports pandas, which Photon does not ship, and is shipped",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "fio.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "fiologparser_hist"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "htmlreport-pygments",
+          "summary": "cppcheck-htmlreport (cppcheck-addons) imports pygments; python3-Pygments is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "cppcheck.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/%{name}-htmlreport"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:  python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:   python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:    python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:     python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:      python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:       python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:        python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:         python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:          python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:           python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:            python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:             python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:              python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:               python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:                python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:\tpython3-Pygments"
+                }
+              ]
+            }
+          ],
+          "package": "cppcheck"
+        },
+        {
+          "id": "mkhtml2-lxml",
+          "summary": "gtkdoc-mkhtml2 imports lxml; python3-lxml is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "gtk-doc.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-lxml"
+                },
+                {
+                  "prefix": "Requires:  python3-lxml"
+                },
+                {
+                  "prefix": "Requires:   python3-lxml"
+                },
+                {
+                  "prefix": "Requires:    python3-lxml"
+                },
+                {
+                  "prefix": "Requires:     python3-lxml"
+                },
+                {
+                  "prefix": "Requires:      python3-lxml"
+                },
+                {
+                  "prefix": "Requires:       python3-lxml"
+                },
+                {
+                  "prefix": "Requires:        python3-lxml"
+                },
+                {
+                  "prefix": "Requires:         python3-lxml"
+                },
+                {
+                  "prefix": "Requires:          python3-lxml"
+                },
+                {
+                  "prefix": "Requires:           python3-lxml"
+                },
+                {
+                  "prefix": "Requires:            python3-lxml"
+                },
+                {
+                  "prefix": "Requires:             python3-lxml"
+                },
+                {
+                  "prefix": "Requires:              python3-lxml"
+                },
+                {
+                  "prefix": "Requires:               python3-lxml"
+                },
+                {
+                  "prefix": "Requires:                python3-lxml"
+                },
+                {
+                  "prefix": "Requires:\tpython3-lxml"
+                }
+              ]
+            }
+          ],
+          "package": "gtk-doc"
+        },
+        {
+          "id": "conch-bcrypt",
+          "summary": "cftp, ckeygen, conch (Twisted's conch extra) need bcrypt; python3-bcrypt is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "python-Twisted.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%{_bindir}/conch"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:  python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:   python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:    python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:     python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:      python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:       python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:        python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:         python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:          python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:           python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:            python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:             python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:              python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:               python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:                python3-bcrypt"
+                },
+                {
+                  "prefix": "Requires:\tpython3-bcrypt"
+                }
+              ]
+            }
+          ],
+          "package": "python-Twisted"
+        },
+        {
+          "id": "conch-cryptography",
+          "summary": "the conch tools need cryptography; python3-cryptography is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "python-Twisted.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%{_bindir}/conch"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:  python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:   python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:    python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:     python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:      python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:       python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:        python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:         python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:          python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:           python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:            python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:             python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:              python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:               python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:                python3-cryptography"
+                },
+                {
+                  "prefix": "Requires:\tpython3-cryptography"
+                }
+              ]
+            }
+          ],
+          "package": "python-Twisted"
+        },
+        {
+          "id": "procfs-six",
+          "summary": "procfs 0.7.0 imports six (`from six.moves import range`); python3-six is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "python-linux-procfs.spec",
+              "present_if_all": [
+                {
+                  "line": "Version:        0.7.0"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-six"
+                },
+                {
+                  "prefix": "Requires:  python3-six"
+                },
+                {
+                  "prefix": "Requires:   python3-six"
+                },
+                {
+                  "prefix": "Requires:    python3-six"
+                },
+                {
+                  "prefix": "Requires:     python3-six"
+                },
+                {
+                  "prefix": "Requires:      python3-six"
+                },
+                {
+                  "prefix": "Requires:       python3-six"
+                },
+                {
+                  "prefix": "Requires:        python3-six"
+                },
+                {
+                  "prefix": "Requires:         python3-six"
+                },
+                {
+                  "prefix": "Requires:          python3-six"
+                },
+                {
+                  "prefix": "Requires:           python3-six"
+                },
+                {
+                  "prefix": "Requires:            python3-six"
+                },
+                {
+                  "prefix": "Requires:             python3-six"
+                },
+                {
+                  "prefix": "Requires:              python3-six"
+                },
+                {
+                  "prefix": "Requires:               python3-six"
+                },
+                {
+                  "prefix": "Requires:                python3-six"
+                },
+                {
+                  "prefix": "Requires:\tpython3-six"
+                }
+              ]
+            }
+          ],
+          "package": "python-linux-procfs"
+        },
+        {
+          "id": "pyvim-docopt",
+          "summary": "pyvim3 imports docopt; python3-docopt is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "python-pyvim.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-docopt"
+                },
+                {
+                  "prefix": "Requires:  python3-docopt"
+                },
+                {
+                  "prefix": "Requires:   python3-docopt"
+                },
+                {
+                  "prefix": "Requires:    python3-docopt"
+                },
+                {
+                  "prefix": "Requires:     python3-docopt"
+                },
+                {
+                  "prefix": "Requires:      python3-docopt"
+                },
+                {
+                  "prefix": "Requires:       python3-docopt"
+                },
+                {
+                  "prefix": "Requires:        python3-docopt"
+                },
+                {
+                  "prefix": "Requires:         python3-docopt"
+                },
+                {
+                  "prefix": "Requires:          python3-docopt"
+                },
+                {
+                  "prefix": "Requires:           python3-docopt"
+                },
+                {
+                  "prefix": "Requires:            python3-docopt"
+                },
+                {
+                  "prefix": "Requires:             python3-docopt"
+                },
+                {
+                  "prefix": "Requires:              python3-docopt"
+                },
+                {
+                  "prefix": "Requires:               python3-docopt"
+                },
+                {
+                  "prefix": "Requires:                python3-docopt"
+                },
+                {
+                  "prefix": "Requires:\tpython3-docopt"
+                }
+              ]
+            }
+          ],
+          "package": "python-pyvim"
+        },
+        {
+          "id": "pyvim-six",
+          "summary": "pyvim.io imports six; python3-six is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "python-pyvim.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-six"
+                },
+                {
+                  "prefix": "Requires:  python3-six"
+                },
+                {
+                  "prefix": "Requires:   python3-six"
+                },
+                {
+                  "prefix": "Requires:    python3-six"
+                },
+                {
+                  "prefix": "Requires:     python3-six"
+                },
+                {
+                  "prefix": "Requires:      python3-six"
+                },
+                {
+                  "prefix": "Requires:       python3-six"
+                },
+                {
+                  "prefix": "Requires:        python3-six"
+                },
+                {
+                  "prefix": "Requires:         python3-six"
+                },
+                {
+                  "prefix": "Requires:          python3-six"
+                },
+                {
+                  "prefix": "Requires:           python3-six"
+                },
+                {
+                  "prefix": "Requires:            python3-six"
+                },
+                {
+                  "prefix": "Requires:             python3-six"
+                },
+                {
+                  "prefix": "Requires:              python3-six"
+                },
+                {
+                  "prefix": "Requires:               python3-six"
+                },
+                {
+                  "prefix": "Requires:                python3-six"
+                },
+                {
+                  "prefix": "Requires:\tpython3-six"
+                }
+              ]
+            }
+          ],
+          "package": "python-pyvim"
+        },
+        {
+          "id": "pyvim-pygments",
+          "summary": "requires.txt names pygments; python3-Pygments is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "python-pyvim.spec",
+              "present_if_all": [
+                {
+                  "prefix": "%files"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:  python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:   python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:    python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:     python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:      python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:       python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:        python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:         python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:          python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:           python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:            python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:             python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:              python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:               python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:                python3-Pygments"
+                },
+                {
+                  "prefix": "Requires:\tpython3-Pygments"
+                }
+              ]
+            }
+          ],
+          "package": "python-pyvim"
+        }
+      ]
+    },
+    {
+      "pr": 71,
+      "package": "rdma-core",
+      "title": "rdma-core: point rdma-load-modules@ at systemd-modules-load; load only built modules",
+      "defects": [
+        {
+          "id": "modules-load-path",
+          "summary": "CMAKE_INSTALL_SYSTEMD_BINDIR is `%{_libexecdir}/systemd`: rdma-load-modules@ execs /usr/libexec/systemd/systemd-modules-load, which does not exist",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rdma-core.spec",
+              "present_if_all": [
+                {
+                  "contains": "-DCMAKE_INSTALL_SYSTEMD_BINDIR:PATH=%{_libexecdir}/systemd"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "unbuilt-modules-listed",
+          "summary": "module lists name ib_iser, ib_ipoib, opa_vnic, which no Photon 5.0 kernel builds: systemd-modules-load logs an error for each",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rdma-core.spec",
+              "present_if_all": [
+                {
+                  "line": "%config(noreplace) %{_sysconfdir}/rdma/modules/rdma.conf"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "ib_iser"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "rdma-core.spec",
+              "present_if_all": [
+                {
+                  "line": "%config(noreplace) %{_sysconfdir}/rdma/modules/opa.conf"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "opa_vnic"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "rdma-core.spec",
+              "present_if_all": [
+                {
+                  "line": "%config(noreplace) %{_sysconfdir}/rdma/modules/infiniband.conf"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "ib_ipoib"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 72,
+      "package": "rpcbind",
+      "title": "rpcbind: upgrade to 1.3.1; let the rpc user own its state directory",
+      "defects": [
+        {
+          "id": "security-fixes",
+          "summary": "1.2.6 lacks the security fixes of 1.2.9/1.3.1 (CALLIT oversized allocation, rpcinfo stack overflows, rmtcalls, GETSTAT, forward slot, stats lists)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rpcbind.spec",
+              "version_below": "1.3.1"
+            }
+          ]
+        },
+        {
+          "id": "statedir-root-owned",
+          "summary": "rpcbind runs as rpc with warm starts, but %post gives its state directory to root:sys: every stop fails to save registrations",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rpcbind.spec",
+              "applies_if": [
+                {
+                  "contains": "--with-rpcuser=rpc"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "contains": "chown -v root:sys %{_sharedstatedir}/%{name}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 73,
+      "package": "rpm",
+      "subreleases": {
+        "from": 92
+      },
+      "title": "rpm: ship the SELinux plugin, and each plugin's activation macro, in its own subpackage",
+      "defects": [
+        {
+          "id": "selinux-macro-in-build",
+          "summary": "macros.transaction_selinux lands in rpm-build via `%{_rpmmacrodir}/*`: without rpm-build the SELinux plugin is never loaded",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rpm.spec",
+              "applies_if": [
+                {
+                  "prefix": "%files plugin-selinux"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%{_rpmmacrodir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "macros.transaction_selinux"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "inhibit-macro-in-build",
+          "summary": "macros.transaction_systemd_inhibit lands in rpm-build: without rpm-build the systemd-inhibit plugin is never loaded",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rpm.spec",
+              "applies_if": [
+                {
+                  "prefix": "%files plugin-systemd-inhibit"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "line": "%{_rpmmacrodir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "macros.transaction_systemd_inhibit"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 74,
+      "package": "rpmdevtools",
+      "title": "rpmdevtools, dovecot: require the programs their scripts run",
+      "defects": [
+        {
+          "id": "rpminfo-binutils",
+          "summary": "rpminfo exits unless readelf and objdump (binutils) exist; binutils is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rpmdevtools.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/*"
+                },
+                {
+                  "contains": "rpminfo"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: binutils"
+                },
+                {
+                  "prefix": "Requires:  binutils"
+                },
+                {
+                  "prefix": "Requires:   binutils"
+                },
+                {
+                  "prefix": "Requires:    binutils"
+                },
+                {
+                  "prefix": "Requires:     binutils"
+                },
+                {
+                  "prefix": "Requires:      binutils"
+                },
+                {
+                  "prefix": "Requires:       binutils"
+                },
+                {
+                  "prefix": "Requires:        binutils"
+                },
+                {
+                  "prefix": "Requires:         binutils"
+                },
+                {
+                  "prefix": "Requires:          binutils"
+                },
+                {
+                  "prefix": "Requires:           binutils"
+                },
+                {
+                  "prefix": "Requires:            binutils"
+                },
+                {
+                  "prefix": "Requires:             binutils"
+                },
+                {
+                  "prefix": "Requires:              binutils"
+                },
+                {
+                  "prefix": "Requires:               binutils"
+                },
+                {
+                  "prefix": "Requires:                binutils"
+                },
+                {
+                  "prefix": "Requires:\tbinutils"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "rpminfo-elfutils",
+          "summary": "rpminfo exits unless eu-readelf (elfutils) exists; elfutils is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "rpmdevtools.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/*"
+                },
+                {
+                  "contains": "rpminfo"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: elfutils"
+                },
+                {
+                  "prefix": "Requires:  elfutils"
+                },
+                {
+                  "prefix": "Requires:   elfutils"
+                },
+                {
+                  "prefix": "Requires:    elfutils"
+                },
+                {
+                  "prefix": "Requires:     elfutils"
+                },
+                {
+                  "prefix": "Requires:      elfutils"
+                },
+                {
+                  "prefix": "Requires:       elfutils"
+                },
+                {
+                  "prefix": "Requires:        elfutils"
+                },
+                {
+                  "prefix": "Requires:         elfutils"
+                },
+                {
+                  "prefix": "Requires:          elfutils"
+                },
+                {
+                  "prefix": "Requires:           elfutils"
+                },
+                {
+                  "prefix": "Requires:            elfutils"
+                },
+                {
+                  "prefix": "Requires:             elfutils"
+                },
+                {
+                  "prefix": "Requires:              elfutils"
+                },
+                {
+                  "prefix": "Requires:               elfutils"
+                },
+                {
+                  "prefix": "Requires:                elfutils"
+                },
+                {
+                  "prefix": "Requires:\telfutils"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sysreport-tar",
+          "summary": "dovecot-sysreport (set -e) runs tar -czf; no tar is required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "dovecot.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/dovecot-sysreport"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: tar"
+                },
+                {
+                  "prefix": "Requires:  tar"
+                },
+                {
+                  "prefix": "Requires:   tar"
+                },
+                {
+                  "prefix": "Requires:    tar"
+                },
+                {
+                  "prefix": "Requires:     tar"
+                },
+                {
+                  "prefix": "Requires:      tar"
+                },
+                {
+                  "prefix": "Requires:       tar"
+                },
+                {
+                  "prefix": "Requires:        tar"
+                },
+                {
+                  "prefix": "Requires:         tar"
+                },
+                {
+                  "prefix": "Requires:          tar"
+                },
+                {
+                  "prefix": "Requires:           tar"
+                },
+                {
+                  "prefix": "Requires:            tar"
+                },
+                {
+                  "prefix": "Requires:             tar"
+                },
+                {
+                  "prefix": "Requires:              tar"
+                },
+                {
+                  "prefix": "Requires:               tar"
+                },
+                {
+                  "prefix": "Requires:                tar"
+                },
+                {
+                  "prefix": "Requires:\ttar"
+                },
+                {
+                  "prefix": "Requires: (tar"
+                },
+                {
+                  "prefix": "Requires:  (tar"
+                },
+                {
+                  "prefix": "Requires:   (tar"
+                },
+                {
+                  "prefix": "Requires:    (tar"
+                },
+                {
+                  "prefix": "Requires:     (tar"
+                },
+                {
+                  "prefix": "Requires:      (tar"
+                },
+                {
+                  "prefix": "Requires:       (tar"
+                },
+                {
+                  "prefix": "Requires:        (tar"
+                },
+                {
+                  "prefix": "Requires:         (tar"
+                },
+                {
+                  "prefix": "Requires:          (tar"
+                },
+                {
+                  "prefix": "Requires:           (tar"
+                },
+                {
+                  "prefix": "Requires:            (tar"
+                },
+                {
+                  "prefix": "Requires:             (tar"
+                },
+                {
+                  "prefix": "Requires:              (tar"
+                },
+                {
+                  "prefix": "Requires:               (tar"
+                },
+                {
+                  "prefix": "Requires:                (tar"
+                },
+                {
+                  "prefix": "Requires:\t(tar"
+                },
+                {
+                  "prefix": "Requires: toybox"
+                },
+                {
+                  "prefix": "Requires:  toybox"
+                },
+                {
+                  "prefix": "Requires:   toybox"
+                },
+                {
+                  "prefix": "Requires:    toybox"
+                },
+                {
+                  "prefix": "Requires:     toybox"
+                },
+                {
+                  "prefix": "Requires:      toybox"
+                },
+                {
+                  "prefix": "Requires:       toybox"
+                },
+                {
+                  "prefix": "Requires:        toybox"
+                },
+                {
+                  "prefix": "Requires:         toybox"
+                },
+                {
+                  "prefix": "Requires:          toybox"
+                },
+                {
+                  "prefix": "Requires:           toybox"
+                },
+                {
+                  "prefix": "Requires:            toybox"
+                },
+                {
+                  "prefix": "Requires:             toybox"
+                },
+                {
+                  "prefix": "Requires:              toybox"
+                },
+                {
+                  "prefix": "Requires:               toybox"
+                },
+                {
+                  "prefix": "Requires:                toybox"
+                },
+                {
+                  "prefix": "Requires:\ttoybox"
+                }
+              ]
+            }
+          ],
+          "package": "dovecot"
+        },
+        {
+          "id": "sysreport-gzip",
+          "summary": "GNU tar -z needs gzip; no gzip is required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "dovecot.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/dovecot-sysreport"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: gzip"
+                },
+                {
+                  "prefix": "Requires:  gzip"
+                },
+                {
+                  "prefix": "Requires:   gzip"
+                },
+                {
+                  "prefix": "Requires:    gzip"
+                },
+                {
+                  "prefix": "Requires:     gzip"
+                },
+                {
+                  "prefix": "Requires:      gzip"
+                },
+                {
+                  "prefix": "Requires:       gzip"
+                },
+                {
+                  "prefix": "Requires:        gzip"
+                },
+                {
+                  "prefix": "Requires:         gzip"
+                },
+                {
+                  "prefix": "Requires:          gzip"
+                },
+                {
+                  "prefix": "Requires:           gzip"
+                },
+                {
+                  "prefix": "Requires:            gzip"
+                },
+                {
+                  "prefix": "Requires:             gzip"
+                },
+                {
+                  "prefix": "Requires:              gzip"
+                },
+                {
+                  "prefix": "Requires:               gzip"
+                },
+                {
+                  "prefix": "Requires:                gzip"
+                },
+                {
+                  "prefix": "Requires:\tgzip"
+                },
+                {
+                  "prefix": "Requires: (gzip"
+                },
+                {
+                  "prefix": "Requires:  (gzip"
+                },
+                {
+                  "prefix": "Requires:   (gzip"
+                },
+                {
+                  "prefix": "Requires:    (gzip"
+                },
+                {
+                  "prefix": "Requires:     (gzip"
+                },
+                {
+                  "prefix": "Requires:      (gzip"
+                },
+                {
+                  "prefix": "Requires:       (gzip"
+                },
+                {
+                  "prefix": "Requires:        (gzip"
+                },
+                {
+                  "prefix": "Requires:         (gzip"
+                },
+                {
+                  "prefix": "Requires:          (gzip"
+                },
+                {
+                  "prefix": "Requires:           (gzip"
+                },
+                {
+                  "prefix": "Requires:            (gzip"
+                },
+                {
+                  "prefix": "Requires:             (gzip"
+                },
+                {
+                  "prefix": "Requires:              (gzip"
+                },
+                {
+                  "prefix": "Requires:               (gzip"
+                },
+                {
+                  "prefix": "Requires:                (gzip"
+                },
+                {
+                  "prefix": "Requires:\t(gzip"
+                },
+                {
+                  "prefix": "Requires: toybox"
+                },
+                {
+                  "prefix": "Requires:  toybox"
+                },
+                {
+                  "prefix": "Requires:   toybox"
+                },
+                {
+                  "prefix": "Requires:    toybox"
+                },
+                {
+                  "prefix": "Requires:     toybox"
+                },
+                {
+                  "prefix": "Requires:      toybox"
+                },
+                {
+                  "prefix": "Requires:       toybox"
+                },
+                {
+                  "prefix": "Requires:        toybox"
+                },
+                {
+                  "prefix": "Requires:         toybox"
+                },
+                {
+                  "prefix": "Requires:          toybox"
+                },
+                {
+                  "prefix": "Requires:           toybox"
+                },
+                {
+                  "prefix": "Requires:            toybox"
+                },
+                {
+                  "prefix": "Requires:             toybox"
+                },
+                {
+                  "prefix": "Requires:              toybox"
+                },
+                {
+                  "prefix": "Requires:               toybox"
+                },
+                {
+                  "prefix": "Requires:                toybox"
+                },
+                {
+                  "prefix": "Requires:\ttoybox"
+                }
+              ]
+            }
+          ],
+          "package": "dovecot"
+        },
+        {
+          "id": "sysreport-ps",
+          "summary": "dovecot-sysreport runs `ps auxwww` (toybox ps rejects it); procps-ng is not required",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "dovecot.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_bindir}/dovecot-sysreport"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "Requires: procps-ng"
+                },
+                {
+                  "prefix": "Requires:  procps-ng"
+                },
+                {
+                  "prefix": "Requires:   procps-ng"
+                },
+                {
+                  "prefix": "Requires:    procps-ng"
+                },
+                {
+                  "prefix": "Requires:     procps-ng"
+                },
+                {
+                  "prefix": "Requires:      procps-ng"
+                },
+                {
+                  "prefix": "Requires:       procps-ng"
+                },
+                {
+                  "prefix": "Requires:        procps-ng"
+                },
+                {
+                  "prefix": "Requires:         procps-ng"
+                },
+                {
+                  "prefix": "Requires:          procps-ng"
+                },
+                {
+                  "prefix": "Requires:           procps-ng"
+                },
+                {
+                  "prefix": "Requires:            procps-ng"
+                },
+                {
+                  "prefix": "Requires:             procps-ng"
+                },
+                {
+                  "prefix": "Requires:              procps-ng"
+                },
+                {
+                  "prefix": "Requires:               procps-ng"
+                },
+                {
+                  "prefix": "Requires:                procps-ng"
+                },
+                {
+                  "prefix": "Requires:\tprocps-ng"
+                }
+              ]
+            }
+          ],
+          "package": "dovecot"
+        }
+      ]
+    },
+    {
+      "pr": 75,
+      "package": "sendmail",
+      "title": "sendmail: build the NDBM map, package the configuration it needs",
+      "defects": [
+        {
+          "id": "no-alias-map",
+          "summary": "links -lgdbm_compat but never defines NDBM: sendmail has no database map, newaliases fails, every start logs a critical alias error",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "sendmail.spec",
+              "applies_if": [
+                {
+                  "contains": "-lgdbm_compat"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "contains": "-lgdbm_compat"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "-DNDBM"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "cf-regenerated-in-post",
+          "summary": "%post regenerates sendmail.cf/submit.cf with m4 while they are plain (verified) files: `rpm -V` reports both",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "sendmail.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_sysconfdir}/mail/%{name}.cf"
+                },
+                {
+                  "contains": "m4 m4/cf.m4 %{name}.mc > %{name}.cf"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "sendmail.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_sysconfdir}/mail/submit.cf"
+                },
+                {
+                  "contains": "m4 m4/cf.m4 submit.mc > submit.cf"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "clientmqueue-changed-in-post",
+          "summary": "%post chmods/chowns /var/spool/clientmqueue: `rpm -V` reports its mode and owner",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "sendmail.spec",
+              "present_if_all": [
+                {
+                  "contains": "chown smmsp:smmsp %{_var}/spool/clientmqueue"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "erase-removes-config",
+          "summary": "%postun runs `rm -rf /etc/mail`, deleting the administrator's edited configuration",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "sendmail.spec",
+              "present_if_all": [
+                {
+                  "contains": "rm -rf %{_sysconfdir}/mail"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "unowned-config",
+          "summary": "aliases and local-host-names are written by %post and owned by no package",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "sendmail.spec",
+              "present_if_all": [
+                {
+                  "contains": "> %{_sysconfdir}/mail/aliases"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "%config(noreplace) %{_sysconfdir}/mail/aliases"
+                },
+                {
+                  "line": "%config(noreplace)%{_sysconfdir}/mail/aliases"
+                },
+                {
+                  "line": "%{_sysconfdir}/mail/aliases"
+                },
+                {
+                  "line": "%ghost %{_sysconfdir}/mail/aliases"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "sendmail.spec",
+              "present_if_all": [
+                {
+                  "contains": "> %{_sysconfdir}/mail/local-host-names"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "%config(noreplace) %{_sysconfdir}/mail/local-host-names"
+                },
+                {
+                  "line": "%config(noreplace)%{_sysconfdir}/mail/local-host-names"
+                },
+                {
+                  "line": "%{_sysconfdir}/mail/local-host-names"
+                },
+                {
+                  "line": "%ghost %{_sysconfdir}/mail/local-host-names"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 76,
+      "package": "stig-hardening",
+      "title": "stig-hardening: size the kernel's audit backlog next to audit=1",
+      "defects": [
+        {
+          "id": "no-backlog-limit",
+          "summary": "audit=1 without audit_backlog_limit=: the early-boot queue (64) overflows",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "tasks/photon.yml",
+              "applies_if": [
+                {
+                  "contains": "audit=1"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "audit_backlog_limit="
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "rules-backlog-640",
+          "summary": "the STIG audit rules set `-b 640`",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "templates/audit-v4.STIG.rules",
+              "present_if_all": [
+                {
+                  "line": "-b 640"
+                }
+              ]
+            },
+            {
+              "kind": "prep-file",
+              "path": "templates/audit.STIG.rules",
+              "present_if_all": [
+                {
+                  "line": "-b 640"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 77,
+      "package": "synce4l",
+      "title": "synce4l: do not hang in dpll_mon_destroy() without DPLL",
+      "defects": [
+        {
+          "id": "dpll-mon-destroy-loop",
+          "summary": "`dpll_mon_destroy()` sets STOPPING for a monitor thread that never started (no DPLL netlink API) and waits forever; fixed upstream by 90574c9, first released in 1.1.2",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "dpll_mon.c",
+              "present_if_all": [
+                {
+                  "line": "\tdpll_mon_state_set(dm, DPLL_MON_STATE_STOPPING);"
+                }
+              ]
+            },
+            {
+              "kind": "upstream",
+              "commits": [
+                "90574c90739c9963f3664f7ce2876d44c6b7a5e4"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 78,
+      "package": "sysstat",
+      "title": "sysstat, mdadm: stop the systemd units on erase",
+      "defects": [
+        {
+          "id": "sysstat-units-not-stopped",
+          "summary": "sysstat installs sysstat.service and the collect/summary timers but has no `%systemd_preun`: an erase leaves the timers failed (\"Unit to trigger vanished\")",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "sysstat.spec",
+              "applies_if": [
+                {
+                  "contains": "sysstat-collect.timer"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "%systemd_preun"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "mdadm-units-not-stopped",
+          "summary": "mdadm: the units are installed, but no %systemd_preun stops them on erase",
+          "package": "mdadm",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "mdadm.spec",
+              "applies_if": [
+                {
+                  "contains": "install-systemd"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "%systemd_preun"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "pr": 79,
       "package": "systemd",
       "title": "systemd: ship each file of systemd-container and systemd-journal-remote once",
@@ -184,6 +4998,295 @@
       ]
     },
     {
+      "pr": 80,
+      "package": "cups",
+      "title": "cups, nfs-utils: stop all their units on erase",
+      "defects": [
+        {
+          "id": "cups-units-not-stopped",
+          "summary": "cups ships cups.service/.socket/.path and system-cups.slice but has no `%systemd_preun`: an erase leaves cupsd running from the deleted binary",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "cups.spec",
+              "applies_if": [
+                {
+                  "line": "%{_unitdir}/*.service"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "%systemd_preun"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "nfs-utils-units-not-stopped",
+          "summary": "nfs-utils: %preun stops nfs-server.service only; rpc-statd, nfsd and the rpc_pipefs units keep running after erase",
+          "package": "nfs-utils",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "nfs-utils.spec",
+              "present_if_all": [
+                {
+                  "line": "%systemd_preun nfs-server.service"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 81,
+      "package": "vernemq",
+      "title": "vernemq: accept run_erl's exit status 1 on stop",
+      "defects": [
+        {
+          "id": "stop-status-1",
+          "summary": "vernemq.service does not accept status 1, with which run_erl (the main process) ends on every `vernemq stop`: each stop leaves the unit failed",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "vernemq.service",
+              "applies_if": [
+                {
+                  "line": "ExecStop=/usr/lib/vernemq/bin/vernemq stop"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "SuccessExitStatus="
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "vernemq.service",
+              "applies_if": [
+                {
+                  "line": "ExecStop=/usr/lib/vernemq/bin/vernemq stop"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "prefix": "SuccessExitStatus="
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "SuccessExitStatus=1"
+                },
+                {
+                  "prefix": "SuccessExitStatus=1 "
+                },
+                {
+                  "contains": "SuccessExitStatus=69 1"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 82,
+      "package": "WALinuxAgent",
+      "title": "WALinuxAgent: do not ship waagent2.0, the legacy Python 2 agent",
+      "defects": [
+        {
+          "id": "ships-waagent2.0",
+          "summary": "the package ships /usr/bin/waagent2.0, upstream's Python 2 agent, which does not compile with Python 3 (SyntaxError)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "WALinuxAgent.spec",
+              "present_if_all": [
+                {
+                  "contains": "%{_bindir}/waagent2.0"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "%{buildroot}%{_bindir}/waagent2.0"
+                },
+                {
+                  "prefix": "%exclude %{_bindir}/waagent2.0"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 83,
+      "package": "wavefront-proxy",
+      "title": "wavefront-proxy: a stop of wavefront-proxy.service is a success",
+      "defects": [
+        {
+          "id": "stop-status-129",
+          "summary": "the generated wavefront-proxy.service stops the JVM with SIGHUP but does not accept its exit status 129: each stop leaves the unit failed",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "wavefront-proxy.spec",
+              "applies_if": [
+                {
+                  "line": "ExecStop=/bin/kill -HUP \\$MAINPID"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "SuccessExitStatus="
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "wavefront-proxy.spec",
+              "applies_if": [
+                {
+                  "line": "ExecStop=/bin/kill -HUP \\$MAINPID"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "prefix": "SuccessExitStatus="
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "SuccessExitStatus=129"
+                },
+                {
+                  "contains": "SuccessExitStatus=143 129"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 84,
+      "package": "zookeeper",
+      "title": "zookeeper: fix zkSnapshotRecursiveSummaryToolkit.sh, a stop is a success",
+      "defects": [
+        {
+          "id": "toolkit-main-class",
+          "summary": "zkSnapshotRecursiveSummaryToolkit.sh passes an empty quoted `\"$JVMFLAGS\"` as the class name (ZOOKEEPER-4770, upstream 8a86359b7a, not in any 3.9.x)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "8a86359b7a814c352c729a63407f604d6241e19f"
+              ]
+            },
+            {
+              "kind": "upstream-file",
+              "path": "bin/zkSnapshotRecursiveSummaryToolkit.sh",
+              "fixed_if": {
+                "line": "\"$JAVA\" -cp \"$CLASSPATH\" $JVMFLAGS \\"
+              }
+            }
+          ]
+        },
+        {
+          "id": "stop-status-143",
+          "summary": "zookeeper.service does not accept 143, the JVM's status after `zkServer.sh stop` sends SIGTERM: each stop leaves the unit failed",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "zookeeper.service",
+              "applies_if": [
+                {
+                  "line": "ExecStop=/usr/bin/zkServer.sh stop"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "SuccessExitStatus="
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "zookeeper.service",
+              "applies_if": [
+                {
+                  "line": "ExecStop=/usr/bin/zkServer.sh stop"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "prefix": "SuccessExitStatus="
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "143"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 85,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.8: ISO installs follow the boot firmware and release DHCP leases",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "dhcp-lease-kept",
+          "summary": "the installer initrd drops networkctl and never releases its DHCP leases",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "photon_installer/generate_initrd.py",
+              "present_if_all": [
+                {
+                  "contains": "\"/usr/bin/networkctl\","
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 86,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.9: ISO installs follow the boot firmware and release DHCP leases",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "dhcp-lease-kept",
+          "summary": "the installer initrd drops networkctl and never releases its DHCP leases",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "photon_installer/generate_initrd.py",
+              "present_if_all": [
+                {
+                  "contains": "\"/usr/bin/networkctl\","
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "pr": 87,
       "package": "systemd",
       "title": "systemd: networkd pending-request drop, DHCPDECLINE and DHCPv4 client fixes",
@@ -196,20 +5299,13 @@
           "summary": "no DHCPDECLINE on an ACD conflict: `on_acd()` misses still-queued addresses (systemd#43741)",
           "probes": [
             {
-              "kind": "upstream",
-              "commits": [
-                "4be31a9c35015f1564f10821708ca1973c9f8ac3",
-                "c5bf6bac23046c061c07164fe1bd016068728129",
-                "830b60ae1fcd435b162b1fa7552609dd425fb6b7",
-                "2aed6d9ad7226dad88a2386533ba63f6fc408c7f"
-              ]
-            },
-            {
-              "kind": "upstream-file",
+              "kind": "prep-file",
               "path": "src/network/networkd-ipv4acd.c",
-              "fixed_if": {
-                "contains": "address_get_harder(link, key, &address)"
-              }
+              "present_if_none": [
+                {
+                  "contains": "address_get_harder(link, key, &address)"
+                }
+              ]
             }
           ]
         },
@@ -242,6 +5338,318 @@
                 "2dff63a31ce33e4525f68351b47516a69b27334c",
                 "8de24db5de6063feb1d23f9274fb52feb5995714",
                 "b831cd00e6777b32b08cc1848b5ff9c6c981f128"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 88,
+      "package": "docker",
+      "title": "docker, tini: link docker-init statically to fix docker run --init",
+      "defects": [
+        {
+          "id": "docker-init-dynamic",
+          "summary": "docker-engine's /usr/bin/docker-init is a symlink to the dynamically linked /usr/bin/tini, so `docker run --init` fails in images without a glibc loader (alpine)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "docker.spec",
+              "present_if_all": [
+                {
+                  "contains": "%{buildroot}%{_bindir}/tini %{buildroot}%{_bindir}/docker-init"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tini-static-excluded",
+          "summary": "tini: tini-static is built and then dropped with %exclude, so no static init exists for docker-init",
+          "package": "tini",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "tini.spec",
+              "present_if_all": [
+                {
+                  "line": "%exclude %{_bindir}/tini-static"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tini-version-clobbered",
+          "summary": "tini: CMakeLists.txt overwrites tini_VERSION_GIT through `execute_process(git ...)`, clobbering the spec's -D values outside a checkout",
+          "package": "tini",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "CMakeLists.txt",
+              "present_if_all": [
+                {
+                  "contains": "OUTPUT_VARIABLE tini_VERSION_GIT"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "if(FALSE)"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 92,
+      "package": "systemd",
+      "title": "90/systemd: raw-socket DHCPDECLINE, and ship each subpackage file once",
+      "subreleases": {
+        "to": 90
+      },
+      "defects": [
+        {
+          "id": "decline-transport",
+          "summary": "DHCPDECLINE is sent through the BOUND state's UDP socket (ENETUNREACH), without option 50/54: no DECLINE reaches the server (upstream 6eaa5ba322 + 16d08897bb, v260/v261)",
+          "probes": [
+            {
+              "kind": "upstream",
+              "commits": [
+                "6eaa5ba32231290971823d0ddf73bc712c384bcc",
+                "16d08897bbe1c6c9357bf1a845dd3efe2a5fd316"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "journal-remote-overlap",
+          "summary": "main package also owns systemd-journal-remote's binaries and units",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "systemd.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_unitdir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "%exclude %{_unitdir}/%{name}-journal-remote.service"
+                }
+              ]
+            },
+            {
+              "kind": "rpm-overlap",
+              "packages": [
+                "systemd",
+                "systemd-journal-remote"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "container-overlap",
+          "summary": "main package and systemd-container both own nspawn@ and the machined D-Bus/polkit files",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "systemd.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_unitdir}/*"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "%exclude %{_unitdir}/%{name}-nspawn@.service"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "systemd.spec",
+              "present_if_all": [
+                {
+                  "line": "%{_unitdir}/*"
+                },
+                {
+                  "line": "%{_unitdir}/dbus-org.freedesktop.machine1.service"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "%exclude %{_unitdir}/dbus-org.freedesktop.machine1.service"
+                }
+              ]
+            },
+            {
+              "kind": "rpm-overlap",
+              "packages": [
+                "systemd",
+                "systemd-container"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "journal-remote-scriptlets",
+          "summary": "systemd-journal-remote has no unit scriptlets",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "systemd.spec",
+              "applies_if": [
+                {
+                  "prefix": "%files journal-remote"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "prefix": "%post journal-remote"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 93,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.9: keep the kernel keymap in the installer initrd",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "initrd-vconsole-keymap",
+          "summary": "the installer initrd drops /usr/share/keymaps and has no vconsole.conf, so systemd-vconsole-setup fails at every ISO boot (`loadkeys us`)",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "photon_installer/generate_initrd.py",
+              "applies_if": [
+                {
+                  "contains": "def clean_up"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "KEYMAP=@kernel"
+                }
+              ]
+            },
+            {
+              "kind": "upstream",
+              "commits": [
+                "687e4da1056118504f9c90ef963f845647bc5946"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 94,
+      "package": "photon-os-installer",
+      "title": "photon-os-installer 2.8: keep the kernel keymap in the installer initrd",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "initrd-vconsole-keymap",
+          "summary": "the installer initrd drops /usr/share/keymaps and has no vconsole.conf, so systemd-vconsole-setup fails at every ISO boot (`loadkeys us`)",
+          "probes": [
+            {
+              "kind": "prep-file",
+              "path": "photon_installer/generate_initrd.py",
+              "applies_if": [
+                {
+                  "contains": "def clean_up"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "KEYMAP=@kernel"
+                }
+              ]
+            },
+            {
+              "kind": "upstream",
+              "commits": [
+                "687e4da1056118504f9c90ef963f845647bc5946"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 96,
+      "package": "openssl",
+      "title": "openssl-fips-provider: let systemd-resolved reach the jitterentropy source",
+      "subreleases": {
+        "from": 91
+      },
+      "defects": [
+        {
+          "id": "resolved-af-alg",
+          "summary": "the FIPS configuration seeds from jitterentropy (AF_ALG), but nothing lets systemd-resolved (RestrictAddressFamilies without AF_ALG) open that socket: JENTROPY-ERROR at every start",
+          "symptom_check": "guest.fips_jitterentropy_seed",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "provider_fips.cnf",
+              "applies_if": [
+                {
+                  "line": "seed = jitterentropy"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "line": "seed = jitterentropy"
+                }
+              ]
+            },
+            {
+              "kind": "file",
+              "file": "openssl-fips-provider.spec",
+              "applies_if": [
+                {
+                  "contains": "provider_fips.cnf"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "systemd-resolved.service.d"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pr": 98,
+      "package": "linux",
+      "title": "linux: fix CVE-2026-145930 (kTLS clone cursor) for 5.10",
+      "defects": [
+        {
+          "id": "cve-2026-145930",
+          "summary": "kTLS TX: `tls_clone_plaintext_msg()` leaves the copy cursor at sg.end, so the copy can write into spliced page-cache pages (upstream 80a141905909, no 5.10.y backport)",
+          "probes": [
+            {
+              "kind": "file",
+              "file": "kernel_cve_patches.inc",
+              "present_if_none": [
+                {
+                  "contains": "CVE-2026-145930"
+                }
               ]
             }
           ]

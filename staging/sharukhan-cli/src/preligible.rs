@@ -48,6 +48,10 @@ pub struct Data {
 #[serde(deny_unknown_fields)]
 pub struct PrDef {
     pub pr: u64,
+    /// The spec directory the PR changes. Empty for a PR on the build tooling
+    /// (the common tree): its defects then name a package each, or probe the
+    /// tree itself (`tree-file`).
+    #[serde(default)]
     pub package: String,
     #[serde(default)]
     pub title: String,
@@ -82,6 +86,10 @@ impl Scope {
 pub struct Defect {
     pub id: String,
     pub summary: String,
+    /// The package this defect lives in, when the PR changes more than one
+    /// (default: the PR's).
+    #[serde(default)]
+    pub package: Option<String>,
     #[serde(default)]
     pub symptom_check: Option<String>,
     pub probes: Vec<Probe>,
@@ -92,6 +100,16 @@ pub struct Defect {
 pub enum Probe {
     File {
         file: String,
+        /// Only the lines of one section of a spec: `%files -n clang-devel`,
+        /// `%files devel`, `%files` (the main package), `%package server`.
+        /// A PR that moves a line between subpackages changes no line, only
+        /// its section.
+        #[serde(default)]
+        section: Option<String>,
+        /// The defect is present only while the copy's Version is below this
+        /// one (rpm order): a security fix released upstream in that version.
+        #[serde(default)]
+        version_below: Option<String>,
         #[serde(default)]
         applies_if: Vec<Pat>,
         #[serde(default)]
@@ -101,6 +119,13 @@ pub enum Probe {
     },
     Upstream {
         commits: Vec<String>,
+        /// The upstream repository, when config.yaml names none (https).
+        #[serde(default)]
+        repo: Option<String>,
+        /// The source's revision in `repo`, a tag such as `v%{version}`
+        /// (the copy's Version substituted): with `repo` only.
+        #[serde(default)]
+        rev: Option<String>,
     },
     UpstreamFile {
         path: String,
@@ -116,6 +141,33 @@ pub enum Probe {
     },
     RpmOverlap {
         packages: Vec<String>,
+    },
+    /// A file of the PREPARED source tree: the copy's real %prep (as
+    /// `series` runs it: sha512-verified archives, the copy's own patches),
+    /// then the line patterns on `path`, relative to the unpacked source
+    /// directory. Sees the code Photon builds, whatever fixed it.
+    PrepFile {
+        path: String,
+        #[serde(default)]
+        defines: BTreeMap<String, String>,
+        #[serde(default)]
+        applies_if: Vec<Pat>,
+        #[serde(default)]
+        present_if_all: Vec<Pat>,
+        #[serde(default)]
+        present_if_none: Vec<Pat>,
+    },
+    /// A file of the base tree itself, by its path from the repository root
+    /// (`support/spec-checker/check_spec.py`, `SPECS/93/linux/config_x86_64`):
+    /// the build tooling, or a fact another package holds.
+    TreeFile {
+        path: String,
+        #[serde(default)]
+        applies_if: Vec<Pat>,
+        #[serde(default)]
+        present_if_all: Vec<Pat>,
+        #[serde(default)]
+        present_if_none: Vec<Pat>,
     },
 }
 
@@ -163,6 +215,72 @@ fn safe_rel(p: &str) -> bool {
     !p.is_empty() && !p.starts_with('/') && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
+fn is_pkg(p: &str) -> bool {
+    safe_rel(p) && !p.contains('/')
+}
+
+/// A tag or commit a fetch may name: no option, no ref expression.
+fn safe_rev(r: &str) -> bool {
+    !r.is_empty() && !r.starts_with('-') && !r.contains("..") && r.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+/%{}".contains(&b))
+}
+
+fn lines_ok(at: &str, kind: &str, applies_if: &[Pat], all: &[Pat], none: &[Pat]) -> Result<(), String> {
+    if all.is_empty() && none.is_empty() {
+        return Err(format!("{at}: a {kind} probe needs present_if_all or present_if_none"));
+    }
+    if !applies_if.iter().chain(all).chain(none).all(Pat::valid) {
+        return Err(format!("{at}: each pattern takes exactly one of line, prefix, contains"));
+    }
+    Ok(())
+}
+
+/// The spec section keywords: a line starting with one ends the section
+/// before it.
+const SECTIONS: [&str; 22] = [
+    "%package", "%description", "%prep", "%build", "%install", "%check", "%clean", "%files", "%changelog", "%pre", "%post", "%preun", "%postun", "%pretrans", "%posttrans", "%preuntrans", "%postuntrans", "%triggerin", "%triggerun", "%triggerpostun", "%filetriggerin", "%verifyscript",
+];
+
+/// A section header, normalised: its words, with `-f <file>` dropped
+/// (`%files -f %{name}.lang` is the main package's `%files`). None when the
+/// text is not a section header at all.
+pub fn section_key(header: &str) -> Option<String> {
+    let mut w: Vec<&str> = header.split_whitespace().collect();
+    let first = *w.first()?;
+    if !SECTIONS.contains(&first) {
+        return None;
+    }
+    let mut i = 1;
+    while i < w.len() {
+        if w[i] == "-f" {
+            w.drain(i..(i + 2).min(w.len()));
+        } else {
+            i += 1;
+        }
+    }
+    Some(w.join(" "))
+}
+
+/// The lines of the section `header` in a spec (the header line excluded),
+/// up to the next section; every section of that header, joined. None when
+/// the spec has no such section.
+pub fn section_text(spec: &str, header: &str) -> Option<String> {
+    let want = section_key(header)?;
+    let (mut out, mut inside, mut seen) = (Vec::new(), false, false);
+    for l in spec.lines() {
+        let t = l.trim_start();
+        let first = t.split_whitespace().next().unwrap_or("");
+        if SECTIONS.contains(&first) {
+            inside = section_key(t).as_deref() == Some(want.as_str());
+            seen |= inside;
+            continue;
+        }
+        if inside {
+            out.push(l);
+        }
+    }
+    seen.then(|| out.join("\n"))
+}
+
 fn safe_macro(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -176,7 +294,7 @@ pub fn parse(text: &str) -> Result<Data, String> {
         if !seen.insert(p.pr) {
             return Err(format!("pr-defects: #{} is listed twice", p.pr));
         }
-        if !safe_rel(&p.package) || p.package.contains('/') {
+        if !p.package.is_empty() && !is_pkg(&p.package) {
             return Err(format!("pr-defects: #{}: package {:?} is not a spec directory name", p.pr, p.package));
         }
         if p.defects.is_empty() {
@@ -199,22 +317,44 @@ pub fn parse(text: &str) -> Result<Data, String> {
             if df.probes.is_empty() {
                 return Err(format!("{at}: no probe"));
             }
+            if let Some(x) = &df.package {
+                if !is_pkg(x) {
+                    return Err(format!("{at}: package {x:?} is not a spec directory name"));
+                }
+            }
+            // a defect with no package probes the tree only
+            let packaged = df.package.is_some() || !p.package.is_empty();
+            if !packaged && !df.probes.iter().all(|x| matches!(x, Probe::TreeFile { .. })) {
+                return Err(format!("{at}: without a package (the PR's or the defect's) only tree-file probes can run"));
+            }
             for pr in &df.probes {
                 match pr {
-                    Probe::File { file, applies_if, present_if_all, present_if_none } => {
+                    Probe::File { file, section, version_below, applies_if, present_if_all, present_if_none } => {
                         if !safe_rel(file) {
                             return Err(format!("{at}: file {file:?} must be a relative path inside the spec directory"));
                         }
-                        if present_if_all.is_empty() && present_if_none.is_empty() {
-                            return Err(format!("{at}: a file probe needs present_if_all or present_if_none"));
+                        if present_if_all.is_empty() && present_if_none.is_empty() && version_below.is_none() {
+                            return Err(format!("{at}: a file probe needs present_if_all, present_if_none or version_below"));
                         }
                         if !applies_if.iter().chain(present_if_all).chain(present_if_none).all(Pat::valid) {
                             return Err(format!("{at}: each pattern takes exactly one of line, prefix, contains"));
                         }
+                        if section.as_deref().is_some_and(|x| section_key(x).is_none()) {
+                            return Err(format!("{at}: section {section:?} must be a spec section header such as `%files devel`"));
+                        }
+                        if version_below.as_deref().is_some_and(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'+')) {
+                            return Err(format!("{at}: version_below {version_below:?} is not a version"));
+                        }
                     }
-                    Probe::Upstream { commits } => {
+                    Probe::Upstream { commits, repo, rev } => {
                         if commits.is_empty() || !commits.iter().all(|c| is_full_sha(c)) {
                             return Err(format!("{at}: upstream commits must be full 40-hex lower-case SHAs"));
+                        }
+                        if repo.as_deref().is_some_and(|u| !u.starts_with("https://") || u.contains(char::is_whitespace)) {
+                            return Err(format!("{at}: upstream repo must be an https URL"));
+                        }
+                        if rev.is_some() != repo.is_some() || rev.as_deref().is_some_and(|r| !safe_rev(r)) {
+                            return Err(format!("{at}: upstream repo and rev go together; rev is a tag or a full SHA (`%{{version}}` allowed)"));
                         }
                     }
                     Probe::UpstreamFile { path, fixed_if } => {
@@ -234,6 +374,21 @@ pub fn parse(text: &str) -> Result<Data, String> {
                         if packages.len() != 2 || !packages.iter().all(|x| safe_rel(x) && !x.contains('/')) {
                             return Err(format!("{at}: rpm-overlap takes two package names"));
                         }
+                    }
+                    Probe::PrepFile { path, defines, applies_if, present_if_all, present_if_none } => {
+                        if !safe_rel(path) {
+                            return Err(format!("{at}: prep-file path {path:?} must be relative to the unpacked source"));
+                        }
+                        if !defines.iter().all(|(k, v)| safe_macro(k) && !v.contains('\n')) {
+                            return Err(format!("{at}: prep-file defines must be macro names with one-line values"));
+                        }
+                        lines_ok(&at, "prep-file", applies_if, present_if_all, present_if_none)?;
+                    }
+                    Probe::TreeFile { path, applies_if, present_if_all, present_if_none } => {
+                        if !safe_rel(path) {
+                            return Err(format!("{at}: tree-file path {path:?} must be relative to the repository root"));
+                        }
+                        lines_ok(&at, "tree-file", applies_if, present_if_all, present_if_none)?;
                     }
                 }
             }
@@ -260,6 +415,9 @@ pub struct Copy {
 
 impl Copy {
     pub fn label(&self) -> String {
+        if self.dir == TREE {
+            return format!("`{TREE}` the repository at the base");
+        }
         let r = self.release.split('%').next().unwrap_or("").trim();
         let range = range_text(&self.build_if);
         format!("`{}` {}-{}{}", self.dir, self.version, r, if range.is_empty() { String::new() } else { format!(", {range}") })
@@ -602,6 +760,17 @@ pub fn upstream_verdict(contained: usize, carried: usize, n: usize, at: &str) ->
 /// The patch files a spec lists (its Patch tags as written, any branch of a
 /// conditional), each with its header: the text before the first diff.
 pub fn listed_patch_headers(spec: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    listed_patches(spec, read)
+        .into_iter()
+        .map(|(n, text)| {
+            let head: String = text.lines().take_while(|l| !l.starts_with("diff --git ") && !l.starts_with("--- a/")).collect::<Vec<_>>().join("\n");
+            (n, head)
+        })
+        .collect()
+}
+
+/// The patch files a spec lists, each with its whole text.
+pub fn listed_patches(spec: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let mut v = Vec::new();
     for l in spec.lines() {
         let Some((tag, val)) = l.split_once(':') else { continue };
@@ -614,11 +783,29 @@ pub fn listed_patch_headers(spec: &str, read: &dyn Fn(&str) -> Option<String>) -
             continue;
         }
         if let Some(text) = read(name) {
-            let head: String = text.lines().take_while(|l| !l.starts_with("diff --git ") && !l.starts_with("--- a/")).collect::<Vec<_>>().join("\n");
-            v.push((name.to_string(), head));
+            if !v.iter().any(|(n, _)| n == name) {
+                v.push((name.to_string(), text));
+            }
         }
     }
     v
+}
+
+/// `git patch-id --stable` of a diff: the same id for the same change,
+/// whatever its header says. A backport whose header was zeroed
+/// (`From 0000000000000000000000000000000000000000`) is still the commit's
+/// change. None when the text holds no diff.
+pub fn patch_id(text: &str) -> Option<String> {
+    use std::io::Write;
+    let mut c = Command::new("git").args(["patch-id", "--stable"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    {
+        let mut i = c.stdin.take()?;
+        let _ = i.write_all(text.as_bytes());
+    }
+    let out = c.wait_with_output().ok()?;
+    let ids: Vec<&str> = std::str::from_utf8(&out.stdout).ok()?.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    // a file of several commits has several ids: it is not one commit's change
+    (ids.len() == 1).then(|| ids[0].to_string())
 }
 
 /// The listed patch whose header names the full commit `sha`, if any.
@@ -758,6 +945,35 @@ fn contains(dir: &Path, fix: &str, id: &str, have: bool) -> Result<Option<String
     }
     let hit = git(dir, &["log", "--format=%H", "-F", &format!("--grep=cherry picked from commit {fix}"), "-n", "1", id])?;
     Ok(hit.lines().next().map(|h| format!("cherry-picked as {}", &h[..10.min(h.len())])))
+}
+
+/// The patch-id of an upstream commit's change.
+fn commit_patch_id(dir: &Path, sha: &str) -> Option<String> {
+    patch_id(&git(dir, &["show", "--format=", sha]).ok()?)
+}
+
+/// The commit `rev` (a tag, or a full SHA) names in `url`, fetched into the
+/// cache: for a copy whose config.yaml names no repository or commit.
+fn upstream_at(ctx: &mut Ctx, url: &str, rev: &str) -> Result<(String, String), String> {
+    if !safe_rev(rev) || rev.contains('%') {
+        return Err(format!("{rev:?}: not a revision"));
+    }
+    if is_full_sha(rev) {
+        return Ok((url.to_string(), rev.to_string()));
+    }
+    let name: String = url.trim_start_matches("https://").trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+    let dir = ctx.cache.join(format!("{name}.git"));
+    if !dir.join("HEAD").is_file() {
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        git(&dir, &["init", "-q", "--bare"])?;
+    }
+    let tag = format!("refs/tags/{rev}");
+    if git(&dir, &["rev-parse", "--verify", "-q", &format!("{tag}^{{commit}}")]).is_err() {
+        (ctx.log)(&format!("  fetching tag {rev} from {url}"));
+        git(&dir, &["fetch", "-q", "--no-tags", url, &format!("+{tag}:{tag}")])?;
+    }
+    let sha = git(&dir, &["rev-parse", "--verify", &format!("{tag}^{{commit}}")])?.trim().to_string();
+    Ok((url.to_string(), sha))
 }
 
 fn source_commit(c: &Copy) -> Result<(String, String), String> {
@@ -923,6 +1139,14 @@ pub fn patch_failed(out: &str) -> bool {
 
 /// What patch or the shell said when %prep failed: the first line that
 /// carries a reason, not rpm's own summary.
+/// The command %prep ran last before rpmbuild gave up: the last `+ ` trace
+/// line before the final "Bad exit status".
+pub fn last_command(out: &str) -> Option<String> {
+    let lines: Vec<&str> = out.lines().collect();
+    let end = lines.iter().rposition(|l| l.starts_with("error: Bad exit status"))?;
+    lines[..end].iter().rev().find_map(|l| l.strip_prefix("+ ")).map(|l| l.trim().chars().take(160).collect())
+}
+
 pub fn prep_reason(out: &str) -> Option<String> {
     const KEYS: [&str; 6] = ["FAILED", "can't find file", "No such file", "Reversed (or previously applied)", "malformed patch", "not found"];
     out.lines().map(str::trim).find(|l| KEYS.iter().any(|k| l.contains(k)) && !l.starts_with("error: Bad exit status")).map(|l| l.chars().take(160).collect())
@@ -933,6 +1157,12 @@ pub fn prep_reason(out: &str) -> Option<String> {
 /// its sources, in a scratch tree. A switch fixed by a plain %define is set in
 /// the scratch copy of the spec, since -D cannot reach it.
 fn series(ctx: &mut Ctx, c: &Copy, package: &str, defines: &BTreeMap<String, String>, expect: Option<&str>) -> Result<Verdict, String> {
+    prep(ctx, c, package, defines, expect, None)
+}
+
+/// The copy's %prep; with `read`, the verdict is `read` on the prepared tree
+/// (its BUILD directory) instead of whether %prep ran.
+fn prep(ctx: &mut Ctx, c: &Copy, package: &str, defines: &BTreeMap<String, String>, expect: Option<&str>, read: Option<&dyn Fn(&Path) -> Verdict>) -> Result<Verdict, String> {
     let work = fresh(ctx, "series")?;
     let r = (|| -> Result<Verdict, String> {
         let specdir = work.join("spec");
@@ -1036,6 +1266,9 @@ fn series(ctx: &mut Ctx, c: &Copy, package: &str, defines: &BTreeMap<String, Str
         let o = crate::builder::tool_command_with("rpmbuild", &specdir, &bp, &[work.clone()], ctx.log)?.output().map_err(|e| format!("rpmbuild: {e}"))?;
         let all = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         if o.status.success() {
+            if let Some(f) = read {
+                return Ok(f(&top.join("BUILD")));
+            }
             return Ok(Verdict::Absent(format!("%prep runs (rpmbuild -bp) with {} patch(es){with}", patches.len())));
         }
         if let Some(s) = unavailable.iter().find(|s| all.contains(s.as_str())) {
@@ -1059,6 +1292,16 @@ fn series(ctx: &mut Ctx, c: &Copy, package: &str, defines: &BTreeMap<String, Str
         }
         let why = prep_reason(&all).map(|r| format!(" (`{r}`)")).unwrap_or_default();
         let why = format!("{why}; log {}", log.display());
+        if read.is_some() {
+            return Ok(Verdict::Unknown(format!("%prep fails{with}, so there is no prepared tree to read{why}")));
+        }
+        // no hunk and no file refused: the patches applied, and what failed is
+        // a later step of %prep, e.g. the kernel's .config applicability check
+        // reacting to the builder's rustc/pahole. That says nothing about the
+        // series; the trace's last patch is only the last one that ran.
+        if !patch_failed(&all) {
+            return Ok(Verdict::Unknown(format!("%prep{with} fails after its patches applied (no hunk failed), at `{}`{why}", last_command(&all).unwrap_or_else(|| "?".into()))));
+        }
         Ok(match failing_patch(&all) {
             Some(p) => Verdict::Present(format!("%prep fails at `{p}`{with}{why}")),
             None => {
@@ -1069,6 +1312,40 @@ fn series(ctx: &mut Ctx, c: &Copy, package: &str, defines: &BTreeMap<String, Str
     })();
     let _ = fs::remove_dir_all(&work);
     r
+}
+
+/// `rel` in the prepared tree: under BUILD itself or one of its source
+/// directories, up to three levels down (rpm 4.20+ puts the source under
+/// `<name>-<version>-build/`). Exactly one file, else no answer: two
+/// unpacked trees with the file are two different codes.
+pub fn prepared_file(build: &Path, rel: &str) -> Result<String, String> {
+    let mut hits = Vec::new();
+    let mut level = vec![build.to_path_buf()];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for d in &level {
+            let f = d.join(rel);
+            if f.is_file() && !hits.contains(&f) {
+                hits.push(f);
+            }
+            if let Ok(rd) = fs::read_dir(d) {
+                for e in rd.flatten() {
+                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        next.push(e.path());
+                    }
+                }
+            }
+        }
+        if !hits.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    match hits.as_slice() {
+        [one] => fs::read(one).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{}: {e}", one.display())),
+        [] => Err(format!("no `{rel}` in the prepared tree")),
+        many => Err(format!("`{rel}` is in {} places of the prepared tree", many.len())),
+    }
 }
 
 fn rpm_files(rpm: &Path) -> Result<std::collections::BTreeSet<String>, String> {
@@ -1125,16 +1402,57 @@ fn overlap(ctx: &Ctx, c: &Copy, pkgs: &[String]) -> Result<Verdict, String> {
 
 pub fn probe(ctx: &mut Ctx, c: &Copy, package: &str, p: &Probe) -> Verdict {
     let r: Result<Verdict, String> = (|| match p {
-        Probe::File { file, applies_if, present_if_all, present_if_none } => {
+        Probe::File { file, section, version_below, applies_if, present_if_all, present_if_none } => {
+            if let Some(v) = version_below {
+                let have = c.version.trim();
+                if have.is_empty() || have.contains('%') {
+                    return Ok(Verdict::Unknown(format!("the copy's Version `{have}` is not a plain version to compare with {v}")));
+                }
+                if crate::buildexec::vercmp(have, v) != std::cmp::Ordering::Less {
+                    return Ok(Verdict::Absent(format!("Version {have} is not below {v}")));
+                }
+                if present_if_all.is_empty() && present_if_none.is_empty() {
+                    return Ok(Verdict::Present(format!("Version {have} is below {v}")));
+                }
+            }
             let text = staged_reader(ctx, c)(file);
-            Ok(file_verdict(file, text.as_deref(), applies_if, present_if_all, present_if_none))
+            let (shown, text) = match (section, text) {
+                (Some(h), Some(t)) => match section_text(&t, h) {
+                    Some(x) => (format!("{file} ({h})"), Some(x)),
+                    None => return Ok(Verdict::NotApplicable(format!("`{file}` has no `{h}` section"))),
+                },
+                (_, t) => (file.clone(), t),
+            };
+            let v = file_verdict(&shown, text.as_deref(), applies_if, present_if_all, present_if_none);
+            Ok(match (v, version_below) {
+                (Verdict::Present(w), Some(b)) => Verdict::Present(format!("{w}; Version {} is below {b}", c.version.trim())),
+                (v, _) => v,
+            })
         }
-        Probe::Upstream { commits } => {
-            let (url, id) = source_commit(c)?;
+        Probe::PrepFile { path, defines, applies_if, present_if_all, present_if_none } => {
+            let read = |build: &Path| -> Verdict {
+                match prepared_file(build, path) {
+                    Ok(t) => file_verdict(&format!("prepared {path}"), Some(&t), applies_if, present_if_all, present_if_none),
+                    Err(e) => Verdict::Unknown(e),
+                }
+            };
+            prep(ctx, c, package, defines, None, Some(&read))
+        }
+        Probe::TreeFile { path, applies_if, present_if_all, present_if_none } => {
+            let text = git(ctx.repo, &["show", &format!("{}:{path}", ctx.rev)]).ok();
+            Ok(file_verdict(path, text.as_deref(), applies_if, present_if_all, present_if_none))
+        }
+        Probe::Upstream { commits, repo, rev } => {
+            let (url, id) = match (repo, rev) {
+                (Some(u), Some(r)) => upstream_at(ctx, u, &r.replace("%{version}", &c.version))?,
+                _ => source_commit(c)?,
+            };
             let dir = upstream_repo(ctx, &url, &id)?;
             let read = staged_reader(ctx, c);
             let spec = with_includes(&spec_text(ctx, c, package).ok_or("the spec is unreadable")?, &read);
+            let patches = listed_patches(&spec, &read);
             let headers = listed_patch_headers(&spec, &read);
+            let ids: Vec<(String, String)> = patches.iter().filter_map(|(n, t)| Some((n.clone(), patch_id(t)?))).collect();
             let (mut n, mut picked, mut carried) = (0, 0, 0);
             for s in commits {
                 // a fix the source's repository refuses ("not our ref") is not
@@ -1148,6 +1466,9 @@ pub fn probe(ctx: &mut Ctx, c: &Copy, package: &str, p: &Probe) -> Verdict {
                     n += 1;
                     picked += usize::from(how.starts_with("cherry"));
                 } else if carried_by(&headers, s).is_some() {
+                    carried += 1;
+                } else if have && commit_patch_id(&dir, s).is_some_and(|pid| ids.iter().any(|(_, x)| *x == pid)) {
+                    // the same change under a header that does not name it
                     carried += 1;
                 }
             }
@@ -1229,19 +1550,26 @@ pub fn symptom(results: &Path, check: &str) -> String {
 
 pub struct PrReport {
     pub pr: u64,
+    /// The copies of every package the PR's defects live in (the tree, for a
+    /// tooling PR), in the order the defects name the packages.
     pub copies: Vec<Copy>,
     pub out_of_scope: Vec<Copy>,
-    pub rows: Vec<(String, Vec<Verdict>, Option<String>)>,
+    /// Per defect: one cell per copy, None where the copy is another
+    /// package's.
+    pub rows: Vec<(String, Vec<Option<Verdict>>, Option<String>)>,
 }
 
 impl PrReport {
     pub fn needed_in(&self) -> Vec<&Copy> {
-        self.copies.iter().enumerate().filter(|(i, _)| self.rows.iter().any(|r| matches!(r.1[*i], Verdict::Present(_)))).map(|(_, c)| c).collect()
+        self.copies.iter().enumerate().filter(|(i, _)| self.rows.iter().any(|r| matches!(r.1[*i], Some(Verdict::Present(_))))).map(|(_, c)| c).collect()
     }
     pub fn undecided(&self) -> bool {
-        self.rows.iter().any(|r| r.1.iter().any(|v| matches!(v, Verdict::Unknown(_))))
+        self.rows.iter().any(|r| r.1.iter().any(|v| matches!(v, Some(Verdict::Unknown(_)))))
     }
 }
+
+/// The directory a tooling defect is probed in: the tree itself.
+pub const TREE: &str = "(tree)";
 
 fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
@@ -1265,7 +1593,10 @@ pub fn render(base: &str, title: &str, r: &PrReport) -> String {
     for (summary, v, sym) in &r.rows {
         o.push_str(&format!("| {} |", cell(summary)));
         for x in v {
-            o.push_str(&format!(" {}: {} |", x.word(), cell(x.why())));
+            match x {
+                Some(x) => o.push_str(&format!(" {}: {} |", x.word(), cell(x.why()))),
+                None => o.push_str(" – |"),
+            }
         }
         o.push_str(&format!(" {} |\n", cell(sym.as_deref().unwrap_or("-"))));
     }
@@ -1281,22 +1612,53 @@ pub fn render(base: &str, title: &str, r: &PrReport) -> String {
     o
 }
 
+/// The package a defect is probed in: its own, else the PR's; "" for the tree.
+pub fn defect_package<'a>(def: &'a PrDef, d: &'a Defect) -> &'a str {
+    d.package.as_deref().unwrap_or(&def.package)
+}
+
 pub fn evaluate(ctx: &mut Ctx, def: &PrDef) -> Result<PrReport, String> {
-    let all = copies(ctx.repo, ctx.rev, &def.package)?;
-    let (copies, out_of_scope): (Vec<Copy>, Vec<Copy>) = all.into_iter().partition(|c| def.subreleases.map_or(true, |s| s.covers(&c.build_if)));
-    if copies.is_empty() {
-        return Err(format!("#{}: no copy of {} serves the PR's subreleases", def.pr, def.package));
+    // the packages in the order the defects name them, each once
+    let mut pkgs: Vec<&str> = Vec::new();
+    for d in &def.defects {
+        let p = defect_package(def, d);
+        if !pkgs.contains(&p) {
+            pkgs.push(p);
+        }
+    }
+    let (mut copies_all, mut out_of_scope, mut owner) = (Vec::new(), Vec::new(), Vec::new());
+    for p in &pkgs {
+        if p.is_empty() {
+            copies_all.push(Copy { dir: TREE.into(), ..Copy::default() });
+            owner.push(String::new());
+            continue;
+        }
+        let all = copies(ctx.repo, ctx.rev, p)?;
+        let (inn, out): (Vec<Copy>, Vec<Copy>) = all.into_iter().partition(|c| def.subreleases.map_or(true, |s| s.covers(&c.build_if)));
+        if inn.is_empty() {
+            return Err(format!("#{}: no copy of {p} serves the PR's subreleases", def.pr));
+        }
+        for c in inn {
+            copies_all.push(c);
+            owner.push(p.to_string());
+        }
+        out_of_scope.extend(out);
     }
     let mut rows = Vec::new();
     for d in &def.defects {
+        let pkg = defect_package(def, d);
         let mut v = Vec::new();
-        for c in &copies {
-            let per: Vec<Verdict> = d.probes.iter().map(|p| probe(ctx, c, &def.package, p)).collect();
-            v.push(combine(&per));
+        for (c, o) in copies_all.iter().zip(&owner) {
+            if o != pkg {
+                v.push(None);
+                continue;
+            }
+            let per: Vec<Verdict> = d.probes.iter().map(|p| probe(ctx, c, pkg, p)).collect();
+            v.push(Some(combine(&per)));
         }
         rows.push((d.summary.clone(), v, None));
     }
-    Ok(PrReport { pr: def.pr, copies, out_of_scope, rows })
+    Ok(PrReport { pr: def.pr, copies: copies_all, out_of_scope, rows })
 }
 
 pub fn cli(cfg: &crate::config::Config, args: &[String]) -> Result<(), String> {
@@ -1344,7 +1706,7 @@ pub fn cli(cfg: &crate::config::Config, args: &[String]) -> Result<(), String> {
     let mut doc = format!("# PR eligibility on {rev} ({})\n\n", &sha[..10]);
     doc.push_str("Each defect a PR fixes, probed in every copy of its package. \"present\": the defect is in the base; \"fixed upstream\": the source already has the fix; \"not applicable\": the copy has nothing the defect is about. A guest that passes without a PR is not evidence here.\n\n");
     for def in prs {
-        (ctx.log)(&format!("#{}: {}", def.pr, def.package));
+        (ctx.log)(&format!("#{}: {}", def.pr, if def.package.is_empty() { TREE } else { &def.package }));
         let mut r = evaluate(&mut ctx, def)?;
         for (row, d) in r.rows.iter_mut().zip(&def.defects) {
             row.2 = d.symptom_check.as_ref().map(|c| {
@@ -1594,6 +1956,153 @@ mod tests {
         assert!(parse(r#"{"prs":[{"pr":1,"package":"p","defects":[]}]}"#).unwrap_err().contains("no defect"));
         let two = r#"{"prs":[{"pr":1,"package":"p","defects":[{"id":"a","summary":"s","probes":[{"kind":"file","file":"x","present_if_all":[{"line":"a"}]}]}]},{"pr":1,"package":"p","defects":[{"id":"a","summary":"s","probes":[{"kind":"file","file":"x","present_if_all":[{"line":"a"}]}]}]}]}"#;
         assert!(parse(two).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn the_new_probe_fields_are_checked_too() {
+        let base = |probes: &str| format!(r#"{{"prs":[{{"pr":1,"package":"p","defects":[{{"id":"a","summary":"s","probes":[{probes}]}}]}}]}}"#);
+        assert!(parse(&base(r#"{"kind":"file","file":"p.spec","section":"files devel","present_if_all":[{"line":"a"}]}"#)).unwrap_err().contains("section"));
+        assert!(parse(&base(r#"{"kind":"file","file":"p.spec","version_below":"1.2 3"}"#)).unwrap_err().contains("version_below"));
+        assert!(parse(&base(r#"{"kind":"file","file":"p.spec","version_below":"1.26.0"}"#)).is_ok(), "a version alone is a probe");
+        assert!(parse(&base(r#"{"kind":"upstream","commits":["0123456789012345678901234567890123456789"],"repo":"https://x/y.git"}"#)).unwrap_err().contains("together"));
+        assert!(parse(&base(r#"{"kind":"upstream","commits":["0123456789012345678901234567890123456789"],"repo":"git://x/y","rev":"v1"}"#)).unwrap_err().contains("https"));
+        assert!(parse(&base(r#"{"kind":"upstream","commits":["0123456789012345678901234567890123456789"],"repo":"https://x/y","rev":"--upload-pack=x"}"#)).is_err());
+        assert!(parse(&base(r#"{"kind":"prep-file","path":"../x","present_if_all":[{"line":"a"}]}"#)).unwrap_err().contains("relative"));
+        assert!(parse(&base(r#"{"kind":"prep-file","path":"src/x.c"}"#)).unwrap_err().contains("present_if"));
+        assert!(parse(&base(r#"{"kind":"tree-file","path":"/etc/x","present_if_all":[{"line":"a"}]}"#)).unwrap_err().contains("relative"));
+        // a tooling PR: no package, so only the tree can be probed
+        let tree = |probes: &str| format!(r#"{{"prs":[{{"pr":1,"defects":[{{"id":"a","summary":"s","probes":[{probes}]}}]}}]}}"#);
+        assert!(parse(&tree(r#"{"kind":"tree-file","path":"support/x.py","present_if_none":[{"contains":"fix"}]}"#)).is_ok());
+        assert!(parse(&tree(r#"{"kind":"file","file":"x","present_if_all":[{"line":"a"}]}"#)).unwrap_err().contains("tree-file"));
+        // ... unless the defect names its package
+        let own = r#"{"prs":[{"pr":1,"defects":[{"id":"a","summary":"s","package":"q","probes":[{"kind":"file","file":"q.spec","present_if_all":[{"line":"a"}]}]}]}]}"#;
+        assert!(parse(own).is_ok());
+        assert!(parse(&own.replace(r#""package":"q""#, r#""package":"a/b""#)).unwrap_err().contains("spec directory"));
+    }
+
+    #[test]
+    fn a_failure_after_the_patches_names_the_last_command() {
+        let log = "+ /usr/lib/rpm/rpmuncompress 0002-objtool-Return-error-in-case-of-failures.patch\n+ echo 'Check for .config applicability'\n+ diff -u .config.old .config\n-CONFIG_X=y\nerror: Bad exit status from /tmp/rpm-tmp.1 (%prep)\n";
+        assert_eq!(last_command(log).unwrap(), "diff -u .config.old .config");
+        assert!(!patch_failed(log));
+        assert!(last_command("no trace\n").is_none());
+    }
+
+    #[test]
+    fn a_section_holds_its_lines_up_to_the_next_section() {
+        let spec = "Name: llvm\n%files\n%{_bindir}/llc\n%files -n clang-devel\n%{python3_sitelib}/libscanbuild\n%{python3_sitelib}/libear\n%files -n clang -f clang.lang\n%{_bindir}/scan-build\n%changelog\n* x\n%files devel\n%{_includedir}\n";
+        assert_eq!(section_text(spec, "%files -n clang-devel").unwrap(), "%{python3_sitelib}/libscanbuild\n%{python3_sitelib}/libear");
+        assert_eq!(section_text(spec, "%files").unwrap(), "%{_bindir}/llc");
+        // `-f <list>` does not make another section
+        assert_eq!(section_text(spec, "%files -n clang").unwrap(), "%{_bindir}/scan-build");
+        assert_eq!(section_text(spec, "%files devel").unwrap(), "%{_includedir}");
+        assert!(section_text(spec, "%files server").is_none());
+        assert_eq!(section_key("%files   -f x.lang  devel"), Some("%files devel".into()));
+        assert!(section_key("files devel").is_none());
+        // the same line in another section is not the section's
+        let all = [pat_line("%{python3_sitelib}/libscanbuild")];
+        let t = section_text(spec, "%files -n clang").unwrap();
+        assert!(matches!(file_verdict("llvm.spec", Some(&t), &[], &all, &[]), Verdict::Absent(_)));
+    }
+
+    #[test]
+    fn a_carried_change_is_known_by_its_patch_id_whatever_the_header() {
+        let body = "diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n";
+        let named = format!("From 3f88041d0000000000000000000000000000000a Mon Sep 17 00:00:00 2001\nSubject: [PATCH] fix\n\n---\n{body}");
+        let zeroed = format!("From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] backport\n\n---\n{body}");
+        let (a, b) = (patch_id(&named).unwrap(), patch_id(&zeroed).unwrap());
+        assert_eq!(a, b);
+        assert_ne!(patch_id(&body.replace("+new", "+other")).unwrap(), a);
+        assert!(patch_id("no diff here\n").is_none());
+        // two commits in one file are not one commit's change
+        assert!(patch_id(&format!("{named}\n{}", named.replace("+new", "+more").replace("-old", "-new"))).is_none());
+    }
+
+    #[test]
+    fn the_prepared_file_is_found_once_below_the_build_directory() {
+        let d = crate::safepath::test_base().join(format!("sharukhan-pe-{}-prep", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("pkg-1.0-build/pkg-1.0/lib")).unwrap();
+        fs::write(d.join("pkg-1.0-build/pkg-1.0/lib/helper.c"), "\tif (res)\n\t\tres = 8;\n").unwrap();
+        assert!(prepared_file(&d, "lib/helper.c").unwrap().contains("res = 8;"));
+        assert!(prepared_file(&d, "lib/none.c").unwrap_err().contains("no `lib/none.c`"));
+        fs::create_dir_all(d.join("other-2/lib")).unwrap();
+        fs::write(d.join("other-2/lib/helper.c"), "x\n").unwrap();
+        // a shallower hit wins; same depth twice is undecidable
+        assert_eq!(prepared_file(&d, "lib/helper.c").unwrap(), "x\n");
+        fs::create_dir_all(d.join("third/lib")).unwrap();
+        fs::write(d.join("third/lib/helper.c"), "y\n").unwrap();
+        assert!(prepared_file(&d, "lib/helper.c").unwrap_err().contains("2 places"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_defect_names_its_own_package_and_a_tooling_pr_its_tree() {
+        let d = repo("multi");
+        fs::create_dir_all(d.join("support/tool")).unwrap();
+        fs::write(d.join("support/tool/check.py"), "def check():\n    pass\n").unwrap();
+        let g = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&d).args(a).output().unwrap().status.success(), "{a:?}");
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "tool"]);
+        let mut log = |_: &str| {};
+        let mut ctx = Ctx { repo: &d, rev: "5.0", cache: d.join("cache"), scratch: d.join("scratch"), sources: vec![], rpms: d.join("rpms"), log: &mut log };
+        let file = |f: &str, l: &str| Probe::File { file: f.into(), section: None, version_below: None, applies_if: vec![], present_if_all: vec![pat_line(l)], present_if_none: vec![] };
+        let def = PrDef {
+            pr: 9,
+            package: "pkg".into(),
+            title: "t".into(),
+            subreleases: None,
+            defects: vec![
+                Defect { id: "a".into(), summary: "in pkg".into(), package: None, symptom_check: None, probes: vec![file("fix.patch", " keep me")] },
+                Defect { id: "b".into(), summary: "in other".into(), package: Some("other".into()), symptom_check: None, probes: vec![file("other.spec", "Version:        9")] },
+            ],
+        };
+        let r = evaluate(&mut ctx, &def).unwrap();
+        assert_eq!(r.copies.iter().map(|c| c.dir.as_str()).collect::<Vec<_>>(), vec!["SPECS/91/pkg", "SPECS/pkg", "SPECS/other"]);
+        assert!(matches!(r.rows[0].1[0], Some(Verdict::Present(_))));
+        assert!(r.rows[0].1[2].is_none(), "a defect of pkg has no cell in other's copy");
+        assert!(r.rows[1].1[0].is_none() && r.rows[1].1[1].is_none());
+        assert!(matches!(r.rows[1].1[2], Some(Verdict::Present(_))));
+        assert!(render("5.0 (x)", "t", &r).contains("| in other | – | – | **present**:"));
+        let tool = PrDef {
+            pr: 10,
+            package: String::new(),
+            title: "tool".into(),
+            subreleases: None,
+            defects: vec![Defect {
+                id: "c".into(),
+                summary: "no matrix".into(),
+                package: None,
+                symptom_check: None,
+                probes: vec![Probe::TreeFile { path: "support/tool/check.py".into(), applies_if: vec![pat_contains("def check")], present_if_all: vec![], present_if_none: vec![pat_contains("parse_matrix")] }],
+            }],
+        };
+        let r = evaluate(&mut ctx, &tool).unwrap();
+        assert_eq!(r.copies.len(), 1);
+        assert_eq!(r.copies[0].dir, TREE);
+        assert!(matches!(r.rows[0].1[0], Some(Verdict::Present(_))));
+        assert!(render("5.0 (x)", "tool", &r).contains("**Still needed in:** `(tree)`."));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_version_below_decides_by_rpm_order() {
+        let d = repo("ver");
+        let mut log = |_: &str| {};
+        let mut ctx = Ctx { repo: &d, rev: "5.0", cache: d.join("cache"), scratch: d.join("scratch"), sources: vec![], rpms: d.join("rpms"), log: &mut log };
+        let c = copies(&d, "5.0", "pkg").unwrap();
+        let below = |v: &str| Probe::File { file: "pkg.spec".into(), section: None, version_below: Some(v.into()), applies_if: vec![], present_if_all: vec![], present_if_none: vec![] };
+        // 1.0 and 2.0 against 1.10: rpm order, not string order
+        assert!(matches!(probe(&mut ctx, &c[0], "pkg", &below("1.10")), Verdict::Present(_)));
+        assert!(matches!(probe(&mut ctx, &c[1], "pkg", &below("1.10")), Verdict::Absent(_)));
+        assert!(matches!(probe(&mut ctx, &c[0], "pkg", &below("1.0")), Verdict::Absent(_)), "equal is not below");
+        // with patterns, both must hold
+        let both = Probe::File { file: "pkg.spec".into(), section: None, version_below: Some("3".into()), applies_if: vec![], present_if_all: vec![pat_line("Name: pkg")], present_if_none: vec![pat_contains("CVE-1")] };
+        assert!(matches!(probe(&mut ctx, &c[1], "pkg", &both), Verdict::Present(w) if w.contains("below 3")));
+        let mut copy = c[0].clone();
+        copy.version = "%{kver}".into();
+        assert!(matches!(probe(&mut ctx, &copy, "pkg", &below("2")), Verdict::Unknown(_)));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1864,11 +2373,11 @@ mod tests {
             package: "pkg".into(),
             title: "t".into(),
             subreleases: None,
-            defects: vec![Defect { id: "a".into(), summary: "keep line".into(), symptom_check: None, probes: vec![Probe::File { file: "fix.patch".into(), applies_if: vec![], present_if_all: vec![pat_line(" keep me")], present_if_none: vec![] }] }],
+            defects: vec![Defect { id: "a".into(), summary: "keep line".into(), package: None, symptom_check: None, probes: vec![Probe::File { file: "fix.patch".into(), section: None, version_below: None, applies_if: vec![], present_if_all: vec![pat_line(" keep me")], present_if_none: vec![] }] }],
         };
         let r = evaluate(&mut ctx, &def).unwrap();
-        assert!(matches!(r.rows[0].1[0], Verdict::Present(_)));
-        assert!(matches!(r.rows[0].1[1], Verdict::NotApplicable(_)));
+        assert!(matches!(r.rows[0].1[0], Some(Verdict::Present(_))));
+        assert!(matches!(r.rows[0].1[1], Some(Verdict::NotApplicable(_))));
         assert_eq!(r.needed_in().iter().map(|c| c.dir.as_str()).collect::<Vec<_>>(), vec!["SPECS/91/pkg"]);
         let md = render("5.0 (x)", "t", &r);
         assert!(md.contains("**Still needed in:** `SPECS/91/pkg`."));
