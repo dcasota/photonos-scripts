@@ -79,5 +79,12 @@ sharukhan build-iso --release 4.0 --iso-type minimal --poi 2.7 --allow-build
 sharukhan run --only v01,v02 --allow-build
 ```
 
-Syncing the 4.0 PRs onto vmware's 4.0 (`sharukhan sync`) is not covered:
-`sync` rebases the `5.0` and `common` lines only.
+`run --all` includes the 4.0 rows; `run --all --own-release` leaves them
+out, and a sync's gate runs exactly that: it decides on the configured
+release's PRs. Syncing the 4.0 PRs onto vmware's 4.0 is not part of
+`sharukhan sync`, which rebases the `5.0` and `common` lines only.
+
+The ISO carries the base commit's name (`photon-minimal-4.0-<commit>.<arch>.iso`):
+the PRs are applied on top of `fork/4.0` with HEAD left at the base, so
+`sharukhan iso-content` compares the media with the 4.0 line and attributes
+every package that differs to the PR that changes it.

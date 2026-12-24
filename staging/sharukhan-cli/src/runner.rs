@@ -54,6 +54,10 @@ pub struct RunOpts {
     /// `--reuse-since`: a row whose passed result was recorded at or after
     /// this stamp, with an identical fingerprint now, is not installed again.
     pub reuse_since: Option<String>,
+    /// `--own-release`: only the rows of the configured release, built for
+    /// the host's architecture - what a sync's gate decides on. Another
+    /// release's rows (4.0) and build-only rows are left out, named.
+    pub own_release: bool,
 }
 
 // ---------------------------------------------------------------- run ------
@@ -88,7 +92,14 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
 
     // --- what this host and this harness can actually drive ----------------
     println!("selection: {} row(s)", sel.len());
-    let runnable = host_runnable(&sel, &mut |m| println!("{m}"));
+    let own: Vec<Permutation>;
+    let sel = if o.own_release {
+        own = own_release_rows(cfg, &sel, &mut |m| println!("{m}"));
+        &own[..]
+    } else {
+        &sel[..]
+    };
+    let runnable = host_runnable(sel, &mut |m| println!("{m}"));
     if runnable.is_empty() {
         return Err("nothing in the selection can be run autonomously on this host".into());
     }
@@ -367,6 +378,21 @@ fn excluded_groups(groups: &[Group]) -> Vec<(String, String, String)> {
             Some((g.key.clone(), ids.join(","), x.describe()))
         })
         .collect()
+}
+
+/// `--own-release`: the rows of the configured release built for the host's
+/// architecture; another release's rows and build-only rows are named and
+/// left out.
+fn own_release_rows(cfg: &Config, sel: &[Permutation], say: &mut dyn FnMut(&str)) -> Vec<Permutation> {
+    let mut out = Vec::new();
+    for p in sel {
+        if p.release.as_deref().is_some_and(|r| r != cfg.release) || p.is_build_only() {
+            say(&format!("  skipped {:<5} not the configured release on this architecture (--own-release)", p.id));
+        } else {
+            out.push(p.clone());
+        }
+    }
+    out
 }
 
 /// The rows of `sel` this host and harness can drive on their own; every

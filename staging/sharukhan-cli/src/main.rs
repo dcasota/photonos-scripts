@@ -174,6 +174,8 @@ OPTIONS:
                         verify, teardown)
     --only <ids>        comma-separated permutation ids (plan, report, run)
     --all               every permutation in the matrix (run); every running job (stop)
+    --own-release       only the configured release's rows on this architecture (run);
+                        what a sync's gate runs
     --allow-build       permit an ISO build; OFF by default, because a build takes
                         hours and shares $PHOTON_TREE/stage with everything else
     --iso <path>        ISO to attach (create-vm) or under test (verify: media checks
@@ -326,6 +328,7 @@ struct Args {
     severity: Option<String>,
     jobs: Option<u64>,
     all: bool,
+    own_release: bool,
     job: Option<i64>,
     dry_run: bool,
     deliver_only: bool,
@@ -455,6 +458,7 @@ fn parse_from(mut a: impl Iterator<Item = String>) -> Result<Args, String> {
         severity: None,
         jobs: None,
         all: false,
+        own_release: false,
         job: None,
         dry_run: false,
         deliver_only: false,
@@ -551,6 +555,7 @@ fn parse_from(mut a: impl Iterator<Item = String>) -> Result<Args, String> {
                 out.job = Some(v.parse().map_err(|_| format!("--job: not a number: {v}"))?);
             }
             "--all" => out.all = true,
+            "--own-release" => out.own_release = true,
             "--dry-run" => out.dry_run = true,
             "--keep" => out.keep = true,
             "--record-reuse" => out.record_reuse = true,
@@ -866,6 +871,7 @@ fn main() -> ExitCode {
                 allow_build: args.allow_build,
                 lifecycle: lifecycle.clone(),
                 reuse_since: args.reuse_since.clone(),
+                own_release: args.own_release,
             },
         ),
         "card" => need_id(&args).and_then(|id| phases::cmd_card(&cfg, id)),

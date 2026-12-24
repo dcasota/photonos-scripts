@@ -65,12 +65,36 @@ pub fn parse_name(file: &str) -> IsoName {
             let (c, a) = rest.split_once('.').unwrap_or((rest, ""));
             if c.len() >= 7 && c.chars().all(|x| x.is_ascii_hexdigit()) {
                 n.commit = c.to_string();
-                n.arch = a.split(['.', '-']).next().unwrap_or("").to_string();
+                // `<commit>.iso` names no architecture
+                n.arch = a.split(['.', '-']).next().filter(|x| *x != "iso").unwrap_or("").to_string();
             }
             break;
         }
     }
     n
+}
+
+/// The architecture of a stored ISO: its file name's, else its build
+/// part's canister (`fips0-aarch64`: 4.0's build.py leaves the architecture
+/// out of the name), else the host's.
+pub fn iso_arch(n: &IsoName) -> &str {
+    if !n.arch.is_empty() {
+        n.arch.as_str()
+    } else if n.build.contains("aarch64") {
+        "aarch64"
+    } else {
+        std::env::consts::ARCH
+    }
+}
+
+/// The release line an ISO is compared against: its name's release when
+/// the name has one, else the configured release.
+pub fn iso_line<'a>(n: &'a IsoName, configured: &'a str) -> &'a str {
+    if n.release.is_empty() {
+        configured
+    } else {
+        n.release.as_str()
+    }
 }
 
 /// Every RPM under /RPMS of `iso`.
@@ -313,6 +337,19 @@ fn repos(cfg: &Config) -> Vec<PathBuf> {
     walk(&cfg.work.join("sbuild"));
     walk(&cfg.work.join("kbuild"));
     walk(&cfg.work.join("baseline-root"));
+    // another release's roots (crate::relbuild): rel<r>-root[-<arch>], and
+    // their baselines
+    if let Ok(rd) = fs::read_dir(&cfg.work) {
+        let mut rel: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| (n.starts_with("rel") || n.starts_with("baseline-rel")) && n.contains("-root")))
+            .collect();
+        rel.sort();
+        for d in rel {
+            walk(&d);
+        }
+    }
     // the gate repository first: a commit it has is named as upstream's or
     // the fork's, not as a build clone's
     let gate = v.remove(0);
@@ -762,6 +799,7 @@ fn report(
     upstream_head: &str,
     fork_head: &str,
     pinned: Option<u32>,
+    line: &str,
 ) -> Result<Report, String> {
     let file = iso.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let meta = fs::metadata(iso).map_err(|e| format!("{}: {e}", iso.display()))?;
@@ -786,7 +824,7 @@ fn report(
                 base_note.push(format!("merge parent `{}`", md_escape(ps.trim())));
             }
         }
-        for (label, head) in [("vmware/photon 5.0", upstream_head), ("dcasota/photon 5.0", fork_head)] {
+        for (label, head) in [(format!("{} {line}", cfg.upstream), upstream_head), (format!("{} {line}", cfg.fork), fork_head)] {
             if head.is_empty() {
                 continue;
             }
@@ -803,7 +841,7 @@ fn report(
             let first = if parents.len() > 1 { parents.iter().find(|p| git(&cfg.gate_repo, &["cat-file", "-e", &format!("{p}^{{commit}}")]).is_some()).map(|p| p.to_string()) } else { Some(full.clone()) };
             if let Some(mb) = first.and_then(|c| git(&cfg.gate_repo, &["merge-base", &c, upstream_head])) {
                 let ms = git(&cfg.gate_repo, &["log", "-1", "--format=%h %cs %s", mb.trim()]).unwrap_or_default();
-                base_note.push(format!("branches off vmware/photon 5.0 at `{}`", md_escape(ms.trim())));
+                base_note.push(format!("branches off {} {line} at `{}`", cfg.upstream, md_escape(ms.trim())));
             }
             let tree = git(r, &["rev-parse", &format!("{full}^{{tree}}")]).map(|t| t.trim().to_string()).unwrap_or_default();
             for b in git(&cfg.gate_repo, &["for-each-ref", "--format=%(refname:short) %(objectname:short) %(tree)", "refs/heads/experimental/"]).unwrap_or_default().lines() {
@@ -828,11 +866,10 @@ fn report(
     if let Some((repo, full)) = &resolved {
         // the base as the ISO's subrelease builds it: a pinned ISO's packages
         // come from that subrelease's copies (SPECS/91/* at 91)
-        let key = format!("{full}@{pinned:?}");
+        let key = format!("{full}@{pinned:?}@{}", iso_arch(&name));
         if !produced.contains_key(&key) {
             let sub = pinned.or_else(|| git(repo, &["show", &format!("{full}:build-config.json")]).and_then(|t| crate::specresolve::subrelease_in(&t)));
-            let arch = if name.arch.is_empty() { std::env::consts::ARCH } else { name.arch.as_str() };
-            produced.insert(key.clone(), produced_at(repo, full, sub, arch, None));
+            produced.insert(key.clone(), produced_at(repo, full, sub, iso_arch(&name), None));
         }
         let made = &produced[&key];
         let tags: Vec<(String, String)> = rpms
@@ -941,30 +978,45 @@ pub fn cli(args: &[String]) -> u8 {
     isos.sort();
     let repos = repos(&cfg);
     log(&format!("{} ISO(s), {} repositor(ies)", isos.len(), repos.len()));
-    let fetch = |url: &str, rf: &str| -> String {
-        git(&cfg.gate_repo, &["fetch", "-q", url, &format!("+refs/heads/{0}:refs/sharukhan/iso-content/{1}", cfg.release, rf)]);
-        git(&cfg.gate_repo, &["rev-parse", "--verify", "-q", &format!("refs/sharukhan/iso-content/{rf}")]).map(|s| s.trim().to_string()).unwrap_or_default()
+    // the heads of each release line the ISOs belong to: the configured
+    // release's under the refs it always had, another line's beside them
+    let fetch = |url: &str, line: &str, rf: &str| -> String {
+        let local = if line == cfg.release { rf.to_string() } else { format!("{rf}-{line}") };
+        git(&cfg.gate_repo, &["fetch", "-q", url, &format!("+refs/heads/{line}:refs/sharukhan/iso-content/{local}")]);
+        git(&cfg.gate_repo, &["rev-parse", "--verify", "-q", &format!("refs/sharukhan/iso-content/{local}")]).map(|s| s.trim().to_string()).unwrap_or_default()
     };
-    let upstream = fetch(&format!("https://github.com/{}.git", cfg.upstream), "upstream");
-    let fork = fetch(&format!("https://github.com/{}.git", cfg.fork), "fork");
-    let base_ref = if upstream.is_empty() { cfg.release.clone() } else { upstream.clone() };
-    // one candidate index per subrelease the ISOs were built at
-    let mut indexes: BTreeMap<Option<u32>, BTreeMap<String, BTreeSet<Source>>> = BTreeMap::new();
+    let mut heads: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // one candidate index per release line, architecture and subrelease
+    let mut indexes: BTreeMap<(String, String, Option<u32>), BTreeMap<String, BTreeSet<Source>>> = BTreeMap::new();
     let mut produced = BTreeMap::new();
     let mut rows = Vec::new();
     let mut rc = 0;
     for iso in &isos {
         let file = iso.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let pinned = iso_subrelease(&cfg, iso, &parse_name(&file));
-        if !indexes.contains_key(&pinned) {
+        let parsed = parse_name(&file);
+        let pinned = iso_subrelease(&cfg, iso, &parsed);
+        let line = iso_line(&parsed, &cfg.release).to_string();
+        let arch = iso_arch(&parsed).to_string();
+        if !heads.contains_key(&line) {
+            let up = fetch(&format!("https://github.com/{}.git", cfg.upstream), &line, "upstream");
+            let fk = fetch(&format!("https://github.com/{}.git", cfg.fork), &line, "fork");
+            heads.insert(line.clone(), (up, fk));
+        }
+        let (upstream, fork) = heads[&line].clone();
+        let k = (line.clone(), arch.clone(), pinned);
+        if !indexes.contains_key(&k) {
             if let Some(n) = pinned {
                 log(&format!("  PR heads at subrelease {n}"));
             }
-            let idx = candidate_index(&cfg, &base_ref, std::env::consts::ARCH, pinned, &mut log);
-            indexes.insert(pinned, idx);
+            if line != cfg.release || arch != std::env::consts::ARCH {
+                log(&format!("  PR heads for {line} {arch}"));
+            }
+            let base_ref = if upstream.is_empty() { line.clone() } else { upstream.clone() };
+            let idx = candidate_index(&cfg, &base_ref, &arch, pinned, &mut log);
+            indexes.insert(k.clone(), idx);
         }
-        let index = &indexes[&pinned];
-        match report(&cfg, iso, &repos, &mut produced, index, &upstream, &fork, pinned) {
+        let index = &indexes[&k];
+        match report(&cfg, iso, &repos, &mut produced, index, &upstream, &fork, pinned, &line) {
             Ok(r) => {
                 if let Err(e) = write_beside(&out, &format!("{}.md", r.file), &r.markdown()) {
                     eprintln!("  {e}");
@@ -990,6 +1042,19 @@ pub fn cli(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_releases_iso_is_compared_against_its_own_line_and_arch() {
+        let n = parse_name("minimal-poi2.7-fips0-aarch64-rel4.0__photon-minimal-4.0-cc903f4d6c.iso");
+        assert_eq!((n.release.as_str(), n.commit.as_str(), n.arch.as_str()), ("4.0", "cc903f4d6c", ""));
+        assert_eq!(iso_arch(&n), "aarch64", "4.0 leaves the arch out of the name; the canister names it");
+        assert_eq!(iso_line(&n, "5.0"), "4.0");
+        let x = parse_name("minimal-poi2.7-prebuilt-rel4.0__photon-minimal-4.0-cc903f4d6c.iso");
+        assert_eq!(iso_arch(&x), std::env::consts::ARCH);
+        let five = parse_name("minimal-poi2.8-prebuilt__photon-minimal-5.0-4ebada30b6.x86_64.iso");
+        assert_eq!((iso_line(&five, "5.0"), iso_arch(&five)), ("5.0", "x86_64"));
+        assert_eq!(iso_line(&IsoName::default(), "5.0"), "5.0");
+    }
 
     #[test]
     fn names_from_literal_macros_and_the_isos_arch() {
