@@ -188,9 +188,7 @@ impl Permutation {
     /// qemu-aarch64 binfmt handler. Without one, an aarch64 row needs aarch64
     /// hardware; with one, it is merely slow.
     pub fn arm64_builder_available() -> bool {
-        std::fs::read_to_string("/proc/sys/fs/binfmt_misc/qemu-aarch64")
-            .map(|s| s.contains("enabled"))
-            .unwrap_or(false)
+        crate::builder::qemu_aarch64_ready()
     }
 
     /// Why, in words. `plan` prints it: a year from now the reason is the only
@@ -212,7 +210,22 @@ impl Permutation {
     /// that nothing here can boot. The probe now only decides what the reason
     /// says about building.
     pub fn unrunnable_reason_with(&self, arm64_builder: bool) -> Option<String> {
-        if self.arch() != std::env::consts::ARCH {
+        self.unrunnable_reason_on(std::env::consts::ARCH, arm64_builder)
+    }
+
+    /// [`Self::unrunnable_reason_with`] with the host injected. The only
+    /// emulated path is aarch64 media on an x86_64 host; a row of any other
+    /// architecture than the host's is skipped with that reason.
+    pub fn unrunnable_reason_on(&self, host: &str, arm64_builder: bool) -> Option<String> {
+        if self.arch() != host && !(self.arch() == "aarch64" && host == "x86_64") {
+            return Some(format!(
+                "build-only: canister={} is an {} row, and this {host} host has no emulated path for {}",
+                self.canister,
+                self.arch(),
+                self.arch()
+            ));
+        }
+        if self.arch() != host {
             // Build-only: VMware on this host cannot run the guest, so the
             // verdict is the ISO build and its media checks alone. Only a
             // release that builds itself (crate::relbuild) has an emulated
@@ -223,7 +236,7 @@ impl Permutation {
                      guest, and {why}",
                     self.canister,
                     self.arch(),
-                    std::env::consts::ARCH
+                    host
                 ))
             };
             if !arm64_builder {
@@ -473,6 +486,20 @@ mod tests {
                 assert!(w.starts_with("build-only") && w.contains("cascade"), "{}: {w}", p.id);
             }
         }
+    }
+
+    /// The one emulated path is aarch64 media on x86_64: on an aarch64 host
+    /// an x86_64 row is skipped with its reason, never built as aarch64 media.
+    #[test]
+    fn only_aarch64_on_x86_64_is_built_under_emulation() {
+        let m = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let row = |id: &str| m.iter().find(|p| p.id == id).unwrap().clone();
+        let why = row("v01").unrunnable_reason_on("aarch64", true).unwrap();
+        assert!(why.contains("no emulated path for x86_64"), "{why}");
+        assert_eq!(row("a08").unrunnable_reason_on("x86_64", true), None);
+        assert!(row("a08").unrunnable_reason_on("x86_64", false).unwrap().contains("binfmt"));
+        assert_eq!(row("v01").unrunnable_reason_on("x86_64", false), None);
+        assert!(row("a08").unrunnable_reason_on("riscv64", true).unwrap().contains("no emulated path for aarch64"));
     }
 
     fn row_with(canister: &str, net: &str) -> Permutation {

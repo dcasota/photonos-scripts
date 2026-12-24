@@ -804,6 +804,8 @@ mod tests {
             "XDG_CACHE_HOME",
             "SHK_CONSOLE_VMX",
             "SHK_ISO",
+            "MC_TEST_ISO",
+            "MC_TEST_ISO_ARCH",
             "MC_TEST_ISO_MOUNT",
             "MC_TEST_KERNEL_IMAGE",
             "SHARUKHAN_LIVE_BUILD_ROOT",

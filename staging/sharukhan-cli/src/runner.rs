@@ -536,7 +536,19 @@ fn build_only_row(cfg: &Config, p: &Permutation, iso: &Path, gate: Option<&media
     c.check("meta.expected", Status::Info, "", &p.expect, "expected with all PRs applied");
     let real = std::fs::canonicalize(iso).map_err(|e| format!("{}: {e}", iso.display()))?;
     let sum = iso.parent().map(|d| d.join("photon.iso.sha256")).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
-    c.check("build.iso", Status::Pass, "", &real.display().to_string(), &format!("built for {}; sha256 {}", p.arch(), sum.trim()));
+    // the media must be for the row's architecture: its RPMs, its EFI
+    // loaders and its EFI-stub kernels
+    match crate::isocontent::media_arch(iso, p.arch()) {
+        Ok((bad, seen)) if bad.is_empty() => c.check(
+            "build.iso",
+            Status::Pass,
+            p.arch(),
+            &real.display().to_string(),
+            &format!("built for {}; sha256 {}; {}", p.arch(), sum.trim(), seen.join("; ")),
+        ),
+        Ok((bad, _)) => c.check("build.iso", Status::Fail, p.arch(), &real.display().to_string(), &format!("the media are not {} media: {}", p.arch(), bad.join("; "))),
+        Err(e) => c.check("build.iso", Status::Fail, p.arch(), &real.display().to_string(), &format!("the media's architecture cannot be read: {e}")),
+    }
     match gate {
         Some(g) => c.check(
             "media.poi_rpm",

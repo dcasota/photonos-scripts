@@ -485,7 +485,7 @@ pub fn inputs(cfg: &Config, req: &IsoRequest, r: &str, t: &Path, branches: &[Str
         out.push_str(&pr_line(b, &rev(t, &fork_ref(b))?));
     }
     let arch = req_arch(req);
-    out.push_str(&format!("img {}\npoi {}\ncanister {}\narch {arch}\n", req.img()?, req.poi, req.canister));
+    out.push_str(&format!("img {}\npoi {}\ncanister {}\n{}", req.img()?, req.poi, req.canister, arch_line(arch, std::env::consts::ARCH)));
     let fl = crate::builder::flavour(arch)?;
     match (crate::builder::mode()?, fl.platform) {
         (crate::builder::Mode::Host, None) => out.push_str("builder host\n"),
@@ -496,6 +496,17 @@ pub fn inputs(cfg: &Config, req: &IsoRequest, r: &str, t: &Path, branches: &[Str
         out.push_str("baseline the release tree without any PR\n");
     }
     Ok(out)
+}
+
+/// The `arch` input line: only for media of another architecture than the
+/// host's. A host-architecture build records none, as every one did before
+/// the emulated path existed, so their records stay current.
+pub fn arch_line(arch: &str, host: &str) -> String {
+    if arch == host {
+        String::new()
+    } else {
+        format!("arch {arch}\n")
+    }
 }
 
 /// One input line per PR branch. The record is compared key by key (the
@@ -1467,6 +1478,19 @@ def main():
         let e = assemble(&d, "4.0", &["bad".to_string()], &mut |_| {}).unwrap_err();
         assert!(e.contains("CONFLICT applying bad"), "{e}");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A host-architecture record without `arch` is current; an emulated
+    /// build records its architecture, so the two never share a record.
+    #[test]
+    fn only_media_of_another_architecture_record_it() {
+        assert_eq!(arch_line("x86_64", "x86_64"), "");
+        assert_eq!(arch_line("aarch64", "x86_64"), "arch aarch64\n");
+        let host = "release 4.0\nimg minimal-iso\ncanister prebuilt\n";
+        let now = format!("release 4.0\nimg minimal-iso\ncanister prebuilt\n{}", arch_line("x86_64", "x86_64"));
+        assert_eq!(crate::build::inputs_diff_pub(host, &now), None, "an x86_64 4.0 record stays current");
+        let emu = format!("release 4.0\nimg minimal-iso\ncanister prebuilt\n{}", arch_line("aarch64", "x86_64"));
+        assert!(crate::build::inputs_diff_pub(host, &emu).unwrap().contains("arch"));
     }
 
     /// Two PR branches: each has its own key, so an unchanged record is

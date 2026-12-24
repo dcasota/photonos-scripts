@@ -70,18 +70,59 @@ pub struct Flavour {
     pub repo: &'static str,
 }
 
+/// The registration of the qemu-aarch64 binfmt handler.
+pub const QEMU_AARCH64_BINFMT: &str = "/proc/sys/fs/binfmt_misc/qemu-aarch64";
+
+/// Whether a binfmt_misc registration can run an emulated builder: it is
+/// `enabled`, and its flags carry `F` (the interpreter is opened when the
+/// handler is registered, so it works inside a container that does not
+/// have it). The one probe both the builder and the matrix use.
+pub fn binfmt_ready(registration: &str) -> bool {
+    let enabled = registration.lines().any(|l| l.trim() == "enabled");
+    let fixed = registration
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("flags:"))
+        .any(|f| f.trim().contains('F'));
+    enabled && fixed
+}
+
+/// Whether this host can run an aarch64 builder under emulation.
+pub fn qemu_aarch64_ready() -> bool {
+    fs::read_to_string(QEMU_AARCH64_BINFMT).map(|s| binfmt_ready(&s)).unwrap_or(false)
+}
+
+fn native(arch: &'static str) -> Option<Flavour> {
+    match arch {
+        "x86_64" => Some(Flavour { arch, platform: None, base_image: BASE_IMAGE, base_id: BASE_IMAGE_ID, repo: "sharukhan/photon-builder" }),
+        "aarch64" => Some(Flavour { arch, platform: None, base_image: BASE_IMAGE_AARCH64, base_id: BASE_IMAGE_AARCH64_ID, repo: "sharukhan/photon-builder" }),
+        _ => None,
+    }
+}
+
 /// The flavour building for `arch` on this host.
 pub fn flavour(arch: &str) -> Result<Flavour, String> {
-    let host = std::env::consts::ARCH;
+    flavour_on(arch, std::env::consts::ARCH, qemu_aarch64_ready)
+}
+
+/// [`flavour`] with the host and the emulation probe injected. The host's
+/// own architecture builds natively (its own base image, no platform);
+/// aarch64 on x86_64 builds under emulation once the handler is ready;
+/// nothing else has a builder.
+pub fn flavour_on(arch: &str, host: &str, emulator: impl Fn() -> bool) -> Result<Flavour, String> {
     match arch {
-        a if a == host && a == "x86_64" => Ok(Flavour { arch: "x86_64", platform: None, base_image: BASE_IMAGE, base_id: BASE_IMAGE_ID, repo: "sharukhan/photon-builder" }),
+        "x86_64" | "aarch64" if arch == host => {
+            native(if arch == "x86_64" { "x86_64" } else { "aarch64" }).ok_or_else(|| format!("no builder for {arch}"))
+        }
         "aarch64" if host == "x86_64" => {
-            if !std::path::Path::new("/proc/sys/fs/binfmt_misc/qemu-aarch64").exists() {
-                return Err("an aarch64 build on this x86_64 host needs the qemu-aarch64 binfmt handler, which is not registered".into());
+            if !emulator() {
+                return Err(format!(
+                    "an aarch64 build on this x86_64 host needs the qemu-aarch64 binfmt handler \
+                     registered, enabled and with flag F ({QEMU_AARCH64_BINFMT})"
+                ));
             }
             Ok(Flavour { arch: "aarch64", platform: Some("linux/arm64"), base_image: BASE_IMAGE_AARCH64, base_id: BASE_IMAGE_AARCH64_ID, repo: "sharukhan/photon-builder-aarch64" })
         }
-        other => Err(format!("no builder for {other} on this {host} host")),
+        other => Err(format!("no builder for {other} on this {host} host: no emulated path for {other}")),
     }
 }
 
@@ -107,7 +148,9 @@ impl Flavour {
     /// architecture; elsewhere its pure wheels, and each binary wheel
     /// replaced by the same requirement's file for this architecture.
     pub fn wheels(&self) -> Result<String, String> {
-        if !self.emulated() {
+        // wheels.lock pins the x86_64 files; any other architecture, native
+        // or emulated, takes its own file of each binary wheel
+        if self.arch == "x86_64" {
             return Ok(WHEELS.to_string());
         }
         flavour_wheels(WHEELS, WHEELS_AARCH64, self.arch)
@@ -1070,6 +1113,31 @@ pub fn cli(args: &[String]) -> u8 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_binfmt_probe_needs_enabled_and_flag_f() {
+        let ok = "enabled\ninterpreter /usr/bin/qemu-aarch64-static\nflags: OCF\noffset 0\n";
+        assert!(binfmt_ready(ok));
+        assert!(!binfmt_ready("disabled\ninterpreter /x\nflags: OCF\n"));
+        assert!(!binfmt_ready("enabled\ninterpreter /x\nflags: OC\n"), "without F the interpreter is not seen in a container");
+        assert!(!binfmt_ready(""));
+    }
+
+    /// The host's own architecture builds natively, aarch64 included; an
+    /// emulated aarch64 flavour only with the handler ready; nothing else.
+    #[test]
+    fn each_host_builds_its_own_architecture_natively() {
+        let a = flavour_on("aarch64", "aarch64", || false).unwrap();
+        assert_eq!((a.platform, a.base_id), (None, BASE_IMAGE_AARCH64_ID));
+        assert!(a.wheels().unwrap().contains("aarch64"), "a native aarch64 builder takes the aarch64 binary wheels");
+        let x = flavour_on("x86_64", "x86_64", || false).unwrap();
+        assert_eq!((x.platform, x.base_id), (None, BASE_IMAGE_ID));
+        let e = flavour_on("aarch64", "x86_64", || true).unwrap();
+        assert_eq!(e.platform, Some("linux/arm64"));
+        assert!(flavour_on("aarch64", "x86_64", || false).unwrap_err().contains("flag F"));
+        assert!(flavour_on("x86_64", "aarch64", || true).unwrap_err().contains("no emulated path for x86_64"));
+    }
+
 
     #[test]
     fn a_build_argument_outside_the_shared_root_is_named() {
