@@ -94,11 +94,43 @@ the work filesystem has at least `MC_MIN_FREE_GB` (default 60) GB free. Below
 that the run stops with the free and the required space, rather than start a
 root of 40-50 GB that would fill the disk part-way through.
 
+## aarch64 media, built under emulation
+
+A row whose canister is `fips0-aarch64` asks for aarch64 media. VMware on this
+x86_64 host cannot run an aarch64 guest, so such a row is **build-only**: its
+verdict is the ISO build, the media gate and the media checks
+(`oracle::media`), recorded as evidence like any row's, with `install`
+recorded as skipped.
+
+A 4.0 aarch64 row (a08, a09) is built by the same relbuild path, in its own
+root (`work/rel4.0-root-aarch64`), by the aarch64 builder under the host's
+qemu-aarch64 binfmt handler:
+
+- the aarch64 builder is the builder's definition on the official
+  `photon:5.0-arm64` image, accepted only with its pinned ID. Its packages are
+  resolved by that image's own tdnf against the aarch64 repositories,
+  pinned to the host's version-release, and VMware-signed. The pure wheels are
+  shared, and each binary wheel is the same requirement's aarch64 file
+  (`wheels-aarch64.lock`). Make its lock with
+  `sharukhan builder --arch aarch64 lock`;
+- the stage is seeded from `photon_release_4.0_aarch64` and
+  `photon_updates_4.0_aarch64`, through `work/published-cache/4.0-aarch64`;
+- only the packages the PRs change are compiled under emulation.
+
+The 5.0 aarch64 rows (a01-a07, c02) have no build path. The 5.0 cascade
+drives build.py natively and composes its media with the installer image
+sharukhan builds for this host (`poiimage`). An emulated 5.0 build would need
+that image for aarch64 on a base image whose provenance is recorded, and the
+cascade's stages run in the aarch64 builder. The rows are listed with that
+reason and skipped.
+
 ## Running it
 
 ```
 sharukhan build-iso --release 4.0 --iso-type minimal --poi 2.7 --allow-build
 sharukhan run --only v01,v02 --allow-build
+sharukhan builder --arch aarch64 lock
+sharukhan run --only a08 --allow-build
 ```
 
 `run --all` includes the 4.0 rows; `run --all --own-release` leaves them
