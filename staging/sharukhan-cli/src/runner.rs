@@ -303,7 +303,12 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
             attempted += 1;
             say(&mut logf, &format!("--- {} ---", p.id));
             println!("  running {} ({})", p.id, g.key);
-            let line = match run_row(cfg, p, &g.iso, o.keep, o.lifecycle.as_ref(), &mut logf) {
+            let outcome = if p.is_build_only() {
+                build_only_row(cfg, p, &g.iso, g.gate.as_ref(), &mut logf)
+            } else {
+                run_row(cfg, p, &g.iso, o.keep, o.lifecycle.as_ref(), &mut logf)
+            };
+            let line = match outcome {
                 Ok((v, passed)) => {
                     if !passed {
                         failed.push(format!("{} ({v})", p.id));
@@ -516,6 +521,45 @@ fn run_row(
         vm::teardown(cfg, &p.id, true, &mut log)?;
     }
     Ok((verdict, passed))
+}
+
+/// A build-only row (its guest cannot run on this host): the verdict is the
+/// built ISO and the checks its media allow - the media gate the run already
+/// made, and oracle::media on the ISO - recorded as evidence like any row's,
+/// and never an install.
+fn build_only_row(cfg: &Config, p: &Permutation, iso: &Path, gate: Option<&media::Gate>, logf: &mut File) -> Result<(String, bool), String> {
+    use crate::evidence::{Checks, Status};
+    let stamp = job::stamp();
+    let mut c = Checks::init(&cfg.results_dir, &p.id, &stamp)?;
+    c.attribution = crate::evidence::load_attribution_file(&cfg.check_prs)?;
+    c.check("meta.doc_verdict", Status::Info, "", &p.doc, "what ISO-PERMUTATION-MATRIX.md records");
+    c.check("meta.expected", Status::Info, "", &p.expect, "expected with all PRs applied");
+    let real = std::fs::canonicalize(iso).map_err(|e| format!("{}: {e}", iso.display()))?;
+    let sum = iso.parent().map(|d| d.join("photon.iso.sha256")).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    c.check("build.iso", Status::Pass, "", &real.display().to_string(), &format!("built for {}; sha256 {}", p.arch(), sum.trim()));
+    match gate {
+        Some(g) => c.check(
+            "media.poi_rpm",
+            if g.ok { Status::Pass } else { Status::Fail },
+            &format!("{}*", g.expected),
+            &g.actual,
+            "the installer on the media is the one the build expected",
+        ),
+        None => c.check("media.poi_rpm", Status::Fail, "a media gate", "none", "the run made no media gate for this ISO"),
+    }
+    crate::oracle::media(iso, &p.iso_type, &mut c);
+    c.check(
+        "install",
+        Status::Skip,
+        "",
+        "build-only",
+        &format!("an {} guest cannot run under VMware on this {} host", p.arch(), std::env::consts::ARCH),
+    );
+    let s = c.summary();
+    say(logf, &s);
+    println!("    {s}");
+    let passed = c.fail == 0;
+    Ok((format!("{} checks, {} pass, {} fail (build-only)", c.total(), c.pass, c.fail), passed))
 }
 
 /// What a run comes to. A run with a failed row, or an admissible row whose

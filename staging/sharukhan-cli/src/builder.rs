@@ -29,6 +29,17 @@
 //!
 //! `MC_BUILDER=host` (the default) keeps everything on the host; `container`
 //! routes `make` and the spec tools through the image.
+//!
+//! **The aarch64 builder.** The same definition on the official arm64 base
+//! image (`photon:5.0-arm64`, accepted only with its pinned ID), run under
+//! the host's qemu-aarch64 binfmt handler (flag F) with `--platform
+//! linux/arm64`: the same package list, resolved by the base image's own tdnf
+//! against the aarch64 repositories and pinned to the host's version-release,
+//! the same pure wheels, and the aarch64 file of each binary wheel
+//! (`wheels-aarch64.lock`). Its context directory is `<context>-aarch64`, its
+//! tag `sharukhan/photon-builder-aarch64:<hash>`. It builds aarch64 packages
+//! and media on an x86_64 host, about an order of magnitude slower than
+//! natively; it never installs anything.
 
 use std::ffi::OsString;
 use std::fs;
@@ -40,6 +51,91 @@ const DOCKERFILE: &str = include_str!("embedded/builder/Dockerfile");
 const SYSTEMCTL: &str = include_str!("embedded/builder/systemctl");
 const PACKAGES: &str = include_str!("embedded/builder/packages.txt");
 const WHEELS: &str = include_str!("embedded/builder/wheels.lock");
+const WHEELS_AARCH64: &str = include_str!("embedded/builder/wheels-aarch64.lock");
+
+/// The official arm64 base image (Docker Hub `photon:5.0-arm64`, build date
+/// 20260727) and the only ID accepted for it.
+pub const BASE_IMAGE_AARCH64: &str = "photon:5.0-arm64";
+pub const BASE_IMAGE_AARCH64_ID: &str =
+    "sha256:6ad74c0bc334b809bb920455861661d3fd80bb0c2cc357db9bf6101e663e2cd6";
+
+/// One builder flavour: the host's own architecture, or aarch64 emulated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flavour {
+    pub arch: &'static str,
+    /// `--platform` for docker; None for the host's own architecture.
+    pub platform: Option<&'static str>,
+    pub base_image: &'static str,
+    pub base_id: &'static str,
+    pub repo: &'static str,
+}
+
+/// The flavour building for `arch` on this host.
+pub fn flavour(arch: &str) -> Result<Flavour, String> {
+    let host = std::env::consts::ARCH;
+    match arch {
+        a if a == host && a == "x86_64" => Ok(Flavour { arch: "x86_64", platform: None, base_image: BASE_IMAGE, base_id: BASE_IMAGE_ID, repo: "sharukhan/photon-builder" }),
+        "aarch64" if host == "x86_64" => {
+            if !std::path::Path::new("/proc/sys/fs/binfmt_misc/qemu-aarch64").exists() {
+                return Err("an aarch64 build on this x86_64 host needs the qemu-aarch64 binfmt handler, which is not registered".into());
+            }
+            Ok(Flavour { arch: "aarch64", platform: Some("linux/arm64"), base_image: BASE_IMAGE_AARCH64, base_id: BASE_IMAGE_AARCH64_ID, repo: "sharukhan/photon-builder-aarch64" })
+        }
+        other => Err(format!("no builder for {other} on this {host} host")),
+    }
+}
+
+impl Flavour {
+    pub fn host() -> Flavour {
+        flavour(std::env::consts::ARCH).unwrap_or(Flavour { arch: "x86_64", platform: None, base_image: BASE_IMAGE, base_id: BASE_IMAGE_ID, repo: "sharukhan/photon-builder" })
+    }
+
+    fn emulated(&self) -> bool {
+        self.platform.is_some()
+    }
+
+    pub fn context_dir(&self) -> PathBuf {
+        let c = context_dir();
+        if self.emulated() {
+            PathBuf::from(format!("{}-{}", c.display(), self.arch))
+        } else {
+            c
+        }
+    }
+
+    /// The wheels of this flavour: wheels.lock as it is on the host
+    /// architecture; elsewhere its pure wheels, and each binary wheel
+    /// replaced by the same requirement's file for this architecture.
+    pub fn wheels(&self) -> Result<String, String> {
+        if !self.emulated() {
+            return Ok(WHEELS.to_string());
+        }
+        flavour_wheels(WHEELS, WHEELS_AARCH64, self.arch)
+    }
+}
+
+/// wheels.lock for another architecture: the pure lines, and for every
+/// binary line the line of `arch_lock` with the same requirement, whose file
+/// must name `arch`. A binary wheel with no counterpart fails.
+pub fn flavour_wheels(host_lock: &str, arch_lock: &str, arch: &str) -> Result<String, String> {
+    let theirs = wheel_pins(arch_lock)?;
+    let mut out = String::new();
+    for (req, h, f) in wheel_pins(host_lock)? {
+        if f.ends_with("-none-any.whl") {
+            out.push_str(&format!("{req} {h} {f}\n"));
+            continue;
+        }
+        let (_, h2, f2) = theirs
+            .iter()
+            .find(|(r, _, _)| *r == req)
+            .ok_or_else(|| format!("{req} is a binary wheel ({f}) with no {arch} file in wheels-{arch}.lock"))?;
+        if !f2.contains(arch) {
+            return Err(format!("wheels-{arch}.lock: {f2} is not an {arch} wheel"));
+        }
+        out.push_str(&format!("{req} {h2} {f2}\n"));
+    }
+    Ok(out)
+}
 
 /// The base image and the only image ID accepted for it.
 pub const BASE_IMAGE: &str = "photon:5.0";
@@ -51,13 +147,14 @@ pub const BASE_IMAGE_ID: &str =
 /// builder made on that would be another builder under the same definition.
 /// The image the tag named when the builder was defined is still the base as
 /// long as an image with the pinned ID is present, whatever the tag names now.
-pub fn pinned_base() -> Result<String, String> {
-    match run("docker", &["image", "inspect", BASE_IMAGE_ID, "--format", "{{.Id}}"]) {
-        Ok(id) if id.trim() == BASE_IMAGE_ID => Ok(BASE_IMAGE_ID.to_string()),
+pub fn pinned_base_of(fl: &Flavour) -> Result<String, String> {
+    let (img, id) = (fl.base_image, fl.base_id);
+    match run("docker", &["image", "inspect", id, "--format", "{{.Id}}"]) {
+        Ok(got) if got.trim() == id => Ok(id.to_string()),
         _ => {
-            let now = run("docker", &["image", "inspect", BASE_IMAGE, "--format", "{{.Id}}"]).map(|s| s.trim().to_string()).unwrap_or_else(|_| "absent".into());
+            let now = run("docker", &["image", "inspect", img, "--format", "{{.Id}}"]).map(|s| s.trim().to_string()).unwrap_or_else(|_| "absent".into());
             Err(format!(
-                "the pinned base image {BASE_IMAGE_ID} ({BASE_IMAGE} when the builder was defined) is not present; {BASE_IMAGE} is {now} now. Load the pinned image again; the builder is defined on that image only"
+                "the pinned base image {id} ({img} when the builder was defined) is not present; {img} is {now} now. Load the pinned image again; the builder is defined on that image only"
             ))
         }
     }
@@ -272,18 +369,19 @@ fn write_if_changed(p: &Path, text: &str, mode: u32) -> Result<(), String> {
     fs::set_permissions(p, fs::Permissions::from_mode(mode)).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-fn wheels_sha256() -> Result<String, String> {
-    Ok(wheel_pins(WHEELS)?
+fn wheels_sha256(fl: &Flavour) -> Result<String, String> {
+    Ok(wheel_pins(&fl.wheels()?)?
         .iter()
         .map(|(_, h, f)| format!("{h}  {f}\n"))
         .collect())
 }
 
 /// Download any pinned wheel that is missing or does not match its hash.
-fn fetch_wheels(ctx: &Path, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+fn fetch_wheels(fl: &Flavour, ctx: &Path, log: &mut dyn FnMut(&str)) -> Result<(), String> {
     let dir = ctx.join("wheels");
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for (req, h, f) in wheel_pins(WHEELS)? {
+    let platform = format!("manylinux_2_17_{}", fl.arch);
+    for (req, h, f) in wheel_pins(&fl.wheels()?)? {
         let p = dir.join(&f);
         if crate::sha256::file(&p).ok().as_deref() == Some(h.as_str()) {
             continue;
@@ -293,7 +391,7 @@ fn fetch_wheels(ctx: &Path, log: &mut dyn FnMut(&str)) -> Result<(), String> {
         run(
             "python3",
             &["-m", "pip", "download", "--quiet", "--only-binary=:all:", "--no-deps", "--python-version", "3.14",
-              "--platform", "manylinux_2_17_x86_64", "--dest", &dir.to_string_lossy(), &req],
+              "--platform", &platform, "--dest", &dir.to_string_lossy(), &req],
         )?;
         let got = crate::sha256::file(&p).map_err(|e| format!("{req}: expected {f}: {e}"))?;
         if got != h {
@@ -306,7 +404,18 @@ fn fetch_wheels(ctx: &Path, log: &mut dyn FnMut(&str)) -> Result<(), String> {
 
 // --- the image --------------------------------------------------------------
 
-static IMAGE: Mutex<Option<String>> = Mutex::new(None);
+static IMAGE: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+fn cached_image(arch: &str) -> Result<Option<String>, String> {
+    Ok(IMAGE.lock().map_err(|_| "builder image lock poisoned")?.iter().find(|(a, _)| *a == arch).map(|(_, t)| t.clone()))
+}
+
+fn cache_image(arch: &'static str, tag: &str) -> Result<(), String> {
+    let mut g = IMAGE.lock().map_err(|_| "builder image lock poisoned")?;
+    g.retain(|(a, _)| *a != arch);
+    g.push((arch, tag.to_string()));
+    Ok(())
+}
 
 fn label(image: &str) -> Option<String> {
     run("docker", &["image", "inspect", image, "--format", "{{index .Config.Labels \"sharukhan.inputs\"}}"])
@@ -317,35 +426,45 @@ fn label(image: &str) -> Option<String> {
 /// The builder image for the current definition and locks, built and proven
 /// if it does not exist yet. Cached for the process.
 pub fn ensure(log: &mut dyn FnMut(&str)) -> Result<String, String> {
-    if let Some(t) = IMAGE.lock().map_err(|_| "builder image lock poisoned")?.clone() {
+    ensure_for(&Flavour::host(), log)
+}
+
+/// The builder image of a flavour (see [`ensure`]).
+pub fn ensure_for(fl: &Flavour, log: &mut dyn FnMut(&str)) -> Result<String, String> {
+    if let Some(t) = cached_image(fl.arch)? {
         return Ok(t);
     }
-    let ctx = context_dir();
+    let ctx = fl.context_dir();
     fs::create_dir_all(&ctx).map_err(|e| format!("{}: {e}", ctx.display()))?;
     write_if_changed(&ctx.join("Dockerfile"), DOCKERFILE, 0o644)?;
     write_if_changed(&ctx.join("systemctl"), SYSTEMCTL, 0o755)?;
-    let wheels_lock = wheels_sha256()?;
+    let wheels_lock = wheels_sha256(fl)?;
     write_if_changed(&ctx.join("wheels.sha256"), &wheels_lock, 0o644)?;
     let rpms_lock = fs::read_to_string(ctx.join("rpms.sha256")).map_err(|_| {
-        format!("{} has no rpms.sha256: run `sharukhan builder lock` first", ctx.display())
+        format!("{} has no rpms.sha256: run `sharukhan builder lock{}` first", ctx.display(), lock_flag(fl))
     })?;
 
-    let base_id = pinned_base()?;
+    let base_id = pinned_base_of(fl)?;
     let hash = inputs_hash(&base_id, &rpms_lock, &wheels_lock);
-    let tag = format!("sharukhan/photon-builder:{hash}");
+    let tag = format!("{}:{hash}", fl.repo);
     if label(&tag).as_deref() == Some(hash.as_str()) {
-        *IMAGE.lock().map_err(|_| "builder image lock poisoned")? = Some(tag.clone());
+        cache_image(fl.arch, &tag)?;
         return Ok(tag);
     }
 
     log(&format!("  building the builder image {tag}"));
     verify_dir(&ctx.join("rpms"), &parse_lock(&rpms_lock)?, ".rpm")?;
-    fetch_wheels(&ctx, log)?;
+    fetch_wheels(fl, &ctx, log)?;
     verify_dir(&ctx.join("wheels"), &parse_lock(&wheels_lock)?, ".whl")?;
     let base_tag = format!("sharukhan/photon-base:5.0-{}", &base_id[7..19]);
     run("docker", &["tag", &base_id, &base_tag])?;
-    let out = Command::new("docker")
-        .args(["build", "--network", "none", "--label", &format!("sharukhan.inputs={hash}")])
+    let mut build = Command::new("docker");
+    build.arg("build");
+    if let Some(p) = fl.platform {
+        build.args(["--platform", p]);
+    }
+    let out = build
+        .args(["--network", "none", "--label", &format!("sharukhan.inputs={hash}")])
         .args(["--build-arg", &format!("BASE={base_tag}"), "-t", &tag])
         .arg(&ctx)
         .env("DOCKER_BUILDKIT", "1")
@@ -357,24 +476,36 @@ pub fn ensure(log: &mut dyn FnMut(&str)) -> Result<String, String> {
             String::from_utf8_lossy(&out.stderr).lines().rev().take(8).collect::<Vec<_>>().join(" | ")
         ));
     }
-    if let Err(e) = prove(&tag) {
+    if let Err(e) = prove(fl, &tag) {
         let _ = run("docker", &["rmi", &tag]);
         return Err(format!("{tag} was built but fails its proof, removed: {e}"));
     }
     log(&format!("  {tag}: every tool present, C compiles against glibc and the kernel headers, every pinned module at its version"));
-    *IMAGE.lock().map_err(|_| "builder image lock poisoned")? = Some(tag.clone());
+    cache_image(fl.arch, &tag)?;
     Ok(tag)
+}
+
+fn lock_flag(fl: &Flavour) -> String {
+    if fl.emulated() {
+        format!(" --arch {}", fl.arch)
+    } else {
+        String::new()
+    }
 }
 
 /// The tag the current definition and locks produce, and whether an image
 /// with that tag and label exists - without building anything.
 pub fn current_image() -> Result<(String, bool), String> {
-    let ctx = context_dir();
+    current_image_for(&Flavour::host())
+}
+
+pub fn current_image_for(fl: &Flavour) -> Result<(String, bool), String> {
+    let ctx = fl.context_dir();
     let rpms_lock = fs::read_to_string(ctx.join("rpms.sha256"))
-        .map_err(|_| format!("{} has no rpms.sha256: run `sharukhan builder lock`", ctx.display()))?;
-    let base_id = pinned_base()?;
-    let hash = inputs_hash(&base_id, &rpms_lock, &wheels_sha256()?);
-    let tag = format!("sharukhan/photon-builder:{hash}");
+        .map_err(|_| format!("{} has no rpms.sha256: run `sharukhan builder lock{}`", ctx.display(), lock_flag(fl)))?;
+    let base_id = pinned_base_of(fl)?;
+    let hash = inputs_hash(&base_id, &rpms_lock, &wheels_sha256(fl)?);
+    let tag = format!("{}:{hash}", fl.repo);
     let built = label(&tag).as_deref() == Some(hash.as_str());
     Ok((tag, built))
 }
@@ -391,7 +522,7 @@ const COMPILE_PROBE: &str = "#include <errno.h>\n#include <limits.h>\nint main(v
 /// A new image is used only if every tool is there, it compiles C against
 /// glibc and the kernel API headers, and pip reports every pinned module at
 /// exactly its pinned version.
-fn prove(tag: &str) -> Result<(), String> {
+fn prove(fl: &Flavour, tag: &str) -> Result<(), String> {
     let script = format!(
         "for t in {}; do command -v $t >/dev/null || echo MISSING $t; done; \
          printf '{}' | gcc -x c -o /tmp/probe - 2>&1 | sed 's/^/COMPILE /'; /tmp/probe 2>/dev/null || echo 'COMPILE probe does not run'; \
@@ -399,7 +530,21 @@ fn prove(tag: &str) -> Result<(), String> {
         TOOLS.join(" "),
         COMPILE_PROBE.replace('\n', "\\n")
     );
-    let out = run("docker", &["run", "--rm", "--network", "none", tag, "sh", "-c", &script])?;
+    let mut a = vec!["run", "--rm", "--pull", "never", "--network", "none"];
+    if let Some(p) = fl.platform {
+        a.extend(["--platform", p]);
+    }
+    let head = a.clone();
+    a.extend([tag, "sh", "-c", script.as_str()]);
+    let out = run("docker", &a)?;
+    if fl.emulated() {
+        let mut u = head;
+        u.extend([tag, "uname", "-m"]);
+        let m = run("docker", &u)?;
+        if m.trim() != fl.arch {
+            return Err(format!("the image runs as {}, not {}", m.trim(), fl.arch));
+        }
+    }
     let missing: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("MISSING ")).collect();
     if !missing.is_empty() {
         return Err(format!("missing tools: {}", missing.join(" ")));
@@ -413,7 +558,7 @@ fn prove(tag: &str) -> Result<(), String> {
         .filter_map(|l| l.split_once("=="))
         .map(|(n, v)| (normalize(n), v.trim().to_string()))
         .collect();
-    for (req, _, _) in wheel_pins(WHEELS)? {
+    for (req, _, _) in wheel_pins(&fl.wheels()?)? {
         let (n, v) = req.split_once("==").unwrap_or((&req, ""));
         match installed.iter().find(|(i, _)| *i == normalize(n)) {
             Some((_, got)) if got == v => {}
@@ -486,16 +631,19 @@ pub fn stop_job_containers(job: i64) -> Result<Vec<String>, String> {
 }
 
 pub fn container_make(image: &str, root: &Path, release: &Path, args: &[&str]) -> Command {
-    container_run(image, root, release, "make", args)
+    container_run(None, image, root, release, "make", args)
 }
 
 /// A build program of a release tree (`make`, or `python3 build.py` for a
 /// target the Makefile cannot pass arguments to, such as
 /// `pull-stage-rpms <url>`), run the way `make` is: as root, with the
 /// network, the docker socket and the shared root. Unlike `tool_command`,
-/// this is the build itself, not a reader of specs.
-pub fn build_command(release: &Path, prog: &str, args: &[&str], log: &mut dyn FnMut(&str)) -> Result<Command, String> {
-    match mode()? {
+/// this is the build itself, not a reader of specs. An emulated flavour
+/// always runs in its container, whatever MC_BUILDER says: the host cannot
+/// run its binaries otherwise.
+pub fn build_command_for(fl: &Flavour, release: &Path, prog: &str, args: &[&str], log: &mut dyn FnMut(&str)) -> Result<Command, String> {
+    let m = if fl.emulated() { Mode::Container } else { mode()? };
+    match m {
         Mode::Host => {
             let mut c = Command::new("sudo");
             c.arg(prog).args(args).current_dir(release);
@@ -522,8 +670,8 @@ pub fn build_command(release: &Path, prog: &str, args: &[&str], log: &mut dyn Fn
                     root.display()
                 ));
             }
-            let image = ensure(log)?;
-            Ok(container_run(&image, &root, release, prog, args))
+            let image = ensure_for(fl, log)?;
+            Ok(container_run(fl.platform, &image, &root, release, prog, args))
         }
     }
 }
@@ -548,9 +696,12 @@ pub fn outside_root(root: &Path, args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn container_run(image: &str, root: &Path, cwd: &Path, prog: &str, args: &[&str]) -> Command {
+fn container_run(platform: Option<&str>, image: &str, root: &Path, cwd: &Path, prog: &str, args: &[&str]) -> Command {
     let mut c = Command::new("docker");
-    c.args(["run", "--rm", "--privileged", "--network", "host"]);
+    c.args(["run", "--rm", "--pull", "never", "--privileged", "--network", "host"]);
+    if let Some(p) = platform {
+        c.args(["--platform", p]);
+    }
     label_job(&mut c);
     c
         .args(["-v", "/var/run/docker.sock:/var/run/docker.sock"])
@@ -717,7 +868,7 @@ pub fn transaction_names(text: &str) -> Vec<String> {
         .take_while(|l| !l.starts_with("Total"))
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            (f.len() >= 5 && (f[1] == "x86_64" || f[1] == "noarch")).then(|| f[0].to_string())
+            (f.len() >= 5 && matches!(f[1], "x86_64" | "aarch64" | "noarch")).then(|| f[0].to_string())
         })
         .collect();
     out.sort();
@@ -725,9 +876,23 @@ pub fn transaction_names(text: &str) -> Vec<String> {
     out
 }
 
-fn tdnf(root: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("tdnf")
-        .arg("--installroot")
+/// tdnf for a flavour: the host's own, or the emulated base image's (its
+/// repositories resolve `$basearch` to aarch64), with the context directory
+/// mounted at the same path.
+fn tdnf(fl: &Flavour, root: &Path, args: &[&str]) -> std::process::Output {
+    let mut c = if let Some(p) = fl.platform {
+        let ctx = fl.context_dir();
+        let mut c = Command::new("docker");
+        c.args(["run", "--rm", "--pull", "never", "--network", "host", "--platform", p])
+            .arg("-v")
+            .arg(format!("{0}:{0}", ctx.display()))
+            .arg(fl.base_id)
+            .arg("tdnf");
+        c
+    } else {
+        Command::new("tdnf")
+    };
+    c.arg("--installroot")
         .arg(root)
         .args(["--releasever", base_release()])
         .args(REPOS)
@@ -749,8 +914,11 @@ fn scratch(ctx: &Path, prefix: &str) -> Result<PathBuf, String> {
 
 /// Resolve packages.txt into a signed, pinned RPM set in `<ctx>/rpms` and
 /// write `rpms.sha256`; fetch the pinned wheels.
-pub fn lock(log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let ctx = context_dir();
+pub fn lock_for(fl: &Flavour, log: &mut dyn FnMut(&str)) -> Result<(), String> {
+    if fl.emulated() {
+        pinned_base_of(fl)?;
+    }
+    let ctx = fl.context_dir();
     fs::create_dir_all(&ctx).map_err(|e| format!("{}: {e}", ctx.display()))?;
     let top: Vec<String> = PACKAGES
         .lines()
@@ -768,7 +936,7 @@ pub fn lock(log: &mut dyn FnMut(&str)) -> Result<(), String> {
         let req: Vec<String> = top.iter().map(|n| pin(n, &unpinned).0).collect();
         let mut a = vec!["--assumeno", "install"];
         a.extend(req.iter().map(String::as_str));
-        let o = tdnf(&ir, &a);
+        let o = tdnf(fl, &ir, &a);
         let _ = fs::remove_dir_all(&ir);
         let mut names = transaction_names(&String::from_utf8_lossy(&o.stdout));
         names.extend(top.iter().cloned());
@@ -786,7 +954,7 @@ pub fn lock(log: &mut dyn FnMut(&str)) -> Result<(), String> {
         let dls = dl.to_string_lossy().to_string();
         let mut a = vec!["-y", "--downloadonly", "--downloaddir", dls.as_str(), "install"];
         a.extend(pins.iter().map(|(_, p, _)| p.as_str()));
-        let o = tdnf(&ir, &a);
+        let o = tdnf(fl, &ir, &a);
         let _ = fs::remove_dir_all(&ir);
         if o.status.success() {
             fetched = Some(dl);
@@ -848,11 +1016,11 @@ pub fn lock(log: &mut dyn FnMut(&str)) -> Result<(), String> {
     }
     let _ = fs::remove_dir_all(&dl);
     fs::write(ctx.join("rpms.sha256"), &lock).map_err(|e| format!("rpms.sha256: {e}"))?;
-    fetch_wheels(&ctx, log)?;
+    fetch_wheels(fl, &ctx, log)?;
     log(&format!(
         "locked {} RPMs (all VMware-signed) and {} wheels in {}; source families moved to the repo version: {}",
         files.len(),
-        wheel_pins(WHEELS)?.len(),
+        wheel_pins(&fl.wheels()?)?.len(),
         ctx.display(),
         if unpinned.is_empty() { "none".to_string() } else { unpinned.join(" ") }
     ));
@@ -862,9 +1030,24 @@ pub fn lock(log: &mut dyn FnMut(&str)) -> Result<(), String> {
 /// `sharukhan builder lock | ensure | status`
 pub fn cli(args: &[String]) -> u8 {
     let mut log = |l: &str| println!("{l}");
-    let r = match args.first().map(String::as_str) {
-        Some("lock") => lock(&mut log),
-        Some("ensure") => ensure(&mut log).map(|t| println!("{t}")),
+    // `--arch aarch64`: the emulated flavour
+    let (fl, rest): (Result<Flavour, String>, Vec<&String>) = match args.iter().position(|a| a == "--arch") {
+        Some(i) => match args.get(i + 1) {
+            Some(a) => (flavour(a), args.iter().enumerate().filter(|(k, _)| *k != i && *k != i + 1).map(|(_, a)| a).collect()),
+            None => (Err("--arch needs a value".into()), Vec::new()),
+        },
+        None => (Ok(Flavour::host()), args.iter().collect()),
+    };
+    let fl = match fl {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("sharukhan builder: {e}");
+            return 1;
+        }
+    };
+    let r = match rest.first().map(|s| s.as_str()) {
+        Some("lock") => lock_for(&fl, &mut log),
+        Some("ensure") => ensure_for(&fl, &mut log).map(|t| println!("{t}")),
         Some("status") => {
             let root = shared_root();
             println!("mode: {:?} (MC_BUILDER)", mode().unwrap_or(Mode::Host));
@@ -874,7 +1057,7 @@ pub fn cli(args: &[String]) -> u8 {
             });
             Ok(())
         }
-        _ => Err("usage: sharukhan builder lock | ensure | status".into()),
+        _ => Err("usage: sharukhan builder [--arch aarch64] lock | ensure | status".into()),
     };
     match r {
         Ok(()) => 0,
@@ -896,6 +1079,36 @@ mod tests {
         assert!(outside_root(root, &["/r/gate/a", "-t", "minimal-iso"]).is_empty());
     }
 
+    /// The aarch64 wheels: the pure ones shared, the binary one swapped for
+    /// its aarch64 file; a binary wheel without a counterpart fails.
+    #[test]
+    fn the_aarch64_wheels_share_the_pure_ones_and_swap_each_binary_one() {
+        let w = flavour_wheels(WHEELS, WHEELS_AARCH64, "aarch64").unwrap();
+        let pins = wheel_pins(&w).unwrap();
+        assert_eq!(pins.len(), wheel_pins(WHEELS).unwrap().len());
+        assert!(pins.iter().all(|(_, _, f)| f.ends_with("-none-any.whl") || f.contains("aarch64")), "{w}");
+        assert!(!w.contains("x86_64"));
+        let e = flavour_wheels(WHEELS, "", "aarch64").unwrap_err();
+        assert!(e.contains("pyyaml") && e.contains("no aarch64 file"), "{e}");
+        let bad = "pyyaml==6.0.3 c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5 pyyaml-x86_64.whl";
+        assert!(flavour_wheels(WHEELS, bad, "aarch64").unwrap_err().contains("not an aarch64 wheel"));
+    }
+
+    /// The emulated flavour has its own context, tag and platform.
+    #[test]
+    fn the_aarch64_flavour_is_apart_from_the_host_one() {
+        let h = Flavour::host();
+        assert_eq!(h.platform, None);
+        if std::env::consts::ARCH == "x86_64" && Path::new("/proc/sys/fs/binfmt_misc/qemu-aarch64").exists() {
+            let a = flavour("aarch64").unwrap();
+            assert_eq!(a.platform, Some("linux/arm64"));
+            assert_ne!(a.context_dir(), h.context_dir());
+            assert!(a.context_dir().to_string_lossy().ends_with("-aarch64"));
+            assert_ne!(a.repo, h.repo);
+            assert_ne!(a.base_id, h.base_id);
+        }
+        assert!(flavour("riscv64").unwrap_err().contains("no builder"));
+    }
 
     /// The probe is a printf format: no `%`, no quote may reach the shell.
     #[test]

@@ -212,28 +212,35 @@ impl Permutation {
     /// that nothing here can boot. The probe now only decides what the reason
     /// says about building.
     pub fn unrunnable_reason_with(&self, arm64_builder: bool) -> Option<String> {
-        if self.arch() == "aarch64" && std::env::consts::ARCH != "aarch64" {
-            // Build-only, and not even that yet: an ISO build here is native
-            // (build.py and its tdnf sandboxes run as amd64 containers), and
-            // `remaster` only swaps a rebuilt kernel into a PUBLISHED aarch64
-            // ISO. A registered binfmt handler makes an emulated build
-            // possible in principle - hundreds of packages at ~13x - but no
-            // code path drives build.py in arm64 containers.
-            let build = if arm64_builder {
-                "the registered qemu-aarch64 binfmt handler could run an emulated build, \
-                 but sharukhan has no aarch64 ISO build path (builds are native; remaster \
-                 only swaps a kernel into a published ISO)"
-            } else {
-                "this host has no qemu-aarch64 binfmt handler, and sharukhan has no \
-                 aarch64 ISO build path either"
+        if self.arch() != std::env::consts::ARCH {
+            // Build-only: VMware on this host cannot run the guest, so the
+            // verdict is the ISO build and its media checks alone. Only a
+            // release that builds itself (crate::relbuild) has an emulated
+            // build path; the configured release's cascade is native.
+            let not_built = |why: String| {
+                Some(format!(
+                    "build-only: canister={} is an {} row; VMware on this {} host cannot run its \
+                     guest, and {why}",
+                    self.canister,
+                    self.arch(),
+                    std::env::consts::ARCH
+                ))
             };
-            return Some(format!(
-                "build-only: canister={} is an aarch64 row; VMware on this {} host cannot run an \
-                 aarch64 guest, so its verdict is the ISO build alone - {build}. Installing it \
-                 needs aarch64 hardware",
-                self.canister,
-                std::env::consts::ARCH
-            ));
+            if !arm64_builder {
+                return not_built("this host has no qemu-aarch64 binfmt handler to build it under emulation".into());
+            }
+            match &self.release {
+                None => {
+                    return not_built(crate::relbuild::NO_CASCADE_ARCH.replace("{arch}", self.arch()).replace("{release}", "5.0"));
+                }
+                Some(r) => {
+                    if let Some(why) = crate::relbuild::unsupported(r) {
+                        return Some(format!("release={r}: {why}"));
+                    }
+                    // built and checked, never installed: runnable as build-only
+                    return None;
+                }
+            }
         }
         if let Some(r) = &self.release {
             // Another release's ISO comes from that release's own tree
@@ -454,7 +461,17 @@ mod tests {
         let bo: Vec<&str> = m.iter().filter(|p| p.is_build_only()).map(|p| p.id.as_str()).collect();
         assert_eq!(bo, vec!["c02", "a01", "a02", "a03", "a04", "a05", "a06", "a07", "a08", "a09"]);
         for p in m.iter().filter(|p| p.is_build_only()) {
-            assert!(p.unrunnable_reason().is_some_and(|w| w.starts_with("build-only")), "{}", p.id);
+            // without an emulation handler none of them can even be built
+            assert!(p.unrunnable_reason_with(false).is_some_and(|w| w.starts_with("build-only")), "{}", p.id);
+            // with one, the 4.0 rows are built (relbuild) and the 5.0 rows are
+            // not: the 5.0 cascade is native
+            let with = p.unrunnable_reason_with(true);
+            if p.release.is_some() {
+                assert_eq!(with, None, "{} builds under emulation", p.id);
+            } else {
+                let w = with.unwrap_or_default();
+                assert!(w.starts_with("build-only") && w.contains("cascade"), "{}: {w}", p.id);
+            }
         }
     }
 
@@ -660,11 +677,11 @@ mod tests {
         assert_eq!(plain.iso_key(), "full/2.8/prebuilt");
     }
 
-    /// Building is not running. With or without a qemu-aarch64 builder, an
-    /// aarch64 row cannot be installed and booted by VMware on x86_64; the
-    /// builder only changes what the reason says about building its ISO.
+    /// Building is not running. A 5.0 aarch64 row cannot be installed and
+    /// booted by VMware on x86_64, and with or without a qemu-aarch64 handler
+    /// it is not built either: the reason says which of the two stops it.
     #[test]
-    fn an_aarch64_row_is_unrunnable_on_x86_64_even_with_an_arm64_builder() {
+    fn a_5_0_aarch64_row_is_unrunnable_on_x86_64_even_with_an_arm64_builder() {
         let r = row_with("fips0-aarch64+hyperv", crate::net::DEFAULT);
         if std::env::consts::ARCH == "aarch64" {
             assert!(r.unrunnable_reason_with(true).is_none());
@@ -674,10 +691,9 @@ mod tests {
         let with = r.unrunnable_reason_with(true).expect("unrunnable even with a builder");
         let without = r.unrunnable_reason_with(false).expect("unrunnable without a builder");
         for why in [&with, &without] {
-            assert!(why.contains("cannot run an aarch64 guest") && why.contains("aarch64 hardware"), "{why}");
-            assert!(why.starts_with("build-only"), "{why}");
+            assert!(why.contains("cannot run its guest") && why.starts_with("build-only"), "{why}");
         }
-        assert!(with.contains("could run an emulated build"), "{with}");
+        assert!(with.contains("5.0 cascade") && with.contains("no build path"), "{with}");
         assert!(without.contains("no qemu-aarch64 binfmt handler"), "{without}");
         assert!(r.is_build_only());
     }
