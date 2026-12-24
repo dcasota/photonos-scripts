@@ -486,6 +486,38 @@ pub fn stop_job_containers(job: i64) -> Result<Vec<String>, String> {
 }
 
 pub fn container_make(image: &str, root: &Path, release: &Path, args: &[&str]) -> Command {
+    container_run(image, root, release, "make", args)
+}
+
+/// A build program of a release tree (`make`, or `python3 build.py` for a
+/// target the Makefile cannot pass arguments to, such as
+/// `pull-stage-rpms <url>`), run the way `make` is: as root, with the
+/// network, the docker socket and the shared root. Unlike `tool_command`,
+/// this is the build itself, not a reader of specs.
+pub fn build_command(release: &Path, prog: &str, args: &[&str], log: &mut dyn FnMut(&str)) -> Result<Command, String> {
+    match mode()? {
+        Mode::Host => {
+            let mut c = Command::new("sudo");
+            c.arg(prog).args(args).current_dir(release);
+            Ok(c)
+        }
+        Mode::Container => {
+            let root = shared_root();
+            if !under(release, &root) {
+                return Err(format!(
+                    "{} is outside the builder's shared root {}: the container sees only that tree",
+                    release.display(),
+                    root.display()
+                ));
+            }
+            check_shared(&root)?;
+            let image = ensure(log)?;
+            Ok(container_run(&image, &root, release, prog, args))
+        }
+    }
+}
+
+fn container_run(image: &str, root: &Path, cwd: &Path, prog: &str, args: &[&str]) -> Command {
     let mut c = Command::new("docker");
     c.args(["run", "--rm", "--privileged", "--network", "host"]);
     label_job(&mut c);
@@ -497,9 +529,9 @@ pub fn container_make(image: &str, root: &Path, release: &Path, args: &[&str]) -
             r = root.display()
         ))
         .arg("-w")
-        .arg(release)
+        .arg(cwd)
         .arg(image)
-        .arg("make")
+        .arg(prog)
         .args(args);
     c
 }

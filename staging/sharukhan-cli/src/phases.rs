@@ -268,6 +268,7 @@ pub fn cmd_build_iso(
     wait_idle: u64,
     hyperv: Vec<String>,
     subrelease: Option<u32>,
+    release: Option<String>,
 ) -> Result<(), String> {
     let req = build::IsoRequest {
         iso_type: iso_type.to_string(),
@@ -278,7 +279,7 @@ pub fn cmd_build_iso(
         compose_only,
         hyperv,
         subrelease,
-        release: None,
+        release,
     };
     // A cache hit starts nothing, so only an actual build waits for others.
     if let build::Plan::Build(_) = build::plan(cfg, &req, force, allow_build)? {
