@@ -283,6 +283,14 @@ pub fn inject(c: &mut Ctx, i: &Injection) -> Result<(), String> {
     }
 }
 
+/// KDIR and KDIR_ESX for a pin script: the directories linux and linux-esx
+/// are built from, relative to the tree (`specresolve::kernel_dirs`).
+pub(crate) fn pin_kernel_dirs(tree: &Path, sub: Option<u32>) -> Result<(String, String), String> {
+    let dirs = crate::specresolve::kernel_dirs(tree, sub)?;
+    let rel = |p: &Path| p.strip_prefix(tree).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string_lossy().to_string());
+    Ok((rel(&dirs.linux), rel(&dirs.linux_esx)))
+}
+
 /// Source a derived kernel wrapper's pin script in the release tree, the way
 /// the wrapper does it (`set -eu`, the same variables, the canister mode that
 /// decides whether the FIPS series is enabled). Every line it prints is
@@ -297,15 +305,17 @@ fn kernel_pins(c: &mut Ctx, kernel: &str, script: &str) -> Result<(), String> {
         ));
         return Ok(());
     }
-    // the kernel spec directory the build itself uses; the pin script takes
-    // it as KDIR instead of resolving it again
-    let kdir = crate::specresolve::kernel_dir(&tree, build_subrelease(c, &tree))?;
+    // the kernel spec directories the build itself uses, per flavour; the pin
+    // script takes them as KDIR (linux) and KDIR_ESX (linux-esx) instead of
+    // resolving them again. From 5.0 subrelease 93 on they differ.
+    let (kdir, kdir_esx) = pin_kernel_dirs(&tree, build_subrelease(c, &tree))?;
     let file = c.spec.base_dir.join(format!(".sharukhan-pins-{kernel}.sh"));
     fs::write(&file, script).map_err(|e| format!("{}: {e}", file.display()))?;
     c.say(&format!(
-        "  sourcing {} in {} (CANISTER_MODE={mode}, KDIR={kdir})",
+        "  sourcing {} in {} (CANISTER_MODE={mode}, KDIR={kdir}{})",
         file.display(),
-        tree.display()
+        tree.display(),
+        if kdir_esx == kdir { String::new() } else { format!(", KDIR_ESX={kdir_esx}") }
     ));
     let out = Command::new("sh")
         .arg("-c")
@@ -319,6 +329,7 @@ fn kernel_pins(c: &mut Ctx, kernel: &str, script: &str) -> Result<(), String> {
         .env("COMMON_DIR", c.spec.tree(Tree::Common))
         .env("CANISTER_MODE", mode)
         .env("KDIR", &kdir)
+        .env("KDIR_ESX", &kdir_esx)
         .env("PIN_REQUIRE_KVER", "1")
         .output()
         .map_err(|e| format!("running the {kernel} pin script: {e}"))?;
@@ -2064,32 +2075,29 @@ fn slot_after(c: &mut Ctx) {
 /// the spec.
 fn purge_mismatched_canister(c: &mut Ctx, stage: &Path) {
     let release_tree = c.spec.tree(Tree::Release);
-    let spec_pin =
-        kernel_specs(c)
-            .ok()
-            .and_then(|k| k.strip_prefix(&release_tree).ok().map(|r| r.join("linux.spec")))
-            .and_then(|rel| resolved_spec(c, &release_tree, &rel))
-            .and_then(|t| {
-            t.lines()
-                .map(str::trim)
-                .find(|l| l.starts_with("%define fips_canister_version"))
-                .and_then(|l| l.split_whitespace().nth(2))
-                .map(str::to_string)
-        });
+    // every flavour's pin, each from its own directory: from 5.0 subrelease
+    // 93 on linux (7.3) pins none and linux-esx (6.12) its own
+    let spec_pins = kernel_dirs_of(c)
+        .map(|d| crate::build::kernel_canister_pins(&d, build_subrelease(c, &release_tree)))
+        .unwrap_or_default();
     // Phase B of an equivalent build overrides the pin with -D
     // fips_canister_override, so canister_nevr is the truth when it is set.
-    let want = match c.spec.canister_nevr.clone().or(spec_pin) {
-        Some(w) => w,
-        // No pin readable means no rule to apply. Never guess, and above all
-        // never move a canister on a guess.
-        None => return,
+    let want: Vec<String> = match c.spec.canister_nevr.clone() {
+        Some(w) => vec![w],
+        None => spec_pins,
     };
+    // No pin readable means no rule to apply. Never guess, and above all
+    // never move a canister on a guess.
+    if want.is_empty() {
+        return;
+    }
+    let wanted = want.join(", ");
     if c.dry {
         for p in crate::build::find_files_rec(&stage.join("RPMS"), "linux-fips-canister", ".rpm") {
             let name = basename(&p);
-            if !name.contains(&want) {
+            if !want.iter().any(|w| name.contains(w.as_str())) {
                 c.say(&format!(
-                    "  would move aside {name}: not the pinned canister {want}"
+                    "  would move aside {name}: not the pinned canister {wanted}"
                 ));
             }
         }
@@ -2097,7 +2105,7 @@ fn purge_mismatched_canister(c: &mut Ctx, stage: &Path) {
     }
     for m in crate::build::vault_mismatched_canisters(stage, &want) {
         c.say(&format!(
-            "  moved aside {m}: the build consumes linux-fips-canister-{want}, and a \
+            "  moved aside {m}: the build consumes linux-fips-canister-{wanted}, and a \
 mismatched canister in the stage outranks the pinned one for an unversioned tdnf install"
         ));
     }
@@ -2247,10 +2255,6 @@ fn kernel_flavour_nevrs(c: &mut Ctx) -> Vec<(String, String)> {
     crate::build::kernel_flavour_nevrs(&kernel_dirs_checked(c), build_subrelease(c, &release))
 }
 
-/// The kernel spec directory `linux` is built from at this build's
-/// subrelease (`specresolve::kernel_dir`). Preflight requires both flavours'
-/// (`kernel_dirs_of`), so a build never runs on a tree where they cannot be
-/// told.
 /// Copy the logs of the packages an attempt failed (or left unfinished) out of
 /// `stage/LOGS` before the next attempt rewrites them: every
 /// `LOGS/<name>-<version>-<release>/` written since `since` whose package has
@@ -2288,11 +2292,6 @@ pub fn preserve_failed_logs(stage: &Path, since: std::time::SystemTime, keep: &P
     }
     kept.sort();
     Ok(kept)
-}
-
-fn kernel_specs(c: &Ctx) -> Result<PathBuf, String> {
-    let release = c.spec.tree(Tree::Release);
-    Ok(release.join(crate::specresolve::kernel_dir(&release, build_subrelease(c, &release))?))
 }
 
 /// The same, for the steps that run after preflight proved it readable. Should

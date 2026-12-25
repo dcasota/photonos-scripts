@@ -78,8 +78,8 @@ pub fn class_of(mode: &str) -> &str {
 /// decided by the canister pin (`vault_mismatched_canisters`).
 pub fn kernel_families(specs: &crate::specresolve::KernelDirs, subrelease: Option<u32>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for flavour in ["linux", "linux-esx"] {
-        let read = crate::specresolve::dir_reader(specs.dir(flavour));
+    for (flavour, dir) in &specs.building {
+        let read = crate::specresolve::dir_reader(dir);
         let Some(text) = crate::specresolve::resolve(&read, &format!("{flavour}.spec"), subrelease)
         else {
             continue;
@@ -193,8 +193,8 @@ pub fn inputs(
     let spec_hash = if hashes.len() == 1 { hashes[0].clone() } else { sha256::bytes(hashes.join("\n").as_bytes()) };
     let mut brs = BTreeSet::new();
     let mut read_any = false;
-    for flavour in ["linux", "linux-esx"] {
-        let read = crate::specresolve::dir_reader(specs.dir(flavour));
+    for (flavour, dir) in &specs.building {
+        let read = crate::specresolve::dir_reader(dir);
         if let Some(t) = crate::specresolve::resolve(&read, &format!("{flavour}.spec"), subrelease)
         {
             read_any = true;

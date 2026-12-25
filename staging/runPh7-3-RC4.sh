@@ -124,12 +124,16 @@ BASE_DIR="${BASE_DIR:-/root}"
 COMMON_BRANCH="${COMMON_BRANCH:-common}"
 RELEASE_BRANCH="${RELEASE_BRANCH:-experimental/linux-7.3-rc4}"
 
-# The kernel's spec directory: the one SPECS/linux or SPECS/<n>/linux whose
-# linux.spec builds the tree's photon-subrelease - sharukhan's kernel_dir, the
-# same rule. sharukhan exports KDIR when it injects this script; a run by hand
-# resolves it here. A tree without any kernel spec (a helper pre-pass) has none.
+# A flavour's spec directory: the SPECS/linux or SPECS/<n>/linux whose
+# <flavour>.spec builds the tree's photon-subrelease; when several do (5.0 from
+# subrelease 93 builds linux from SPECS/93/linux and SPECS/92/linux, linux-esx
+# from SPECS/92/linux alone), the highest Version, as Photon's SpecData picks
+# it - sharukhan's kernel_dir_for, the same rule. sharukhan exports KDIR
+# (linux) and KDIR_ESX (linux-esx) when it injects this script; a run by hand
+# resolves them here. A tree without any kernel spec (a helper pre-pass) has
+# none.
 pin_kernel_dir() {
-  python3 << 'KDIRPY'
+  python3 - "${1:-linux}" << 'KDIRPY'
 import json, os, re, sys
 
 def fail(m):
@@ -208,8 +212,53 @@ def evaluate(expr, sub):
     v = disj()
     return None if v is None or pos[0] != len(toks) else v != 0
 
+def vercmp(a, b):
+    # rpmvercmp without tilde/caret, as sharukhan's vercmp
+    x, y = re.findall(r"[0-9]+|[A-Za-z]+", a), re.findall(r"[0-9]+|[A-Za-z]+", b)
+    for i in range(max(len(x), len(y))):
+        if i >= len(x):
+            return -1
+        if i >= len(y):
+            return 1
+        p, q = x[i], y[i]
+        if p.isdigit() and q.isdigit():
+            c = (int(p) > int(q)) - (int(p) < int(q))
+        elif p.isdigit() != q.isdigit():
+            c = 1 if p.isdigit() else -1
+        else:
+            c = (p > q) - (p < q)
+        if c:
+            return c
+    return 0
+
+def version_of(path, sub):
+    # the first Version: rpm would see, deciding only subrelease conditionals
+    stack = []
+    for line in open(path, errors="replace"):
+        t = line.strip()
+        m = re.match(r"%if\s+(.*)$", t)
+        if m:
+            v = evaluate(m.group(1), sub) if "photon_subrelease" in m.group(1) else None
+            stack.append(v)
+            continue
+        if t.startswith("%else"):
+            if stack and stack[-1] is not None:
+                stack[-1] = not stack[-1]
+            continue
+        if t.startswith("%endif"):
+            if stack:
+                stack.pop()
+            continue
+        if any(f is False for f in stack):
+            continue
+        if t.startswith("Version:"):
+            v = t[len("Version:"):].strip()
+            return v if v and "%" not in v else None
+    return None
+
+flavour = sys.argv[1]
 nums = sorted(n for n in (os.listdir("SPECS") if os.path.isdir("SPECS") else []) if re.fullmatch(r"[0-9]+", n))
-present = [d for d in ["SPECS/linux"] + [f"SPECS/{n}/linux" for n in nums] if os.path.isfile(f"{d}/linux.spec")]
+present = [d for d in ["SPECS/linux"] + [f"SPECS/{n}/linux" for n in nums] if os.path.isfile(f"{d}/{flavour}.spec")]
 if not present:
     sys.exit(0)
 try:
@@ -220,7 +269,7 @@ except (OSError, ValueError, KeyError, TypeError):
 hits = []
 for d in present:
     expr = None
-    for line in open(f"{d}/linux.spec", errors="replace"):
+    for line in open(f"{d}/{flavour}.spec", errors="replace"):
         t = line.strip()
         if t.startswith("%global build_if"):
             expr = t[len("%global build_if"):].strip()
@@ -230,22 +279,48 @@ for d in present:
         continue
     v = evaluate(expr, sub)
     if v is None:
-        fail(f"{d}/linux.spec: build_if '{expr}' is not a subrelease comparison")
+        fail(f"{d}/{flavour}.spec: build_if '{expr}' is not a subrelease comparison")
     if v:
         hits.append(d)
-if len(hits) != 1:
-    fail(f"{len(hits)} kernel directories build subrelease {sub} ({', '.join(hits)}); expected one")
+if not hits:
+    fail(f"0 kernel directories build {flavour} at subrelease {sub}; expected one")
+if len(hits) > 1:
+    vers = []
+    for d in hits:
+        v = version_of(f"{d}/{flavour}.spec", sub)
+        if v is None:
+            fail(f"{len(hits)} kernel directories build {flavour} at subrelease {sub} ({', '.join(hits)}), and {d}/{flavour}.spec has no readable Version to choose by")
+        vers.append((d, v))
+    best = vers[0]
+    for dv in vers[1:]:
+        if vercmp(dv[1], best[1]) > 0:
+            best = dv
+    if sum(1 for dv in vers if vercmp(dv[1], best[1]) == 0) > 1:
+        fail(f"{len(hits)} kernel directories build {flavour} at subrelease {sub} ({', '.join(hits)}) at the same Version {best[1]}; expected one highest")
+    hits = [best[0]]
 print(hits[0])
 KDIRPY
 }
 if [ -z "${KDIR:-}" ]; then
-  KDIR=$(pin_kernel_dir) || exit 1
+  KDIR=$(pin_kernel_dir linux) || exit 1
 fi
 if [ -n "$KDIR" ] && [ ! -f "$KDIR/linux.spec" ]; then
   echo "[runPh7-3-RC4] ERROR: KDIR=$KDIR has no linux.spec in $PWD" 1>&2
   exit 1
 fi
+# linux-esx's directory; none building it keeps it beside linux
+if [ -z "${KDIR_ESX:-}" ]; then
+  KDIR_ESX=$(pin_kernel_dir linux-esx) || exit 1
+  [ -n "$KDIR_ESX" ] || KDIR_ESX="$KDIR"
+fi
 echo "[runPh7-3-RC4] kernel spec directory: ${KDIR:-none in this tree}"
+# every distinct kernel directory, linux's first: the per-directory edits
+# (CVE include, dropped patch files) apply to each
+KDIRS="$KDIR"
+if [ "$KDIR_ESX" != "$KDIR" ]; then
+  KDIRS="$KDIR $KDIR_ESX"
+  echo "[runPh7-3-RC4] kernel spec directory of linux-esx: $KDIR_ESX"
+fi
 
 # Older wrapper runs commented out build_if in SPECS/90 (and its untracked
 # _disabled_selinux34 copies), so SELinux 3.4 built beside 3.10 and SpecData
@@ -414,8 +489,14 @@ CVEINC
 # Pull origin's empty kernel_cve_patches.inc; if fetch fails or the file
 # still declares PatchNNNN, overwrite it locally so %prep cannot apply ioam6.
 sync_cve_include() {
-  [ -n "$KDIR" ] || return 0
-  inc="$KDIR/kernel_cve_patches.inc"
+  for kd in $KDIRS; do
+    sync_cve_include_in "$kd"
+  done
+}
+
+sync_cve_include_in() {
+  [ -n "$1" ] || return 0
+  inc="$1/kernel_cve_patches.inc"
   if git remote get-url origin >/dev/null 2>&1; then
     git fetch origin "${RELEASE_BRANCH}" 2>/dev/null || git fetch origin 2>/dev/null || true
     if git show "origin/${RELEASE_BRANCH}:${inc}" >/dev/null 2>&1; then
@@ -478,8 +559,10 @@ drop_skipped_patches() {
       echo "[runPh7-3-RC4] dropped $pat from $spec"
     fi
     [ -n "$KDIR" ] || continue
-    rm -f "$KDIR/"*"$pat"* \
-          "$KDIR/CVE/"*"$pat"* \
+    for kd in $KDIRS; do
+      rm -f "$kd/"*"$pat"* "$kd/CVE/"*"$pat"* 2>/dev/null || true
+    done
+    rm -f \
           "stage/SOURCES/"*"$pat"* \
           "$BASE_DIR/$RELEASE_BRANCH/stage/SOURCES/"*"$pat"* 2>/dev/null || true
   done
@@ -539,13 +622,15 @@ print('[runPh7-3-RC4] common-branch-path =', c['common-branch-path'])
 fi
 
 pin_73rc4 "$KDIR/linux.spec" || exit 1
-pin_73rc4 "$KDIR/linux-esx.spec" || exit 1
+pin_73rc4 "$KDIR_ESX/linux-esx.spec" || exit 1
 sync_cve_include
 drop_skipped_patches "$KDIR/linux.spec"
-drop_skipped_patches "$KDIR/linux-esx.spec"
-drop_skipped_patches "$KDIR/kernel_cve_patches.inc"
+drop_skipped_patches "$KDIR_ESX/linux-esx.spec"
+for kd in $KDIRS; do
+  drop_skipped_patches "$kd/kernel_cve_patches.inc"
+done
 disable_unrebased_ranges "$KDIR/linux.spec"
-disable_unrebased_ranges "$KDIR/linux-esx.spec"
+disable_unrebased_ranges "$KDIR_ESX/linux-esx.spec"
 # RAP/KCFI ("Secure" range) for the generic linux flavor: Patch61 points at the
 # 7.3-rc4 rebase in secure/ on the experimental/linux-7.3-rc4 branch, Patch63 (PAX
 # tasklet fix) applies as is. Patch62 (objtool: return error) stays off: it no longer
@@ -606,7 +691,7 @@ else:
 PY
 }
 enable_rdrand_73rc4 "$KDIR/linux.spec" || exit 1
-enable_rdrand_73rc4 "$KDIR/linux-esx.spec" || exit 1
+enable_rdrand_73rc4 "$KDIR_ESX/linux-esx.spec" || exit 1
 # vmwgfx blend mode (Patch7300) for both flavors: 7.3's DRM core warns for every plane
 # with alpha formats but no blend mode property; the patch declares PREMULTI.
 enable_vmwgfx_73rc4() {
@@ -635,7 +720,7 @@ else:
 PY
 }
 enable_vmwgfx_73rc4 "$KDIR/linux.spec" || exit 1
-enable_vmwgfx_73rc4 "$KDIR/linux-esx.spec" || exit 1
+enable_vmwgfx_73rc4 "$KDIR_ESX/linux-esx.spec" || exit 1
 
 # photon-os-installer fixes whose patch files are on the branch. downstream-fixes.patch
 # extends this spec (0003..0007), so each is appended here as the next PatchN, with
@@ -770,7 +855,7 @@ print(f"[runPh7-3-RC4] WARNING: no config-check include in {spec}", file=sys.std
 PY
 }
 inject_config_merge "$KDIR/linux.spec" '%{SOURCE7}'
-inject_config_merge "$KDIR/linux-esx.spec" '%{SOURCE4}'
+inject_config_merge "$KDIR_ESX/linux-esx.spec" '%{SOURCE4}'
 
 # ENA 2.17.0 fails on 7.x kernels: page_pool_get_stats() is void.
 # Skip Amazon ENA/EFA and viomem OOT modules (in-tree ena may still build).
@@ -815,7 +900,7 @@ else:
 PY
 }
 skip_oot_modules "$KDIR/linux.spec"
-skip_oot_modules "$KDIR/linux-esx.spec"
+skip_oot_modules "$KDIR_ESX/linux-esx.spec"
 
 # gettext in the linux sandbox so msgfmt can build cpupower .gmo.
 # NLS= remains as fallback if gettext is not yet in the graph.
@@ -844,7 +929,7 @@ print(f"[runPh7-3-RC4] {p}: prepended BuildRequires: {pkg}")
 PY
 }
 add_buildrequires "$KDIR/linux.spec" gettext
-add_buildrequires "$KDIR/linux-esx.spec" gettext
+add_buildrequires "$KDIR_ESX/linux-esx.spec" gettext
 
 pin_cpupower_nls() {
   spec="$1"
@@ -859,7 +944,7 @@ pin_cpupower_nls() {
   fi
 }
 pin_cpupower_nls "$KDIR/linux.spec"
-pin_cpupower_nls "$KDIR/linux-esx.spec"
+pin_cpupower_nls "$KDIR_ESX/linux-esx.spec"
 
 # cxxwrap + rust.channel=dev made stage1 compile rustc diagnostics as
 # <anon> (backticks in E0658 proc_macro_span). Restore upstream rust.spec.
@@ -950,7 +1035,7 @@ else:
 PY
 }
 pin_linux_files "$KDIR/linux.spec"
-pin_linux_files "$KDIR/linux-esx.spec"
+pin_linux_files "$KDIR_ESX/linux-esx.spec"
 
 pin_rust_skip_docs() {
   spec="SPECS/rust/rust.spec"
@@ -1190,8 +1275,9 @@ wipe_kernel_sandboxes
 enable_fips_73rc4() {
   spec="$1"
   [ -f "$spec" ] || return 0
-  [ -f "$KDIR/fips-7.3/manifest.json" ] || { echo "[runPh7-3-RC4] ERROR: $KDIR/fips-7.3/manifest.json missing" 1>&2; return 1; }
-  python3 - "$spec" "$KDIR/fips-7.3/manifest.json" "7.3" << 'FIPSPY'
+  kd="${spec%/*}"
+  [ -f "$kd/fips-7.3/manifest.json" ] || { echo "[runPh7-3-RC4] ERROR: $kd/fips-7.3/manifest.json missing" 1>&2; return 1; }
+  python3 - "$spec" "$kd/fips-7.3/manifest.json" "7.3" << 'FIPSPY'
 #!/usr/bin/env python3
 # fips_spec_edit.py <spec> <manifest.json> <lkcm_version>
 #
@@ -1492,7 +1578,7 @@ FIPSPY
 case "${CANISTER_MODE:-none}" in
   build|equivalent-a|equivalent-b)
     enable_fips_73rc4 "$KDIR/linux.spec" || exit 1
-    enable_fips_73rc4 "$KDIR/linux-esx.spec" || exit 1
+    enable_fips_73rc4 "$KDIR_ESX/linux-esx.spec" || exit 1
     ;;
   none)
     echo "[runPh7-3-RC4] FIPS canister off (CANISTER_MODE=none)"
@@ -1526,7 +1612,7 @@ fi
 # not a TTY (nohup, CI, no-pty sessions). Keep the pinned specs clean:
 # no double blank lines, no blank line inside %changelog.
 pin_spec_lint() {
-  for spec in "$KDIR/linux.spec" "$KDIR/linux-esx.spec" \
+  for spec in "$KDIR/linux.spec" "$KDIR_ESX/linux-esx.spec" \
               SPECS/postgresql/postgresql18.spec; do
     [ -f "$spec" ] || continue
     python3 - "$spec" << 'PY'

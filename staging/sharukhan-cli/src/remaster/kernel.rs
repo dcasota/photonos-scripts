@@ -68,20 +68,34 @@ pub fn kernel_specs(tree: &Path, flavour: &str) -> Result<PathBuf, String> {
 }
 
 /// The one kernel spec directory every flavour of this remaster is built
-/// from. Staging copies it into a flat SOURCES directory, which cannot hold
-/// two kernels' files of the same name (each kernel directory carries its own
-/// check_for_config_applicability.inc), so flavours from different
-/// directories are refused rather than mixed.
+/// from (`staged_kernel_dir`).
 fn staged_kernel_specs(c: &Ctx) -> Result<PathBuf, String> {
+    staged_kernel_dir(&c.spec.photon_tree, &c.spec.flavours)
+}
+
+/// The kernel spec directory `flavours` are all built from. Staging copies it
+/// into one flat SOURCES directory, and every kernel directory carries files of
+/// the same names with different contents (check_for_config_applicability.inc,
+/// kernel_cve_patches.inc, scriptlets.inc, spec_install_post.inc), so two
+/// directories cannot be staged together: whichever is copied last decides
+/// the other kernel's %prep. That is 5.0 from subrelease 93 on with both
+/// flavours asked for - linux 7.3 from SPECS/93/linux, linux-esx 6.12 from
+/// SPECS/92/linux - and it is refused, naming the directories; one remaster
+/// per flavour (`--hyperv-flavours linux`, the default, or `linux-esx`)
+/// stages one directory each.
+pub fn staged_kernel_dir(tree: &Path, flavours: &[String]) -> Result<PathBuf, String> {
     let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-    for f in &c.spec.flavours {
-        dirs.push((f.clone(), kernel_specs(&c.spec.photon_tree, f)?));
+    for f in flavours {
+        dirs.push((f.clone(), kernel_specs(tree, f)?));
     }
     let first = dirs.first().map(|d| d.1.clone()).ok_or("no kernel flavour to remaster")?;
     if dirs.iter().any(|d| d.1 != first) {
         let list: Vec<String> = dirs.iter().map(|(f, d)| format!("{f} from {}", d.display())).collect();
         return Err(format!(
-            "the flavours are built from different kernel directories ({}); one remaster stages one kernel directory",
+            "the flavours are built from different kernel directories ({}): one remaster stages one \
+             kernel directory into a flat SOURCES, and each directory has its own \
+             check_for_config_applicability.inc and kernel_cve_patches.inc. Remaster one flavour \
+             per run (--hyperv-flavours linux, or --hyperv-flavours linux-esx)",
             list.join(", ")
         ));
     }
@@ -1467,6 +1481,33 @@ mod tests {
         let d = first_difference("a\nb\nc\n", "a\nX\nc\n");
         assert!(d.contains("line 2"), "{d}");
         assert!(d.contains("\"b\"") && d.contains("\"X\""), "{d}");
+    }
+
+    /// From 5.0 subrelease 93 on linux and linux-esx are built from different
+    /// directories: one flavour stages, both together are refused.
+    #[test]
+    fn a_remaster_stages_one_kernel_directory() {
+        let d = crate::safepath::test_base().join(format!("shk-remaster93-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for (dir, f, b, v) in [
+            ("SPECS/92/linux", "linux", ">= 91", "6.12.123"),
+            ("SPECS/92/linux", "linux-esx", ">= 91", "6.12.123"),
+            ("SPECS/93/linux", "linux", ">= 93", "7.3.9"),
+        ] {
+            fs::create_dir_all(d.join(dir)).unwrap();
+            fs::write(d.join(dir).join(format!("{f}.spec")), format!("%global build_if %{{photon_subrelease}} {b}\nName: {f}\nVersion: {v}\n")).unwrap();
+        }
+        let both = vec!["linux".to_string(), "linux-esx".to_string()];
+        // one key per line: photon_subrelease reads the digits of its line
+        let cfg = |n: u32| format!("{{\"photon-build-param\": {{\n  \"photon-subrelease\": \"{n}\",\n  \"photon-dist-tag\": \".ph5\"\n}}}}\n");
+        fs::write(d.join("build-config.json"), cfg(93)).unwrap();
+        assert_eq!(staged_kernel_dir(&d, &["linux".to_string()]).unwrap(), d.join("SPECS/93/linux"));
+        assert_eq!(staged_kernel_dir(&d, &["linux-esx".to_string()]).unwrap(), d.join("SPECS/92/linux"));
+        let e = staged_kernel_dir(&d, &both).unwrap_err();
+        assert!(e.contains("SPECS/93/linux") && e.contains("SPECS/92/linux") && e.contains("--hyperv-flavours"), "{e}");
+        fs::write(d.join("build-config.json"), cfg(92)).unwrap();
+        assert_eq!(staged_kernel_dir(&d, &both).unwrap(), d.join("SPECS/92/linux"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// ACVP and KAT configs are FIPS certification artefacts. No flavour may

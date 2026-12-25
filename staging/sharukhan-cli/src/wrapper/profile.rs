@@ -150,11 +150,16 @@ impl Flavour {
         }
     }
 
-    /// The spec as the wrapper's pin script names it: in `$KDIR`, the kernel
-    /// spec directory it reads from the tree (`SPECS/linux` or
-    /// `SPECS/<subrelease>/linux`), never a path written into the profile.
+    /// The spec as the wrapper's pin script names it: in the flavour's kernel
+    /// spec directory it reads from the tree (`$KDIR` for linux, `$KDIR_ESX`
+    /// for linux-esx; `SPECS/linux` or `SPECS/<subrelease>/linux`, two
+    /// directories from 5.0 subrelease 93 on), never a path written into the
+    /// profile.
     pub fn spec(&self) -> String {
-        format!("\"$KDIR/{}\"", self.file())
+        match self {
+            Flavour::Linux => format!("\"$KDIR/{}\"", self.file()),
+            Flavour::LinuxEsx => format!("\"$KDIR_ESX/{}\"", self.file()),
+        }
     }
 }
 
