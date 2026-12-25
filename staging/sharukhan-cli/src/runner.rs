@@ -627,6 +627,7 @@ fn prepare_media(
             &g.iso,
             &patch,
             &cfg.for_subrelease(g.rows[0].subrelease).photon_tree,
+            g.rows[0].subrelease,
             cfg.kernel.as_ref().map(|k| k.installer_release_bump).unwrap_or(0),
         ) {
             Ok(gate) => {

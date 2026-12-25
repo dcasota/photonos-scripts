@@ -1085,24 +1085,24 @@ fn pkg_build_options(c: &mut Ctx, mode: CanisterMode, nevr: Option<&str>) -> Res
 /// three - and none of that was a decision about the release. Every one of
 /// these asks the tree whether it needs fixing.
 fn spec_fixup(c: &mut Ctx, f: Fixup) -> Result<(), String> {
-    let root = c.spec.tree(f.tree());
-    let (path, needle, from, to, note): (PathBuf, &str, &str, &str, &str) = match f {
+    let root = c.spec.tree(f.tree()).to_path_buf();
+    let (rel, needle, from, to, note): (&str, &str, &str, &str, &str) = match f {
         Fixup::Python3PgoTestGenerators => (
-            root.join("SPECS/python3/python3.spec"),
+            "SPECS/python3/python3.spec",
             "PROFILE_TASK",
             "%make_build",
             "%make_build PROFILE_TASK=\"-m test --pgo -x test_generators\"",
             "python3 PGO training runs test_generators, which hangs under WSL2",
         ),
         Fixup::SssdSerialMakeInstall => (
-            root.join("SPECS/sssd/sssd.spec"),
+            "SPECS/sssd/sssd.spec",
             "%make_install %{?_smp_mflags}",
             "%make_install %{?_smp_mflags}",
             "%make_install",
             "sssd's parallel make install races with itself",
         ),
         Fixup::RunInChrootFd255 => (
-            root.join("support/package-builder/run-in-chroot.sh"),
+            "support/package-builder/run-in-chroot.sh",
             "[ $fd -gt 2 ]",
             "[ $fd -gt 2 ] && exec",
             "[ $fd -gt 2 ] && [ $fd -ne 255 ] && exec",
@@ -1111,35 +1111,72 @@ fn spec_fixup(c: &mut Ctx, f: Fixup) -> Result<(), String> {
         Fixup::OpenJdkWsl2 => return openjdk_wsl2(c),
         Fixup::SpecBlankLines => return spec_blank_lines(c),
     };
-    if !path.is_file() {
-        c.skip(f.as_str(), &format!("{} not in this tree", basename(&path)));
-        return Ok(());
-    }
-    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // The precondition, evaluated against THIS tree. For the fd-255 fix the
-    // marker is the unfixed form; for the others, the absence of the fix.
-    let needed = match f {
-        Fixup::Python3PgoTestGenerators => !text.contains(needle),
-        Fixup::SssdSerialMakeInstall => text.contains(needle),
-        Fixup::RunInChrootFd255 => text.contains(needle) && !text.contains("255"),
-        _ => false,
+    // A spec fixup applies to every copy of the spec: the subrelease copies
+    // (SPECS/90/python3) are what a pinned subrelease builds, and a fixup
+    // that saw only SPECS/<pkg> left them broken.
+    let paths: Vec<PathBuf> = match rel.strip_prefix("SPECS/") {
+        Some(sub) => spec_copies(&root, sub),
+        None => vec![root.join(rel)].into_iter().filter(|p| p.is_file()).collect(),
     };
-    if !needed {
+    if paths.is_empty() {
+        c.skip(f.as_str(), &format!("{} not in this tree", basename(Path::new(rel))));
+        return Ok(());
+    }
+    let mut fixed = 0;
+    for path in paths {
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The precondition, evaluated against THIS file. For the fd-255 fix
+        // the marker is the unfixed form; for the others, the absence of the fix.
+        let needed = match f {
+            Fixup::Python3PgoTestGenerators => !text.contains(needle),
+            Fixup::SssdSerialMakeInstall => text.contains(needle),
+            Fixup::RunInChrootFd255 => text.contains(needle) && !text.contains("255"),
+            _ => false,
+        };
+        if !needed {
+            continue;
+        }
+        let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+        fixed += 1;
+        if c.dry {
+            c.say(&format!("  would fix {shown}: {note}"));
+            continue;
+        }
+        fs::write(&path, text.replacen(from, to, 1)).map_err(|e| format!("{}: {e}", path.display()))?;
+        c.say(&format!("  fixed {shown}: {note}"));
+    }
+    if fixed == 0 {
         c.skip(f.as_str(), "already correct in this tree");
-        return Ok(());
     }
-    if c.dry {
-        c.say(&format!("  would fix {}: {note}", basename(&path)));
-        return Ok(());
-    }
-    fs::write(&path, text.replacen(from, to, 1)).map_err(|e| format!("{}: {e}", path.display()))?;
-    c.say(&format!("  fixed {}: {note}", basename(&path)));
     Ok(())
+}
+
+/// `SPECS/<pkg>` and every `SPECS/<n>/<pkg>` of a tree, unnumbered first,
+/// then by subrelease; whether they exist is the caller's question.
+fn spec_dirs(root: &Path, pkg: &str) -> Vec<PathBuf> {
+    let specs = root.join("SPECS");
+    let mut nums: Vec<String> = fs::read_dir(&specs)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                .collect()
+        })
+        .unwrap_or_default();
+    nums.sort();
+    std::iter::once(specs.join(pkg)).chain(nums.iter().map(|n| specs.join(n).join(pkg))).collect()
+}
+
+/// Every copy of `SPECS/<rel>` that exists (`rel` = `python3/python3.spec`).
+fn spec_copies(root: &Path, rel: &str) -> Vec<PathBuf> {
+    let (pkg, file) = rel.split_once('/').unwrap_or((rel, ""));
+    spec_dirs(root, pkg).into_iter().map(|d| d.join(file)).filter(|p| p.is_file()).collect()
 }
 
 /// OpenJDK's configure detects "x86_64-pc-wsl" inside a WSL2 chroot and fails
 /// with "Incorrect wsl1 installation"; `--build=` overrides the auto-detected
-/// triplet.
+/// triplet. Its config.guess turns `*-linux-gnu` into `pc-wsl` when `uname -r`
+/// says "microsoft", and the chroot shares the host's kernel.
 ///
 /// Gated on the host actually being WSL2. On any other host the flag would be
 /// a gratuitous spec edit, and the five scripts all carried this guard.
@@ -1157,37 +1194,89 @@ fn openjdk_wsl2(c: &mut Ctx) -> Result<(), String> {
         );
         return Ok(());
     }
+    let sub = build_subrelease(c, &c.spec.tree(Tree::Release));
+    openjdk_build_flag(c, cascade_arch(), sub)
+}
+
+/// The architecture the cascade builds for. It is the host's by
+/// construction: build.rs refuses a request for any other architecture
+/// before the cascade starts, and emulated media (aarch64 on x86_64) take
+/// their own build path, which must apply this fixup with its own target
+/// arch (`openjdk_build_flag` takes it as an argument for that reason).
+fn cascade_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// Gives every openjdk spec of both trees `--build=<arch>-unknown-linux-gnu`,
+/// the subrelease copies (SPECS/90/openjdk) included: subrelease 90 builds
+/// openjdk21 0.0.1 from source, which Broadcom does not publish. A spec that
+/// already names a different `--build=` triplet is corrected.
+///
+/// A spec that runs configure without the anchor line is an error only when
+/// it builds at `sub` (it would fail hours in); one that does not build there
+/// is only reported.
+fn openjdk_build_flag(c: &mut Ctx, arch: &str, sub: Option<u32>) -> Result<(), String> {
+    let flag = format!("--build={arch}-unknown-linux-gnu");
     let mut done = 0;
-    for root in [c.spec.tree(Tree::Release), c.spec.tree(Tree::Common)] {
-        let dir = root.join("SPECS/openjdk");
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let path = e.path();
-            let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
-            if !(name.starts_with("openjdk") && name.ends_with(".spec")) {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
-            };
-            if !text.contains("sh ./configure") || text.contains("build=x86_64-unknown-linux-gnu") {
-                continue;
-            }
-            if c.dry {
-                c.say(&format!("  would add --build to {name}"));
+    let mut unanchored = Vec::new();
+    for tree in [Tree::Release, Tree::Common] {
+        let root = c.spec.tree(tree).to_path_buf();
+        for dir in spec_dirs(&root, "openjdk") {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for path in entries {
+                let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                if !(name.starts_with("openjdk") && name.ends_with(".spec")) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                if !text.contains("sh ./configure") || text.contains(&flag) {
+                    continue;
+                }
+                let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+                let out = match wrong_build_flag(&text) {
+                    Some(wrong) => text.replace(&wrong, &flag),
+                    None => text.replace(
+                        "--disable-warnings-as-errors\n",
+                        &format!("--disable-warnings-as-errors \\\n    {flag}\n"),
+                    ),
+                };
+                if out == text {
+                    let active = match (text.lines().find_map(|l| l.trim().strip_prefix("%global build_if").map(str::trim)), sub) {
+                        (Some(expr), Some(n)) => crate::sync::eval_build_if(expr, n).unwrap_or(true),
+                        _ => true,
+                    };
+                    if active {
+                        unanchored.push(shown);
+                    } else {
+                        c.say(&format!(
+                            "  warning: {shown} runs configure without a `--disable-warnings-as-errors` line for {flag}; \
+                             it does not build at this subrelease"
+                        ));
+                    }
+                    continue;
+                }
                 done += 1;
-                continue;
-            }
-            let out = text.replace(
-                "--disable-warnings-as-errors\n",
-                "--disable-warnings-as-errors \\\n    --build=x86_64-unknown-linux-gnu\n",
-            );
-            if out != text {
+                if c.dry {
+                    c.say(&format!("  would set {flag} in {shown}"));
+                    continue;
+                }
                 fs::write(&path, out).map_err(|x| format!("{}: {x}", path.display()))?;
-                c.say(&format!("  fixed {name}: added --build for WSL2"));
-                done += 1;
+                c.say(&format!("  fixed {shown}: {flag} for WSL2"));
             }
         }
+    }
+    // A spec this build compiles without the anchor would fail exactly as
+    // before, hours into the build: say so now.
+    if !unanchored.is_empty() {
+        return Err(format!(
+            "openjdk-wsl2-build-flag: {} run configure without a `--disable-warnings-as-errors` line to \
+             append {flag} to; configure would detect pc-wsl on this host",
+            unanchored.join(", ")
+        ));
     }
     if done == 0 {
         c.skip(
@@ -1196,6 +1285,13 @@ fn openjdk_wsl2(c: &mut Ctx) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The first `--build=<triplet>` token of a spec, when it has one.
+fn wrong_build_flag(text: &str) -> Option<String> {
+    let i = text.find("--build=")?;
+    let tok: String = text[i..].chars().take_while(|ch| !ch.is_whitespace() && *ch != '\\' && *ch != '"' && *ch != '\'').collect();
+    Some(tok)
 }
 
 /// Photon's spec checker rejects consecutive blank lines as a formatting error,
@@ -2495,17 +2591,9 @@ pub(crate) fn parse_rpm_name(file: &str) -> Option<(String, String, String)> {
 /// cannot be read or has a Release behind a macro: nothing is then decided on
 /// a guess.
 fn specs_named(release_tree: &Path, name: &str, sub: Option<u32>) -> Option<Vec<(bool, SpecFamilies, String)>> {
-    let specs = release_tree.join("SPECS");
-    let mut dirs = vec![specs.join(name)];
-    let mut subs: Vec<PathBuf> = fs::read_dir(&specs)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.is_empty() && n.chars().all(|x| x.is_ascii_digit())))
-        .map(|p| p.join(name))
-        .collect();
-    subs.sort();
-    dirs.extend(subs);
+    // an unreadable SPECS is "cannot decide", not "no such spec"
+    fs::read_dir(release_tree.join("SPECS")).ok()?;
+    let dirs = spec_dirs(release_tree, name);
     let file = format!("{name}.spec");
     let mut out = Vec::new();
     for d in dirs {
@@ -3134,18 +3222,7 @@ fn spec_declaring(release_tree: &Path, key: &str, subrelease: Option<u32>) -> Op
     if name.is_empty() || version.is_empty() || rel.is_empty() {
         return None;
     }
-    let specs = release_tree.join("SPECS");
-    let mut dirs = vec![specs.join(name)];
-    if let Ok(rd) = fs::read_dir(&specs) {
-        let mut subs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.is_empty() && n.chars().all(|x| x.is_ascii_digit())))
-            .map(|p| p.join(name))
-            .collect();
-        subs.sort();
-        dirs.extend(subs);
-    }
+    let dirs = spec_dirs(release_tree, name);
     let file = format!("{name}.spec");
     let mut found = Vec::new();
     for dir in dirs {
@@ -6081,6 +6158,98 @@ mod tests {
             spec_fixup(&mut c, Fixup::SssdSerialMakeInstall).unwrap();
         }
         assert!(seen.join("").contains("not in this tree"), "{seen:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Subrelease 90 builds SPECS/90/python3 and SPECS/90/openjdk: a fixup
+    /// that looked only at SPECS/<pkg> left openjdk21 0.0.1 failing configure
+    /// with "Incorrect wsl1 installation" in all 10 attempts (gate 57).
+    #[test]
+    fn a_fixup_reaches_every_subrelease_copy() {
+        let tmp = crate::safepath::test_base().join(format!("shk-fixsub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for d in ["5.0/SPECS/python3", "5.0/SPECS/90/python3", "5.0/SPECS/openjdk", "5.0/SPECS/90/openjdk"] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        fs::write(tmp.join("5.0/SPECS/python3/python3.spec"), "%make_build\n").unwrap();
+        fs::write(tmp.join("5.0/SPECS/90/python3/python3.spec"), "%make_build\n").unwrap();
+        let jdk = "sh ./configure \\\n    --disable-warnings-as-errors\n";
+        fs::write(tmp.join("5.0/SPECS/openjdk/openjdk21.spec"), jdk).unwrap();
+        fs::write(tmp.join("5.0/SPECS/90/openjdk/openjdk21.spec"), jdk).unwrap();
+        let s = spec_at(&tmp);
+        let mut seen = Vec::new();
+        {
+            let mut c = Ctx { spec: &s, dry: false, log: &mut |l: &str| seen.push(l.to_string()) };
+            spec_fixup(&mut c, Fixup::Python3PgoTestGenerators).unwrap();
+            openjdk_build_flag(&mut c, "x86_64", Some(90)).unwrap();
+        }
+        for f in ["SPECS/python3/python3.spec", "SPECS/90/python3/python3.spec"] {
+            assert!(fs::read_to_string(tmp.join("5.0").join(f)).unwrap().contains("PROFILE_TASK"), "{f}: {seen:?}");
+        }
+        for f in ["SPECS/openjdk/openjdk21.spec", "SPECS/90/openjdk/openjdk21.spec"] {
+            let t = fs::read_to_string(tmp.join("5.0").join(f)).unwrap();
+            assert!(t.ends_with("--disable-warnings-as-errors \\\n    --build=x86_64-unknown-linux-gnu\n"), "{f}: {t}");
+        }
+        // a second pass changes nothing and says so
+        seen.clear();
+        {
+            let mut c = Ctx { spec: &s, dry: false, log: &mut |l: &str| seen.push(l.to_string()) };
+            spec_fixup(&mut c, Fixup::Python3PgoTestGenerators).unwrap();
+            openjdk_build_flag(&mut c, "x86_64", Some(90)).unwrap();
+        }
+        assert_eq!(seen.iter().filter(|l| l.contains("already correct")).count(), 2, "{seen:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// An openjdk spec that runs configure without the anchor line would fail
+    /// hours later exactly as before: refused up front, naming the spec.
+    #[test]
+    fn an_openjdk_spec_without_the_anchor_is_refused() {
+        let tmp = crate::safepath::test_base().join(format!("shk-jdkanchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("5.0/SPECS/90/openjdk")).unwrap();
+        fs::write(tmp.join("5.0/SPECS/90/openjdk/openjdk21.spec"), "sh ./configure \\\n    --with-x\n").unwrap();
+        let s = spec_at(&tmp);
+        let mut c = Ctx { spec: &s, dry: false, log: &mut |_: &str| {} };
+        let e = openjdk_build_flag(&mut c, "x86_64", Some(90)).unwrap_err();
+        assert!(e.contains("SPECS/90/openjdk/openjdk21.spec"), "{e}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A spec inactive at the build's subrelease is only reported when it
+    /// lacks the anchor; a wrong `--build=` triplet is replaced, not kept.
+    #[test]
+    fn openjdk_specs_are_judged_at_the_build_subrelease_and_wrong_triplets_corrected() {
+        let tmp = crate::safepath::test_base().join(format!("shk-jdksub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for d in ["5.0/SPECS/openjdk", "5.0/SPECS/90/openjdk"] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        // inactive at 92, no anchor: warned, the build goes on
+        fs::write(tmp.join("5.0/SPECS/90/openjdk/openjdk21.spec"), "%global build_if %{photon_subrelease} <= 90\nsh ./configure \\\n    --with-x\n").unwrap();
+        // active, carrying another arch's triplet: corrected
+        fs::write(
+            tmp.join("5.0/SPECS/openjdk/openjdk21.spec"),
+            "%global build_if %{photon_subrelease} >= 91\nsh ./configure \\\n    --disable-warnings-as-errors \\\n    --build=aarch64-unknown-linux-gnu\n",
+        )
+        .unwrap();
+        let s = spec_at(&tmp);
+        let mut seen = Vec::new();
+        {
+            let mut c = Ctx { spec: &s, dry: false, log: &mut |l: &str| seen.push(l.to_string()) };
+            openjdk_build_flag(&mut c, "x86_64", Some(92)).unwrap();
+        }
+        assert!(seen.iter().any(|l| l.contains("warning: SPECS/90/openjdk/openjdk21.spec")), "{seen:?}");
+        let t = fs::read_to_string(tmp.join("5.0/SPECS/openjdk/openjdk21.spec")).unwrap();
+        assert!(t.contains("--build=x86_64-unknown-linux-gnu\n") && !t.contains("aarch64"), "{t}");
+        // at 90 the same anchorless spec builds: refused
+        let mut c = Ctx { spec: &s, dry: false, log: &mut |_: &str| {} };
+        assert!(openjdk_build_flag(&mut c, "x86_64", Some(90)).unwrap_err().contains("SPECS/90/openjdk/openjdk21.spec"));
+        // the target arch is the argument, not the binary's
+        fs::write(tmp.join("5.0/SPECS/90/openjdk/openjdk21.spec"), "sh ./configure \\\n    --disable-warnings-as-errors\n").unwrap();
+        let mut c = Ctx { spec: &s, dry: false, log: &mut |_: &str| {} };
+        openjdk_build_flag(&mut c, "aarch64", Some(90)).unwrap();
+        assert!(fs::read_to_string(tmp.join("5.0/SPECS/90/openjdk/openjdk21.spec")).unwrap().contains("--build=aarch64-unknown-linux-gnu\n"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

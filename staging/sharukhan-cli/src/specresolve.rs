@@ -416,6 +416,111 @@ fn choose_kernel_dir(what: &str, hits: &[String], sub: Option<u32>, flavour: &st
     Ok(Some(versions.remove(0).0))
 }
 
+/// The same in a git index (`GIT_INDEX_FILE`): the tree a patch leaves
+/// before it is checked out. The kernel directory must come from there, not
+/// from the revision the index started at: #36 removes SPECS/90/linux/linux.spec
+/// and builds subrelease 90 from SPECS/92/linux, so a directory read from
+/// origin/5.0 named a spec the patched tree no longer has (gate 57).
+pub fn kernel_dir_in_index(repo: &Path, index: &Path, sub: Option<u32>) -> Result<String, String> {
+    let listing = index_git(repo, index, &["ls-files", "--", "SPECS/"])
+        .ok_or_else(|| format!("{}: cannot list the index {}", repo.display(), index.display()))?;
+    let mut nums: Vec<String> = listing
+        .lines()
+        .filter_map(|l| l.strip_prefix("SPECS/")?.split('/').next().map(str::to_string))
+        .collect();
+    nums.sort();
+    nums.dedup();
+    // #393's rule: every building directory, the highest Version wins
+    kernel_dir_with(&format!("{} (patched index)", repo.display()), &nums, sub, "linux", &|rel| {
+        index_git(repo, index, &["show", &format!(":{rel}")])
+    })
+}
+
+/// The directories of a git index holding `<pkg>.spec`: `SPECS/<pkg>` and
+/// `SPECS/<n>/<pkg>`, unnumbered first, then by subrelease.
+pub fn spec_copies_in_index(repo: &Path, index: &Path, pkg: &str) -> Result<Vec<String>, String> {
+    let listing = index_git(repo, index, &["ls-files", "--", "SPECS/"])
+        .ok_or_else(|| format!("{}: cannot list the index {}", repo.display(), index.display()))?;
+    let file = format!("{pkg}/{pkg}.spec");
+    let mut out: Vec<String> = Vec::new();
+    let mut nums: Vec<String> = Vec::new();
+    for l in listing.lines() {
+        let Some(rest) = l.strip_prefix("SPECS/") else { continue };
+        if rest == file {
+            out.push(format!("SPECS/{pkg}"));
+        } else if let Some((n, tail)) = rest.split_once('/') {
+            if tail == file && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                nums.push(format!("SPECS/{n}/{pkg}"));
+            }
+        }
+    }
+    nums.sort();
+    out.extend(nums);
+    Ok(out)
+}
+
+/// [`single_spec_dir_with`] over a git index: for packages Photon builds
+/// from exactly one copy at a subrelease (the installer).
+pub fn spec_dir_in_index(repo: &Path, index: &Path, kind: &str, pkg: &str, sub: Option<u32>) -> Result<String, String> {
+    let listing = index_git(repo, index, &["ls-files", "--", "SPECS/"])
+        .ok_or_else(|| format!("{}: cannot list the index {}", repo.display(), index.display()))?;
+    let mut nums: Vec<String> = listing
+        .lines()
+        .filter_map(|l| l.strip_prefix("SPECS/")?.split('/').next().map(str::to_string))
+        .collect();
+    nums.sort();
+    nums.dedup();
+    single_spec_dir_with(&format!("{} (patched index)", repo.display()), kind, &nums, pkg, sub, &|rel| {
+        index_git(repo, index, &["show", &format!(":{rel}")])
+    })
+}
+
+fn index_git(repo: &Path, index: &Path, args: &[&str]) -> Option<String> {
+    let o = Command::new("git").arg("-C").arg(repo).env("GIT_INDEX_FILE", index).args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// The one directory among `SPECS/<pkg>` and `SPECS/<n>/<pkg>` whose
+/// `<pkg>.spec` builds `sub` (its `%global build_if`; none means every
+/// subrelease). A build_if with no subrelease to evaluate it is an error,
+/// never a guess; `kind` names the package in messages.
+fn single_spec_dir_with(
+    what: &str,
+    kind: &str,
+    specs_entries: &[String],
+    pkg: &str,
+    sub: Option<u32>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut nums: Vec<String> = specs_entries
+        .iter()
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .map(|n| format!("SPECS/{n}/{pkg}"))
+        .collect();
+    nums.sort();
+    let mut hits = Vec::new();
+    for d in std::iter::once(format!("SPECS/{pkg}")).chain(nums) {
+        let spec = format!("{d}/{pkg}.spec");
+        let Some(text) = read(&spec) else { continue };
+        let builds = match (text.lines().find_map(|l| l.trim().strip_prefix("%global build_if").map(str::trim)), sub) {
+            (None, _) => true,
+            (Some(expr), Some(sub)) => crate::sync::eval_build_if(expr, sub)
+                .ok_or_else(|| format!("{what}: {spec}: build_if '{expr}' is not a subrelease comparison"))?,
+            (Some(expr), None) => {
+                return Err(format!("{what}: {spec} builds only if '{expr}', and no photon-subrelease is known to decide it"))
+            }
+        };
+        if builds {
+            hits.push(d);
+        }
+    }
+    let at = sub.map(|s| format!("subrelease {s}")).unwrap_or_else(|| "this tree".into());
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        n => Err(format!("{what}: {n} {kind} directories build {at} ({}); expected one", hits.join(", "))),
+    }
+}
+
 /// Test fixture: 5.0 as vmware lays it out from subrelease 93 on (or as the
 /// single-source variant #36 leaves it), with Release lines and the 6.12
 /// specs' canister pin; build-config.json at subrelease `sub`.
@@ -553,6 +658,94 @@ mod tests {
     }
 
     use super::*;
+
+    /// A git repo whose HEAD has the stock 5.0 layout (6.1 in SPECS/90/linux
+    /// for <= 90, 6.12 in SPECS/92/linux for >= 91), plus the index `index`
+    /// with #36's layout (SPECS/90/linux/linux.spec gone, SPECS/92/linux for
+    /// every subrelease).
+    fn two_kernel_layouts(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let t = crate::safepath::test_base().join(format!("shk-kidx-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        for (d, b) in [("SPECS/90/linux", "<= 90"), ("SPECS/92/linux", ">= 91")] {
+            std::fs::create_dir_all(t.join(d)).unwrap();
+            std::fs::write(t.join(d).join("linux.spec"), format!("%global build_if %{{photon_subrelease}} {b}\nName: linux\n")).unwrap();
+        }
+        std::fs::write(t.join("SPECS/90/linux/linux-rt.spec"), "%global build_if %{photon_subrelease} <= 90\n").unwrap();
+        let g = |a: &[&str], idx: Option<&Path>| {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&t).args(a);
+            if let Some(i) = idx {
+                c.env("GIT_INDEX_FILE", i);
+            }
+            assert!(c.status().unwrap().success(), "{a:?}");
+        };
+        g(&["init", "-q"], None);
+        g(&["add", "-A"], None);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "stock"], None);
+        let index = t.join(".git/shk-test-index");
+        g(&["read-tree", "HEAD"], Some(&index));
+        g(&["rm", "--cached", "-q", "SPECS/90/linux/linux.spec"], Some(&index));
+        let single = t.join("single.spec");
+        std::fs::write(&single, "Name: linux\n%if 0%{?photon_subrelease} <= 90\nVersion: 6.1.196\n%endif\n").unwrap();
+        let blob = String::from_utf8(Command::new("git").arg("-C").arg(&t).args(["hash-object", "-w"]).arg(&single).output().unwrap().stdout).unwrap();
+        g(&["update-index", "--cacheinfo", &format!("100644,{},SPECS/92/linux/linux.spec", blob.trim())], Some(&index));
+        (t, index)
+    }
+
+    /// Gate 57: the sr90 equivalent ISO was refused with "no SPECS/90/linux/
+    /// linux.spec in the patched tree" - the directory came from origin/5.0,
+    /// where #36 has not removed it yet. Both layouts must resolve.
+    #[test]
+    fn the_kernel_directory_follows_the_patched_index_not_the_base() {
+        let (t, index) = two_kernel_layouts("follow");
+        // the stock layout, as the revision has it
+        assert_eq!(kernel_dir_at(&t, "HEAD", Some(90)).unwrap(), "SPECS/90/linux");
+        assert_eq!(kernel_dir_at(&t, "HEAD", Some(92)).unwrap(), "SPECS/92/linux");
+        // #36's layout, as the patched index has it
+        assert_eq!(kernel_dir_in_index(&t, &index, Some(90)).unwrap(), "SPECS/92/linux");
+        assert_eq!(kernel_dir_in_index(&t, &index, Some(92)).unwrap(), "SPECS/92/linux");
+        // the stock layout read from an index is the same answer as from the revision
+        let stock = t.join(".git/shk-stock-index");
+        assert!(Command::new("git").arg("-C").arg(&t).env("GIT_INDEX_FILE", &stock).args(["read-tree", "HEAD"]).status().unwrap().success());
+        assert_eq!(kernel_dir_in_index(&t, &stock, Some(90)).unwrap(), "SPECS/90/linux");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// The index answers with #393's rule: at 93 both SPECS/92/linux (6.12)
+    /// and SPECS/93/linux (7.3) build linux, and the highest Version wins.
+    #[test]
+    fn the_patched_index_keeps_the_highest_version_rule() {
+        let d = test_sr93_tree("idx", true, 93);
+        let g = |a: &[&str], idx: Option<&Path>| {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&d).args(a);
+            if let Some(i) = idx {
+                c.env("GIT_INDEX_FILE", i);
+            }
+            assert!(c.status().unwrap().success(), "{a:?}");
+        };
+        g(&["init", "-q"], None);
+        g(&["add", "-A"], None);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "sr93"], None);
+        let index = d.join(".git/shk-idx93");
+        g(&["read-tree", "HEAD"], Some(&index));
+        assert_eq!(kernel_dir_in_index(&d, &index, Some(93)).unwrap(), "SPECS/93/linux");
+        assert_eq!(kernel_dir_in_index(&d, &index, Some(92)).unwrap(), "SPECS/92/linux");
+        assert_eq!(kernel_dir_in_index(&d, &index, Some(90)).unwrap(), "SPECS/92/linux");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Negative control: an index with no kernel spec for the subrelease is
+    /// an error naming the patched index, never the base's directory.
+    #[test]
+    fn an_index_without_a_kernel_for_the_subrelease_is_refused() {
+        let (t, index) = two_kernel_layouts("none");
+        assert!(Command::new("git").arg("-C").arg(&t).env("GIT_INDEX_FILE", &index).args(["rm", "--cached", "-f", "-q", "SPECS/92/linux/linux.spec"]).status().unwrap().success());
+        let e = kernel_dir_in_index(&t, &index, Some(90)).unwrap_err();
+        assert!(e.contains("patched index") && e.contains("0 kernel directories build linux at subrelease 90"), "{e}");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
     use std::fs;
     #[test]
     fn from_subrelease_93_each_flavour_comes_from_its_highest_version() {
