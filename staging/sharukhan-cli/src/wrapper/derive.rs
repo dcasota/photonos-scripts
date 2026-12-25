@@ -537,9 +537,48 @@ mod controls {
         derive_text(base, p).unwrap_err().to_string()
     }
 
+    /// From 5.0 subrelease 93 on the pin script edits linux in SPECS/93/linux
+    /// and linux-esx in SPECS/92/linux: KDIR_ESX is resolved (or taken from
+    /// sharukhan), every linux-esx edit goes through it, and the
+    /// per-directory edits run in both directories.
+    #[test]
+    fn the_pin_script_edits_each_flavour_in_its_own_directory() {
+        let b = base();
+        assert!(!b.contains("\"$KDIR/linux-esx.spec"), "a linux-esx edit still goes through $KDIR");
+        assert!(b.contains("pin_727 \"$KDIR_ESX/linux-esx.spec\" \"$KDIR_ESX/linux-esx.spec.7.2.7.patch\""));
+        let start = b.find("pin_kernel_dir() {").unwrap();
+        let marker = "  echo \"[runPh7-2-7] kernel spec directory of linux-esx: $KDIR_ESX\"\nfi\n";
+        let end = start + b[start..].find(marker).expect("the KDIRS block") + marker.len();
+        let init = &b[start..end];
+        let run = |tree: &Path, env: &[(&str, &str)]| -> String {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c").arg(format!("set -eu\n{init}echo \"K=$KDIR E=$KDIR_ESX S=$KDIRS\"")).current_dir(tree);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            let o = cmd.output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").to_string()
+        };
+        let t93 = crate::specresolve::test_sr93_tree("pins93", false, 93);
+        assert_eq!(run(&t93, &[]), "K=SPECS/93/linux E=SPECS/92/linux S=SPECS/93/linux SPECS/92/linux");
+        // as sharukhan injects it: both given
+        assert_eq!(
+            run(&t93, &[("KDIR", "SPECS/93/linux"), ("KDIR_ESX", "SPECS/92/linux")]),
+            "K=SPECS/93/linux E=SPECS/92/linux S=SPECS/93/linux SPECS/92/linux"
+        );
+        let t92 = crate::specresolve::test_sr93_tree("pins92", false, 92);
+        assert_eq!(run(&t92, &[]), "K=SPECS/92/linux E=SPECS/92/linux S=SPECS/92/linux");
+        // an older sharukhan exporting KDIR alone: linux-esx resolved here
+        assert_eq!(run(&t92, &[("KDIR", "SPECS/92/linux")]), "K=SPECS/92/linux E=SPECS/92/linux S=SPECS/92/linux");
+        let _ = std::fs::remove_dir_all(&t93);
+        let _ = std::fs::remove_dir_all(&t92);
+    }
+
     /// The pin script's own resolver (`pin_kernel_dir`, for a run by hand)
-    /// and sharukhan's `kernel_dir` (what a build exports as KDIR) must name
-    /// the same directory, or fail together, for every layout and subrelease.
+    /// and sharukhan's `kernel_dir_for` (what a build exports as KDIR and
+    /// KDIR_ESX) must name the same directory, or fail together, for every
+    /// layout, subrelease and flavour.
     #[test]
     fn the_pin_scripts_kernel_directory_is_sharukhans() {
         let b = base();
@@ -547,6 +586,10 @@ mod controls {
         let end = start + b[start..].find("\nKDIRPY\n}\n").expect("its heredoc ends") + "\nKDIRPY\n}\n".len();
         let func = &b[start..end];
         let root = crate::safepath::test_base().join(format!("shk-kdir-{}", std::process::id()));
+        let shell_for = |tree: &Path, flavour: &str| -> (bool, String) {
+            let o = std::process::Command::new("sh").arg("-c").arg(format!("{func}pin_kernel_dir {flavour}")).current_dir(tree).output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
         let shell = |tree: &Path| -> (bool, String) {
             let o = std::process::Command::new("sh").arg("-c").arg(format!("{func}pin_kernel_dir")).current_dir(tree).output().unwrap();
             (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -558,7 +601,20 @@ mod controls {
             for (dir, build_if) in specs {
                 std::fs::create_dir_all(t.join(dir)).unwrap();
                 let head = if build_if.is_empty() { String::new() } else { format!("%global build_if {build_if}\n") };
-                std::fs::write(t.join(dir).join("linux.spec"), format!("{head}Name: linux\nVersion: 6.12.1\n")).unwrap();
+                // SPECS/93/linux is 5.0's linux 7.3 alone; elsewhere both flavours
+                // at one version, and the single-source spec picks it by subrelease
+                if dir.ends_with("93/linux") {
+                    std::fs::write(t.join(dir).join("linux.spec"), format!("{head}Name: linux\nVersion: 7.3.9\n")).unwrap();
+                    continue;
+                }
+                let ver = if name == "sr93-single" {
+                    "%if 0%{?photon_subrelease} <= 90\nVersion: 6.1.196\n%else\nVersion: 6.12.123\n%endif\n".to_string()
+                } else {
+                    "Version: 6.12.1\n".to_string()
+                };
+                for f in ["linux", "linux-esx"] {
+                    std::fs::write(t.join(dir).join(format!("{f}.spec")), format!("{head}Name: {f}\n{ver}")).unwrap();
+                }
             }
             if let Some(n) = sub {
                 crate::specresolve::test_release_config(&t, n);
@@ -578,21 +634,42 @@ mod controls {
             ("negated", vec![("SPECS/linux", "!(%{photon_subrelease} < 92)"), ("SPECS/91/linux", "%{photon_subrelease} == 91 || %{photon_subrelease} == 90")]),
             ("ambiguous", vec![("SPECS/linux", ""), ("SPECS/92/linux", "%{photon_subrelease} >= 92")]),
             ("unparseable", vec![("SPECS/92/linux", "%{with_kernel}")]),
+            // 5.0 from subrelease 93: linux in two directories, the highest Version wins
+            (
+                "sr93",
+                vec![
+                    ("SPECS/90/linux", "%{photon_subrelease} <= 90"),
+                    ("SPECS/92/linux", "%{photon_subrelease} >= 91"),
+                    ("SPECS/93/linux", "%{photon_subrelease} >= 93"),
+                ],
+            ),
+            ("sr93-single", vec![("SPECS/92/linux", ""), ("SPECS/93/linux", "%{photon_subrelease} >= 93")]),
+            // two directories at one Version: refused by both
+            ("sr93-tie", vec![("SPECS/92/linux", "%{photon_subrelease} >= 91"), ("SPECS/94/linux", "%{photon_subrelease} >= 93")]),
         ];
         let mut compared = 0;
         for (name, specs) in &layouts {
             for sub in [90u32, 91, 92, 93] {
                 let t = tree(name, specs, Some(sub));
-                let rust = crate::specresolve::kernel_dir(&t, Some(sub));
-                let (ok, out) = shell(&t);
-                match rust {
-                    Ok(d) => assert!(ok && out == d, "{name} sr{sub}: sharukhan {d}, pin script ok={ok} '{out}'"),
-                    Err(e) => assert!(!ok && out.is_empty(), "{name} sr{sub}: sharukhan refuses ({e}), pin script ok={ok} '{out}'"),
+                for flavour in ["linux", "linux-esx"] {
+                    let rust = crate::specresolve::kernel_dir_for(&t, Some(sub), flavour);
+                    let (ok, out) = if flavour == "linux" { shell(&t) } else { shell_for(&t, flavour) };
+                    match rust {
+                        Ok(d) => assert!(ok && out == d, "{name} sr{sub} {flavour}: sharukhan {d}, pin script ok={ok} '{out}'"),
+                        Err(e) => assert!(!ok && out.is_empty(), "{name} sr{sub} {flavour}: sharukhan refuses ({e}), pin script ok={ok} '{out}'"),
+                    }
+                    compared += 1;
                 }
-                compared += 1;
             }
         }
-        assert_eq!(compared, 20);
+        assert_eq!(compared, 64);
+        // the sr93 layouts at 93: linux 7.3.9 from SPECS/93, linux-esx from SPECS/92
+        for name in ["sr93", "sr93-single"] {
+            let t = root.join(name);
+            assert_eq!(shell(&t), (true, "SPECS/93/linux".to_string()), "{name}");
+            assert_eq!(shell_for(&t, "linux-esx"), (true, "SPECS/92/linux".to_string()), "{name}");
+        }
+        assert!(!shell(&root.join("sr93-tie")).0);
         // a tree without any kernel spec: the pin script has none and goes on
         // (a helper pre-pass); sharukhan never builds such a tree
         let t = tree("none", &[], Some(92));

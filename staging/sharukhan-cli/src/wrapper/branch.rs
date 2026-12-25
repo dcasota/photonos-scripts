@@ -545,7 +545,7 @@ mod tests {
         g(&["commit", "-q", "-m", "sr91"]);
         g(&["update-ref", "refs/remotes/origin/experimental/linux-7.3-rc4", "HEAD"]);
         let e = verify(&dir, &p).unwrap_err().to_string();
-        assert!(e.contains("2 kernel directories build subrelease 91"), "{e}");
+        assert!(e.contains("2 kernel directories build linux at subrelease 91"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     const FIPS_JSON: &str = r#"{

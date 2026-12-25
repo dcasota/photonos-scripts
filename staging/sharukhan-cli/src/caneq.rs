@@ -739,10 +739,15 @@ pub fn regenerate(r: &Request, log: &mut dyn FnMut(&str)) -> Result<String, Stri
         git(&tree, &["add", "-A"])?;
         git(&tree, &["-c", &format!("user.name={}", r.author.name), "-c", &format!("user.email={}", r.author.email), "commit", "-q", "-m", "variant baseline"])?;
         let sub = crate::specresolve::tree_subrelease(&tree).ok_or("the tree has no photon-subrelease")?;
-        let kdir = crate::specresolve::kernel_dir(&tree, Some(sub))?;
         let read = |p: &str| fs::read_to_string(tree.join(p)).map_err(|e| format!("{p}: {e}"));
         let mut edited = Vec::new();
+        let mut kdirs: Vec<String> = Vec::new();
         for flavour in ["linux", "linux-esx"] {
+            // each flavour from the directory it is built from
+            let kdir = crate::specresolve::kernel_dir_for(&tree, Some(sub), flavour)?;
+            if !kdirs.contains(&kdir) {
+                kdirs.push(kdir.clone());
+            }
             let (spec, pre, clog) = kernel_files(&tree, &kdir, flavour, sub)?;
             let ver = version_of(&read(&spec)?, sub).map_err(|e| format!("{spec}: {e}"))?;
             let mut p = read(&pre)?;
@@ -854,7 +859,10 @@ pub fn regenerate(r: &Request, log: &mut dyn FnMut(&str)) -> Result<String, Stri
         }
         log(&format!("  check_spec: exit 0 at subrelease(s) {}", subs.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
         // index lines carry blob hashes that churn on every base move
-        let diff = git(&tree, &["diff", "--", &format!("{kdir}/")])?;
+        let paths: Vec<String> = kdirs.iter().map(|d| format!("{d}/")).collect();
+        let mut args: Vec<&str> = vec!["diff", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let diff = git(&tree, &args)?;
         Ok(diff.lines().filter(|l| !l.starts_with("index ") && !l.starts_with("diff --git")).map(|l| format!("{l}\n")).collect())
     })();
     let _ = git(r.repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);

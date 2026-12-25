@@ -986,12 +986,15 @@ pub fn purged_before_phase_b(name: &str, nevr: &str) -> bool {
 ///
 /// Read from the specs rather than assumed, because the Releases move with
 /// every rebase and a hardcoded pair is wrong the moment one does.
-/// `kernel_specs` is the kernel spec directory of the tree (`kernel_dir`),
-/// `sub` the subrelease the build reads it as.
-pub fn kernel_flavour_nevrs(kernel_specs: &Path, sub: Option<u32>) -> Vec<(String, String)> {
+/// `kernel_specs` are the kernel spec directories of the tree
+/// (`kernel_dirs`), `sub` the subrelease the build reads them as.
+pub fn kernel_flavour_nevrs(kernel_specs: &crate::specresolve::KernelDirs, sub: Option<u32>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let read = crate::specresolve::dir_reader(kernel_specs);
-    for flavour in ["linux", "linux-esx"] {
+    // every directory a flavour builds from: from 5.0 subrelease 93 on linux
+    // builds twice (7.3 and 6.12), and a stale RPM of either is stale
+    for (flavour, dir) in &kernel_specs.building {
+        let flavour = flavour.as_str();
+        let read = crate::specresolve::dir_reader(dir);
         let Some(text) = crate::specresolve::resolve(&read, &format!("{flavour}.spec"), sub) else {
             continue;
         };
@@ -1938,6 +1941,32 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// From 5.0 subrelease 93 on linux 7.3 pins no canister and linux-esx
+    /// 6.12 its own: the build's pin is linux-esx's, and a canister either
+    /// flavour pins stays in the stage.
+    #[test]
+    fn the_canister_pin_is_read_per_flavour_from_subrelease_93() {
+        let (mut c, root) = plan_cfg("pin93");
+        c.photon_tree = crate::specresolve::test_sr93_tree("pin93", false, 93);
+        c.subrelease = None;
+        assert_eq!(spec_canister_pin(&c).as_deref(), Some("6.12.60-18.2.ph5"));
+        c.subrelease = Some(90);
+        assert_eq!(spec_canister_pin(&c), None, "the 6.1 fixture pins none");
+        let stage = root.join("stage");
+        let rpms = stage.join("RPMS/x86_64");
+        fs::create_dir_all(&rpms).unwrap();
+        for n in ["linux-fips-canister-6.12.60-18.2.ph5.x86_64.rpm", "linux-fips-canister-7.3.9-1.ph5.x86_64.rpm", "linux-fips-canister-6.12.107-11.ph5.x86_64.rpm"] {
+            fs::write(rpms.join(n), "").unwrap();
+        }
+        let want = vec!["6.12.60-18.2.ph5".to_string(), "7.3.9-1.ph5".to_string()];
+        let moved = vault_mismatched_canisters(&stage, &want);
+        assert_eq!(moved, vec!["linux-fips-canister-6.12.107-11.ph5.x86_64.rpm".to_string()]);
+        assert!(rpms.join("linux-fips-canister-6.12.60-18.2.ph5.x86_64.rpm").is_file());
+        assert!(rpms.join("linux-fips-canister-7.3.9-1.ph5.x86_64.rpm").is_file());
+        let _ = fs::remove_dir_all(&c.photon_tree);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// The 2026-09-26 contamination, as `git status --porcelain` showed it.
     #[test]
     fn a_foreign_edit_in_the_common_tree_is_named() {
@@ -2389,7 +2418,7 @@ mod tests {
             "Version:        6.12.107\nRelease:        %{kver_rel}\n",
         )
         .unwrap();
-        let got = kernel_flavour_nevrs(&tmp, Some(92));
+        let got = kernel_flavour_nevrs(&crate::specresolve::KernelDirs::same(&tmp), Some(92));
         assert_eq!(
             got.len(),
             1,
@@ -2779,7 +2808,11 @@ pub fn embedded_applies_over(cfg: &Config, variant: &Path) -> (bool, String) {
 /// 6.12.60 on the first segment.
 ///
 /// Moved, not deleted: a canister costs ~90 minutes to reproduce.
-pub fn vault_mismatched_canisters(stage: &Path, want: &str) -> Vec<String> {
+///
+/// `want` holds every canister a kernel flavour of this build pins: from 5.0
+/// subrelease 93 on linux (7.3) pins none and linux-esx (6.12) its own, and a
+/// canister either flavour links is not mismatched.
+pub fn vault_mismatched_canisters(stage: &Path, want: &[String]) -> Vec<String> {
     let aside = stage.join("canister-aside");
     let mut moved = Vec::new();
     for p in find_files_rec(&stage.join("RPMS"), "linux-fips-canister", ".rpm") {
@@ -2788,7 +2821,7 @@ pub fn vault_mismatched_canisters(stage: &Path, want: &str) -> Vec<String> {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        if name.contains(want) {
+        if want.iter().any(|w| name.contains(w.as_str())) {
             continue;
         }
         if fs::create_dir_all(&aside).is_err() {
@@ -2803,24 +2836,40 @@ pub fn vault_mismatched_canisters(stage: &Path, want: &str) -> Vec<String> {
 
 /// The canister NEVR a build will actually consume: the spec's
 /// `fips_canister_version` pin, read from the tree rather than written down.
+/// The first flavour that pins one (`kernel_canister_pins`): linux's up to
+/// 5.0 subrelease 92, where both flavours share a directory and a pin; from 93
+/// on linux-esx's, because linux 7.3 links no canister.
 pub fn spec_canister_pin(cfg: &Config) -> Option<String> {
     // Without a subrelease the single-source spec keeps both kernels' includes
     // and the first pin - the 6.1 kernel's - would win. No answer beats the
     // wrong kernel's canister.
     let subrelease = cfg.build_subrelease()?;
-    let dir = cfg.photon_tree.join(crate::specresolve::kernel_dir(&cfg.photon_tree, Some(subrelease)).ok()?);
-    let text = crate::specresolve::resolve(
-        &crate::specresolve::dir_reader(&dir),
-        "linux.spec",
-        Some(subrelease),
-    );
-    text.and_then(|t| {
-        t.lines()
-            .map(str::trim)
-            .find(|l| l.starts_with("%define fips_canister_version"))
-            .and_then(|l| l.split_whitespace().nth(2))
-            .map(str::to_string)
-    })
+    let dirs = crate::specresolve::kernel_dirs(&cfg.photon_tree, Some(subrelease)).ok()?;
+    kernel_canister_pins(&dirs, Some(subrelease)).into_iter().next()
+}
+
+/// The `fips_canister_version` pin of each kernel flavour, linux first,
+/// without repeats; each flavour read from its own directory.
+pub fn kernel_canister_pins(dirs: &crate::specresolve::KernelDirs, subrelease: Option<u32>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for flavour in ["linux", "linux-esx"] {
+        let text = crate::specresolve::resolve(&crate::specresolve::dir_reader(dirs.dir(flavour)), &format!("{flavour}.spec"), subrelease);
+        if let Some(pin) = text.as_deref().and_then(canister_pin_in) {
+            if !out.contains(&pin) {
+                out.push(pin);
+            }
+        }
+    }
+    out
+}
+
+/// The `%define fips_canister_version` value of a resolved spec.
+pub fn canister_pin_in(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("%define fips_canister_version"))
+        .and_then(|l| l.split_whitespace().nth(2))
+        .map(str::to_string)
 }
 
 /// Whether `patch` applies to `base_ref` as committed, whatever state the

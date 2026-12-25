@@ -219,10 +219,11 @@ pub struct Specs {
 }
 
 impl Specs {
-    /// The kernel specs of `tree` at its subrelease (`specresolve::kernel_dir`).
+    /// The kernel specs of `tree` at its subrelease, each flavour from the
+    /// directory it is built from (`specresolve::kernel_dirs`).
     pub fn under(tree: &Path) -> Result<Specs, String> {
-        let k = tree.join(crate::specresolve::kernel_dir(tree, crate::specresolve::tree_subrelease(tree))?);
-        Ok(Specs { linux: k.join("linux.spec"), linux_esx: k.join("linux-esx.spec") })
+        let k = crate::specresolve::kernel_dirs(tree, crate::specresolve::tree_subrelease(tree))?;
+        Ok(Specs { linux: k.spec("linux"), linux_esx: k.spec("linux-esx") })
     }
 }
 

@@ -76,10 +76,10 @@ pub fn class_of(mode: &str) -> &str {
 /// declare, read from the specs as the subrelease sees them. The canister is
 /// left out: it is not a kernel, and which canister the stage may hold is
 /// decided by the canister pin (`vault_mismatched_canisters`).
-pub fn kernel_families(specs_linux: &Path, subrelease: Option<u32>) -> BTreeSet<String> {
-    let read = crate::specresolve::dir_reader(specs_linux);
+pub fn kernel_families(specs: &crate::specresolve::KernelDirs, subrelease: Option<u32>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for flavour in ["linux", "linux-esx"] {
+    for (flavour, dir) in &specs.building {
+        let read = crate::specresolve::dir_reader(dir);
         let Some(text) = crate::specresolve::resolve(&read, &format!("{flavour}.spec"), subrelease)
         else {
             continue;
@@ -177,7 +177,7 @@ pub struct Inputs {
 /// None when the kernel spec directory cannot be read: no key, no reuse.
 #[allow(clippy::too_many_arguments)]
 pub fn inputs(
-    specs_linux: &Path,
+    specs: &crate::specresolve::KernelDirs,
     subrelease: Option<u32>,
     patches: &[(&str, &str)],
     canister: Option<&str>,
@@ -186,11 +186,15 @@ pub fn inputs(
     arch: &str,
     stage: &Path,
 ) -> Option<Inputs> {
-    let spec_hash = crate::buildexec::spec_dir_hash(specs_linux)?;
-    let read = crate::specresolve::dir_reader(specs_linux);
+    // one directory hashes as it always has; two (each flavour from its own)
+    // hash as the directories' hashes in flavour order
+    let hashes: Option<Vec<String>> = specs.distinct().into_iter().map(crate::buildexec::spec_dir_hash).collect();
+    let hashes = hashes?;
+    let spec_hash = if hashes.len() == 1 { hashes[0].clone() } else { sha256::bytes(hashes.join("\n").as_bytes()) };
     let mut brs = BTreeSet::new();
     let mut read_any = false;
-    for flavour in ["linux", "linux-esx"] {
+    for (flavour, dir) in &specs.building {
+        let read = crate::specresolve::dir_reader(dir);
         if let Some(t) = crate::specresolve::resolve(&read, &format!("{flavour}.spec"), subrelease)
         {
             read_any = true;
@@ -840,7 +844,7 @@ BuildRequires: gcc\nBuildRequires: openssl-devel\n%package devel\n";
     fn inp(specs: &Path, stage: &Path, patch: &str, canister: &str, mode: &str) -> Inputs {
         let macros = vec![format!("fips_canister_override {canister}")];
         inputs(
-            specs,
+            &crate::specresolve::KernelDirs::same(specs),
             None,
             &[("canister-equivalent", patch)],
             Some(canister),
@@ -862,7 +866,7 @@ BuildRequires: gcc\nBuildRequires: openssl-devel\n%package devel\n";
         let fams = {
             let t = tmp("fam");
             let (specs, _) = tree(&t.0);
-            kernel_families(&specs, None)
+            kernel_families(&crate::specresolve::KernelDirs::same(&specs), None)
         };
         assert!(
             fams.contains("linux-esx-devel") && fams.contains("bpftool"),
@@ -1119,7 +1123,7 @@ BuildRequires: gcc\nBuildRequires: openssl-devel\n%package devel\n";
         let t = tmp("leak");
         let (specs, stage) = tree(&t.0);
         let root = t.0.join(STORE_DIR).join("5.0");
-        let fams = kernel_families(&specs, None);
+        let fams = kernel_families(&crate::specresolve::KernelDirs::same(&specs), None);
         let mut log = Vec::new();
         let mut say = |l: &str| log.push(l.to_string());
         let kernels = |stage: &Path| -> Vec<String> {
@@ -1200,7 +1204,7 @@ BuildRequires: gcc\nBuildRequires: openssl-devel\n%package devel\n";
         let t = tmp("unrec");
         let (specs, stage) = tree(&t.0);
         let root = t.0.join(STORE_DIR).join("5.0");
-        let fams = kernel_families(&specs, None);
+        let fams = kernel_families(&crate::specresolve::KernelDirs::same(&specs), None);
         let mut say = |_: &str| {};
         let k = put(&stage, "linux-6.12.111-4.ph5.x86_64.rpm", "EQ?");
         let p = put(&stage, "linux-6.12.111-3.ph5.x86_64.rpm", "PRE?");
@@ -1222,7 +1226,7 @@ BuildRequires: gcc\nBuildRequires: openssl-devel\n%package devel\n";
         let t = tmp("dry");
         let (specs, stage) = tree(&t.0);
         let root = t.0.join(STORE_DIR).join("5.0");
-        let fams = kernel_families(&specs, None);
+        let fams = kernel_families(&crate::specresolve::KernelDirs::same(&specs), None);
         let mut log = Vec::new();
         let mut say = |l: &str| log.push(l.to_string());
         let p = put(&stage, "linux-6.12.111-3.ph5.x86_64.rpm", "PRE");

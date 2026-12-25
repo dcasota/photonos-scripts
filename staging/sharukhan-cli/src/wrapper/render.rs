@@ -458,8 +458,11 @@ pub fn kernel_fips(c: &Ctx) -> String {
         format!("{func}() {{"),
         "  spec=\"$1\"".into(),
         "  [ -f \"$spec\" ] || return 0".into(),
-        format!("  [ -f \"$KDIR/{}\" ] || {{ echo \"[{tag}] ERROR: $KDIR/{} missing\" 1>&2; return 1; }}", f.manifest, f.manifest),
-        format!("  python3 - \"$spec\" \"$KDIR/{}\" \"{}\" << '{FIPS_EOF}'", f.manifest, f.lkcm_version),
+        // the manifest beside the flavour's own spec: from 5.0 subrelease 93
+        // on the two flavours are in different kernel directories
+        "  kd=\"${spec%/*}\"".into(),
+        format!("  [ -f \"$kd/{}\" ] || {{ echo \"[{tag}] ERROR: $kd/{} missing\" 1>&2; return 1; }}", f.manifest, f.manifest),
+        format!("  python3 - \"$spec\" \"$kd/{}\" \"{}\" << '{FIPS_EOF}'", f.manifest, f.lkcm_version),
     ]);
     v.extend(FIPS_SPEC_EDIT.lines().map(str::to_string));
     v.extend([
