@@ -351,6 +351,10 @@ fn kernel_patch(c: &Ctx, k: &KernelPatch) -> Vec<String> {
     v
 }
 
+/// The one installer spec a profile's installer pins edit. The media gate
+/// counts their Release bumps only for a row whose installer is this spec.
+pub const INSTALLER_PIN_SPEC: &str = "SPECS/photon-os-installer/photon-os-installer.spec";
+
 fn installer_patches(c: &Ctx) -> Option<Vec<String>> {
     let ip = c.profile.installer_patches.as_ref()?;
     let tag = c.tag();
@@ -358,7 +362,7 @@ fn installer_patches(c: &Ctx) -> Option<Vec<String>> {
     let mut v: Vec<String> = ip.comment.iter().map(|l| format!("# {l}")).collect();
     v.extend([
         format!("{func}() {{"),
-        "  spec=\"SPECS/photon-os-installer/photon-os-installer.spec\"".into(),
+        format!("  spec=\"{INSTALLER_PIN_SPEC}\""),
         "  [ -f \"$spec\" ] || return 0".into(),
         "  python3 - \"$spec\" << 'PY'".into(),
         "import re, sys".into(),

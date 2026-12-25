@@ -1190,8 +1190,9 @@ fn kernel_nevr_from_index(
             .map_err(|e| format!("{}: {e}", embedded.display()))?;
             run(&["apply", "--cached", &embedded.to_string_lossy()])?;
         }
-        // the kernel directory of the revision the index starts from
-        let kdir = crate::specresolve::kernel_dir_at(&cfg.photon_tree, &format!("origin/{}", cfg.release), sub)?;
+        // the kernel directory of the PATCHED index: a variant may move the
+        // kernel (#36 builds subrelease 90 from SPECS/92/linux)
+        let kdir = crate::specresolve::kernel_dir_in_index(&cfg.photon_tree, &index, sub)?;
         let read = crate::specresolve::git_reader(&cfg.photon_tree, "", &kdir, Some(&index));
         let text = crate::specresolve::resolve(&read, "linux.spec", sub)
             .ok_or_else(|| format!("no {kdir}/linux.spec in the patched tree"))?;
