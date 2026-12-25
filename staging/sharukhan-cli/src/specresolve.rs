@@ -215,21 +215,36 @@ pub fn field(text: &str, key: &str) -> Option<String> {
         .map(|l| l[key.len()..].trim().to_string())
 }
 
-/// `photon-subrelease` from a tree's build-config.json.
 /// The kernel spec directory of a release tree at subrelease `sub`, relative
-/// to the tree: `SPECS/linux` or `SPECS/<n>/linux`, whichever's linux.spec
-/// builds `sub` (its `%global build_if`; none means every subrelease).
-/// Exactly one must: upstream moves the kernel between these (6.12.113 went
-/// to SPECS/92/linux in preparation for a new kernel in SPECS/linux), and a
-/// path written into the code checks the wrong kernel or none.
+/// to the tree: the directory `linux` is built from (`kernel_dir_for`).
 pub fn kernel_dir(tree: &Path, sub: Option<u32>) -> Result<String, String> {
+    kernel_dir_for(tree, sub, "linux")
+}
+
+/// The kernel spec directory a kernel `flavour` (`linux`, `linux-esx`) is
+/// built from at subrelease `sub`, relative to the tree: `SPECS/linux` or
+/// `SPECS/<n>/linux`, whichever's `<flavour>.spec` builds `sub` (its
+/// `%global build_if`; none means every subrelease). Upstream moves the
+/// kernel between these (6.12.113 went to SPECS/92/linux in preparation for a
+/// new kernel in SPECS/linux), and a path written into the code checks the
+/// wrong kernel or none.
+///
+/// More than one directory may build a flavour: from subrelease 93 on, 5.0
+/// builds `linux` from SPECS/93/linux (7.3) while SPECS/92/linux, which builds
+/// from 91 on, still carries `linux` and `linux-esx` (6.12). Photon's build
+/// then takes the highest Version of a package (SpecData sorts a package's
+/// specs by version, newest first), so this does too: `linux` from SPECS/93,
+/// `linux-esx` from SPECS/92. Two directories at the same Version, or one
+/// whose Version cannot be read, are refused - Photon's choice between them is
+/// not decided by the spec, and guessing checks the wrong kernel.
+pub fn kernel_dir_for(tree: &Path, sub: Option<u32>, flavour: &str) -> Result<String, String> {
     let nums: Vec<String> = std::fs::read_dir(tree.join("SPECS"))
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
         .unwrap_or_default();
-    kernel_dir_with(&tree.display().to_string(), &nums, sub, &|rel| std::fs::read_to_string(tree.join(rel)).ok())
+    kernel_dir_with(&tree.display().to_string(), &nums, sub, flavour, &|rel| std::fs::read_to_string(tree.join(rel)).ok())
 }
 
-/// The same at a revision of a git repository.
+/// The same at a revision of a git repository, for `linux`.
 pub fn kernel_dir_at(repo: &Path, rev: &str, sub: Option<u32>) -> Result<String, String> {
     let git = |args: &[&str]| -> Option<String> {
         let o = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
@@ -240,10 +255,78 @@ pub fn kernel_dir_at(repo: &Path, rev: &str, sub: Option<u32>) -> Result<String,
         .lines()
         .filter_map(|l| l.strip_prefix("SPECS/").map(str::to_string))
         .collect();
-    kernel_dir_with(&format!("{}@{rev}", repo.display()), &nums, sub, &|rel| git(&["show", &format!("{rev}:{rel}")]))
+    kernel_dir_with(&format!("{}@{rev}", repo.display()), &nums, sub, "linux", &|rel| git(&["show", &format!("{rev}:{rel}")]))
 }
 
-fn kernel_dir_with(what: &str, specs_entries: &[String], sub: Option<u32>, read: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+/// The kernel spec directories of both flavours at a subrelease, absolute.
+/// They are one directory except where two kernel directories build the
+/// subrelease (`kernel_dir_for`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelDirs {
+    pub linux: std::path::PathBuf,
+    pub linux_esx: std::path::PathBuf,
+}
+
+impl KernelDirs {
+    /// Both flavours in one directory, as every tree up to subrelease 92 has
+    /// them.
+    pub fn same(dir: &Path) -> KernelDirs {
+        KernelDirs { linux: dir.to_path_buf(), linux_esx: dir.to_path_buf() }
+    }
+
+    /// The directory of `flavour` (`linux` or `linux-esx`).
+    pub fn dir(&self, flavour: &str) -> &Path {
+        if flavour == "linux-esx" {
+            &self.linux_esx
+        } else {
+            &self.linux
+        }
+    }
+
+    /// `<flavour>.spec` in its directory.
+    pub fn spec(&self, flavour: &str) -> std::path::PathBuf {
+        self.dir(flavour).join(format!("{flavour}.spec"))
+    }
+
+    /// The distinct directories, `linux`'s first.
+    pub fn distinct(&self) -> Vec<&Path> {
+        let mut v = vec![self.linux.as_path()];
+        if self.linux_esx != self.linux {
+            v.push(self.linux_esx.as_path());
+        }
+        v
+    }
+}
+
+/// Both flavours' directories of `tree` at `sub`. `linux` is required; a
+/// tree in which no directory builds `linux-esx` keeps it beside `linux`, so
+/// a reader of linux-esx.spec finds no file there rather than another
+/// kernel's.
+pub fn kernel_dirs(tree: &Path, sub: Option<u32>) -> Result<KernelDirs, String> {
+    let linux = tree.join(kernel_dir_for(tree, sub, "linux")?);
+    let nums: Vec<String> = std::fs::read_dir(tree.join("SPECS"))
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    let esx = kernel_dir_hits(&tree.display().to_string(), &nums, sub, "linux-esx", &|rel| std::fs::read_to_string(tree.join(rel)).ok())?;
+    let linux_esx = match esx {
+        Some(d) => tree.join(d),
+        None => linux.clone(),
+    };
+    Ok(KernelDirs { linux, linux_esx })
+}
+
+fn kernel_dir_with(what: &str, specs_entries: &[String], sub: Option<u32>, flavour: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    match kernel_dir_hits(what, specs_entries, sub, flavour, read)? {
+        Some(d) => Ok(d),
+        None => Err(format!(
+            "{what}: 0 kernel directories build {flavour} at subrelease {}; expected one",
+            sub.map(|s| s.to_string()).unwrap_or_default()
+        )),
+    }
+}
+
+/// The directory `flavour` is built from, None when no directory builds it.
+fn kernel_dir_hits(what: &str, specs_entries: &[String], sub: Option<u32>, flavour: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
     let sub = sub.ok_or_else(|| format!("{what}: no photon-subrelease to choose the kernel directory with"))?;
     let mut nums: Vec<String> = specs_entries
         .iter()
@@ -253,7 +336,7 @@ fn kernel_dir_with(what: &str, specs_entries: &[String], sub: Option<u32>, read:
     nums.sort();
     let mut hits = Vec::new();
     for d in std::iter::once("SPECS/linux".to_string()).chain(nums) {
-        let spec = format!("{d}/linux.spec");
+        let spec = format!("{d}/{flavour}.spec");
         let Some(text) = read(&spec) else { continue };
         let builds = match text.lines().find_map(|l| l.trim().strip_prefix("%global build_if").map(str::trim)) {
             None => true,
@@ -264,10 +347,38 @@ fn kernel_dir_with(what: &str, specs_entries: &[String], sub: Option<u32>, read:
             hits.push(d);
         }
     }
-    match hits.len() {
-        1 => Ok(hits.remove(0)),
-        n => Err(format!("{what}: {n} kernel directories build subrelease {sub} ({}); expected one", hits.join(", "))),
+    if hits.len() <= 1 {
+        return Ok(hits.pop());
     }
+    // several directories build the flavour: the highest Version is the one
+    // built, as Photon's SpecData decides it
+    let mut versions: Vec<(String, String)> = Vec::new();
+    for d in &hits {
+        let dread = |n: &str| read(&format!("{d}/{n}"));
+        let v = resolve(&dread, &format!("{flavour}.spec"), Some(sub))
+            .and_then(|t| field(&t, "Version:"))
+            .filter(|v| !v.is_empty() && !v.contains('%'))
+            .ok_or_else(|| {
+                format!(
+                    "{what}: {} kernel directories build {flavour} at subrelease {sub} ({}), and {d}/{flavour}.spec has no readable Version to choose by",
+                    hits.len(),
+                    hits.join(", ")
+                )
+            })?;
+        versions.push((d.clone(), v));
+    }
+    versions.sort_by(|a, b| crate::buildexec::vercmp(&b.1, &a.1));
+    if crate::buildexec::vercmp(&versions[0].1, &versions[1].1) == std::cmp::Ordering::Equal {
+        return Err(format!(
+            "{what}: {} kernel directories build {flavour} at subrelease {sub} ({}) and {} and {} are both at {}; expected one highest",
+            hits.len(),
+            hits.join(", "),
+            versions[0].0,
+            versions[1].0,
+            versions[0].1
+        ));
+    }
+    Ok(Some(versions.remove(0).0))
 }
 
 /// Test fixtures: a release tree's minimal build-config.json (subrelease and
@@ -320,6 +431,7 @@ pub fn release_version_of(tree: &Path) -> Option<String> {
     (!r.is_empty()).then_some(r)
 }
 
+/// `photon-subrelease` from a tree's build-config.json.
 pub fn tree_subrelease(tree: &Path) -> Option<u32> {
     subrelease_in(&std::fs::read_to_string(tree.join("build-config.json")).ok()?)
 }
@@ -374,6 +486,91 @@ mod tests {
 
     use super::*;
     use std::fs;
+    /// 5.0 as vmware lays it out from subrelease 93 on, and as the
+    /// single-source variant (#36) leaves it.
+    fn sr93_tree(name: &str, single_source: bool) -> std::path::PathBuf {
+        let d = crate::safepath::test_base().join(format!("shk-kdir93-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |rel: &str, text: &str| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        if single_source {
+            // one spec for every subrelease: no build_if, Version by conditional
+            for f in ["linux", "linux-esx"] {
+                put(
+                    &format!("SPECS/92/linux/{f}.spec"),
+                    &format!("Name: {f}\n%if 0%{{?photon_subrelease}} <= 90\nVersion: 6.1.196\n%else\nVersion: 6.12.123\n%endif\n"),
+                );
+            }
+            put("SPECS/90/linux/linux-rt.spec", "%global build_if %{photon_subrelease} <= 90\nName: linux-rt\n");
+        } else {
+            for f in ["linux", "linux-esx"] {
+                put(&format!("SPECS/90/linux/{f}.spec"), &format!("%global build_if %{{photon_subrelease}} <= 90\nName: {f}\nVersion: 6.1.196\n"));
+                put(&format!("SPECS/92/linux/{f}.spec"), &format!("%global build_if %{{photon_subrelease}} >= 91\nName: {f}\nVersion: 6.12.123\n"));
+            }
+        }
+        put("SPECS/93/linux/linux.spec", "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 7.3.9\n");
+        d
+    }
+
+    #[test]
+    fn from_subrelease_93_each_flavour_comes_from_its_highest_version() {
+        for single in [false, true] {
+            let d = sr93_tree(if single { "single" } else { "split" }, single);
+            let low = if single { "SPECS/92/linux" } else { "SPECS/90/linux" };
+            // up to 92 one directory builds both flavours, as before
+            for (sub, dir) in [(88, low), (90, low), (91, "SPECS/92/linux"), (92, "SPECS/92/linux")] {
+                assert_eq!(kernel_dir(&d, Some(sub)).unwrap(), dir, "single={single} sr{sub}");
+                assert_eq!(kernel_dirs(&d, Some(sub)).unwrap(), KernelDirs::same(&d.join(dir)), "single={single} sr{sub}");
+            }
+            // 93: linux 7.3.9 from SPECS/93, linux-esx 6.12.123 from SPECS/92
+            assert_eq!(kernel_dir(&d, Some(93)).unwrap(), "SPECS/93/linux");
+            assert_eq!(kernel_dir_for(&d, Some(93), "linux-esx").unwrap(), "SPECS/92/linux");
+            let k = kernel_dirs(&d, Some(93)).unwrap();
+            assert_eq!(k.spec("linux"), d.join("SPECS/93/linux/linux.spec"));
+            assert_eq!(k.spec("linux-esx"), d.join("SPECS/92/linux/linux-esx.spec"));
+            assert_eq!(k.distinct().len(), 2);
+            let nevrs = crate::build::kernel_flavour_nevrs(&k, Some(93));
+            assert_eq!(nevrs.len(), 0, "the fixtures carry no Release: {nevrs:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn two_kernel_directories_at_one_version_or_an_unreadable_one_are_refused() {
+        let d = sr93_tree("tie", false);
+        std::fs::write(d.join("SPECS/93/linux/linux.spec"), "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 6.12.123\n").unwrap();
+        let e = kernel_dir(&d, Some(93)).unwrap_err();
+        assert!(e.contains("2 kernel directories build linux at subrelease 93") && e.contains("both at 6.12.123"), "{e}");
+        assert!(kernel_dirs(&d, Some(93)).is_err());
+        std::fs::write(d.join("SPECS/93/linux/linux.spec"), "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: %{kver}\n").unwrap();
+        let e = kernel_dir(&d, Some(93)).unwrap_err();
+        assert!(e.contains("no readable Version"), "{e}");
+        // linux-esx is not affected by linux's tie
+        assert_eq!(kernel_dir_for(&d, Some(93), "linux-esx").unwrap(), "SPECS/92/linux");
+        // 92 still has one directory: no Version needed
+        assert_eq!(kernel_dir(&d, Some(92)).unwrap(), "SPECS/92/linux");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_kernel_directory_at_a_revision_follows_the_same_rule() {
+        let d = sr93_tree("git", false);
+        let g = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(&d).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "fixture"]);
+        assert_eq!(kernel_dir_at(&d, "HEAD", Some(93)).unwrap(), "SPECS/93/linux");
+        assert_eq!(kernel_dir_at(&d, "HEAD", Some(92)).unwrap(), "SPECS/92/linux");
+        assert_eq!(kernel_dir_at(&d, "HEAD", Some(90)).unwrap(), "SPECS/90/linux");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 
     #[test]
     fn a_tree_says_whether_it_is_common_or_a_release() {

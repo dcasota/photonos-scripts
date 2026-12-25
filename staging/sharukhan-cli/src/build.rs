@@ -986,12 +986,12 @@ pub fn purged_before_phase_b(name: &str, nevr: &str) -> bool {
 ///
 /// Read from the specs rather than assumed, because the Releases move with
 /// every rebase and a hardcoded pair is wrong the moment one does.
-/// `kernel_specs` is the kernel spec directory of the tree (`kernel_dir`),
-/// `sub` the subrelease the build reads it as.
-pub fn kernel_flavour_nevrs(kernel_specs: &Path, sub: Option<u32>) -> Vec<(String, String)> {
+/// `kernel_specs` are the kernel spec directories of the tree
+/// (`kernel_dirs`), `sub` the subrelease the build reads them as.
+pub fn kernel_flavour_nevrs(kernel_specs: &crate::specresolve::KernelDirs, sub: Option<u32>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let read = crate::specresolve::dir_reader(kernel_specs);
     for flavour in ["linux", "linux-esx"] {
+        let read = crate::specresolve::dir_reader(kernel_specs.dir(flavour));
         let Some(text) = crate::specresolve::resolve(&read, &format!("{flavour}.spec"), sub) else {
             continue;
         };
@@ -2389,7 +2389,7 @@ mod tests {
             "Version:        6.12.107\nRelease:        %{kver_rel}\n",
         )
         .unwrap();
-        let got = kernel_flavour_nevrs(&tmp, Some(92));
+        let got = kernel_flavour_nevrs(&crate::specresolve::KernelDirs::same(&tmp), Some(92));
         assert_eq!(
             got.len(),
             1,

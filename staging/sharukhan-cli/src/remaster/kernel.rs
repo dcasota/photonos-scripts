@@ -60,16 +60,37 @@ pub fn photon_subrelease(tree: &Path) -> Result<u32, String> {
     ))
 }
 
-/// The kernel spec directory of the tree at its subrelease
-/// (`specresolve::kernel_dir`): SPECS/linux or SPECS/<n>/linux.
-pub fn kernel_specs(tree: &Path) -> Result<PathBuf, String> {
+/// The kernel spec directory `flavour` is built from at the tree's
+/// subrelease (`specresolve::kernel_dir_for`): SPECS/linux or SPECS/<n>/linux.
+pub fn kernel_specs(tree: &Path, flavour: &str) -> Result<PathBuf, String> {
     let sr = photon_subrelease(tree)?;
-    Ok(tree.join(crate::specresolve::kernel_dir(tree, Some(sr))?))
+    Ok(tree.join(crate::specresolve::kernel_dir_for(tree, Some(sr), flavour)?))
+}
+
+/// The one kernel spec directory every flavour of this remaster is built
+/// from. Staging copies it into a flat SOURCES directory, which cannot hold
+/// two kernels' files of the same name (each kernel directory carries its own
+/// check_for_config_applicability.inc), so flavours from different
+/// directories are refused rather than mixed.
+fn staged_kernel_specs(c: &Ctx) -> Result<PathBuf, String> {
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    for f in &c.spec.flavours {
+        dirs.push((f.clone(), kernel_specs(&c.spec.photon_tree, f)?));
+    }
+    let first = dirs.first().map(|d| d.1.clone()).ok_or("no kernel flavour to remaster")?;
+    if dirs.iter().any(|d| d.1 != first) {
+        let list: Vec<String> = dirs.iter().map(|(f, d)| format!("{f} from {}", d.display())).collect();
+        return Err(format!(
+            "the flavours are built from different kernel directories ({}); one remaster stages one kernel directory",
+            list.join(", ")
+        ));
+    }
+    Ok(first)
 }
 
 /// The spec's `Version:` as this subrelease sees it.
 pub fn spec_version(c: &Ctx, flavour: &str) -> Result<String, String> {
-    let dir = kernel_specs(&c.spec.photon_tree)?;
+    let dir = kernel_specs(&c.spec.photon_tree, flavour)?;
     let spec = dir.join(format!("{flavour}.spec"));
     let sr = photon_subrelease(&c.spec.photon_tree)?;
     let read = crate::specresolve::dir_reader(&dir);
@@ -110,7 +131,7 @@ pub fn stage(c: &mut Ctx) -> Result<(), String> {
         return Ok(());
     }
 
-    let specdir = kernel_specs(&c.spec.photon_tree)?;
+    let specdir = staged_kernel_specs(c)?;
     let mut files = 0usize;
     copy_flat(&specdir, &top.join("SOURCES"), &mut files)?;
     for f in &c.spec.flavours {
@@ -239,7 +260,7 @@ fn set_applicability_check(c: &mut Ctx, tolerant: bool) -> Result<(), String> {
         fs::write(&dst, TOLERANT_APPLICABILITY).map_err(|e| format!("{}: {e}", dst.display()))?;
         c.say("  applicability check made non-fatal for the config-generation pass only");
     } else {
-        let src = kernel_specs(&c.spec.photon_tree)?.join(name);
+        let src = staged_kernel_specs(c)?.join(name);
         fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
         c.say("  upstream applicability check restored: the build pass uses the real gate");
     }
@@ -365,8 +386,6 @@ pub fn kernel_config_path(
     flavour: &str,
     subrelease: u32,
 ) -> Result<PathBuf, String> {
-    // the kernel directory at the subrelease asked about
-    let base = tree.join(crate::specresolve::kernel_dir(tree, Some(subrelease))?);
     // The single-source branch keeps the 6.1 kernel's configs in a 6.1/
     // subdirectory with a -6.1 suffix and leaves the 6.12 configs at the plain
     // names, selected by photon_subrelease. Resolve, never guess: a missing
@@ -377,6 +396,8 @@ pub fn kernel_config_path(
         "linux-esx" => format!("config-esx_{}", arch.rpm()),
         other => return Err(format!("unknown kernel flavour '{other}'")),
     };
+    // the directory the flavour is built from at the subrelease asked about
+    let base = crate::specresolve::kernel_dirs(tree, Some(subrelease))?.dir(flavour).to_path_buf();
     let candidates = if subrelease <= 90 {
         vec![
             base.join("6.1").join(format!("{stem}-6.1")),
@@ -603,7 +624,7 @@ fn first_difference(a: &str, b: &str) -> String {
 /// Idempotent: a Release that already carries `.azure` is left alone, or a
 /// resumed run would bump it again every time.
 pub fn release_bump(c: &mut Ctx, flavour: &str) -> Result<String, String> {
-    let spec = kernel_specs(&c.spec.photon_tree)?.join(format!("{flavour}.spec"));
+    let spec = kernel_specs(&c.spec.photon_tree, flavour)?.join(format!("{flavour}.spec"));
     let text = fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
     let version = spec_version(c, flavour)?;
 
@@ -703,7 +724,7 @@ fn changelog_date() -> String {
 /// that only needs to know the name of the kernel it is handling must not be
 /// able to change it as a side effect of asking.
 pub fn current_vr(c: &Ctx, flavour: &str) -> Result<String, String> {
-    let spec = kernel_specs(&c.spec.photon_tree)?.join(format!("{flavour}.spec"));
+    let spec = kernel_specs(&c.spec.photon_tree, flavour)?.join(format!("{flavour}.spec"));
     let text = fs::read_to_string(&spec).map_err(|e| format!("{}: {e}", spec.display()))?;
     let version = spec_version(c, flavour)?;
     let line = text

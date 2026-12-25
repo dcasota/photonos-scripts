@@ -345,11 +345,12 @@ fn kernel_spec_check(c: &Ctx, tree: &Path, which: &[&str]) -> Result<(bool, Vec<
     let common = c.spec.tree(Tree::Common);
     let sub = crate::specresolve::tree_subrelease(tree)
         .ok_or_else(|| format!("{}/build-config.json has no photon-subrelease", tree.display()))?;
-    let specs = tree.join(crate::specresolve::kernel_dir(tree, Some(sub))?);
+    // each spec from the directory its flavour is built from
+    let specs = crate::specresolve::kernel_dirs(tree, Some(sub))?;
     // as build.py checks them: a parse matrix finding is a warning, not a refusal
     let mut args: Vec<std::ffi::OsString> = crate::specdata::checker_argv(&common.join("support/spec-checker/check_spec.py"));
     args.extend(["--subrelease".into(), sub.to_string().into()]);
-    args.extend(which.iter().map(|w| specs.join(w).into_os_string()));
+    args.extend(which.iter().map(|w| specs.dir(w.trim_end_matches(".spec")).join(w).into_os_string()));
     let out = crate::builder::python_command(&common, &args, &mut |l| eprintln!("{l}"))?
         .output()
         .map_err(|e| format!("running the spec checker: {e}"))?;
@@ -358,10 +359,10 @@ fn kernel_spec_check(c: &Ctx, tree: &Path, which: &[&str]) -> Result<(bool, Vec<
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let prefix = format!("{}/", specs.display());
+    let prefixes: Vec<String> = specs.distinct().iter().map(|d| format!("{}/", d.display())).collect();
     let mut listed: Vec<PathBuf> = text
         .lines()
-        .filter(|l| l.starts_with(&prefix))
+        .filter(|l| prefixes.iter().any(|p| l.starts_with(p.as_str())))
         .map(PathBuf::from)
         .collect();
     listed.sort();
@@ -448,7 +449,7 @@ fn prune_listed(
     per_spec: &[(&str, Vec<PathBuf>)],
     listed: &[PathBuf],
 ) -> Result<(usize, usize), String> {
-    let specs = tree.join(crate::specresolve::kernel_dir(tree, crate::specresolve::tree_subrelease(tree))?);
+    let specs = crate::specresolve::kernel_dirs(tree, crate::specresolve::tree_subrelease(tree))?;
     let (mut lines_removed, mut files_removed) = (0usize, 0usize);
     let mut texts: Vec<(PathBuf, String)> = Vec::new();
     for (f, own) in per_spec {
@@ -458,7 +459,7 @@ fn prune_listed(
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
-        let p = specs.join(f);
+        let p = specs.dir(f.trim_end_matches(".spec")).join(f);
         let t = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let mut keep = String::with_capacity(t.len());
         for line in t.split_inclusive('\n') {
@@ -563,7 +564,7 @@ fn kernel_config(c: &mut Ctx, arch: &str, flavour: &str) -> Result<(), String> {
 
 /// Bump the flavour's Release so the Hyper-V kernel has its own NEVR.
 fn release_bump(c: &mut Ctx, flavour: &str) -> Result<(), String> {
-    let spec = kernel_specs(c)?.join(format!("{flavour}.spec"));
+    let spec = kernel_dirs_of(c)?.spec(flavour);
     if !spec.is_file() {
         return Err(format!("{} does not exist", spec.display()));
     }
@@ -1579,8 +1580,11 @@ pub fn preflight(c: &mut Ctx) -> Result<(), String> {
         c.say("  would build/prove the composer image, check createrepo_c and disk headroom");
         return Ok(());
     }
-    let k = kernel_specs(c)?;
-    c.say(&format!("  kernel specs: {}", k.display()));
+    let k = kernel_dirs_of(c)?;
+    c.say(&format!("  kernel specs: {}", k.linux.display()));
+    if k.linux_esx != k.linux {
+        c.say(&format!("  kernel specs of linux-esx: {}", k.linux_esx.display()));
+    }
     let tag = match &c.spec.poi_image {
         Some(t) => t.clone(),
         None => {
@@ -1855,7 +1859,7 @@ fn slot_store_root(c: &Ctx) -> PathBuf {
 
 fn slot_families(c: &Ctx) -> std::collections::BTreeSet<String> {
     let release = c.spec.tree(Tree::Release);
-    crate::kernelslot::kernel_families(&kernel_specs_checked(c), build_subrelease(c, &release))
+    crate::kernelslot::kernel_families(&kernel_dirs_checked(c), build_subrelease(c, &release))
 }
 
 /// The rule that decides which stage RPMs are the kernels this equivalent
@@ -1906,7 +1910,7 @@ fn slot_inputs(c: &Ctx, stage: &Path) -> Option<crate::kernelslot::Inputs> {
     let macros =
         pkg_build_macros(c.spec.canister, c.spec.canister_nevr.as_deref()).ok()?;
     crate::kernelslot::inputs(
-        &kernel_specs_checked(c),
+        &kernel_dirs_checked(c),
         build_subrelease(c, &release),
         &patches,
         c.spec.canister_nevr.as_deref(),
@@ -2240,12 +2244,13 @@ fn buildtime(p: &Path) -> Option<u64> {
 /// canister's applies to both.
 fn kernel_flavour_nevrs(c: &mut Ctx) -> Vec<(String, String)> {
     let release = c.spec.tree(Tree::Release);
-    crate::build::kernel_flavour_nevrs(&kernel_specs_checked(c), build_subrelease(c, &release))
+    crate::build::kernel_flavour_nevrs(&kernel_dirs_checked(c), build_subrelease(c, &release))
 }
 
-/// The kernel spec directory of the release tree at this build's subrelease
-/// (`specresolve::kernel_dir`). Preflight requires it, so a build never runs
-/// on a tree where it cannot be told.
+/// The kernel spec directory `linux` is built from at this build's
+/// subrelease (`specresolve::kernel_dir`). Preflight requires both flavours'
+/// (`kernel_dirs_of`), so a build never runs on a tree where they cannot be
+/// told.
 /// Copy the logs of the packages an attempt failed (or left unfinished) out of
 /// `stage/LOGS` before the next attempt rewrites them: every
 /// `LOGS/<name>-<version>-<release>/` written since `since` whose package has
@@ -2294,11 +2299,19 @@ fn kernel_specs(c: &Ctx) -> Result<PathBuf, String> {
 /// the tree change under the build, the failure is printed, and the path then
 /// names no directory, so the kernel steps find nothing rather than another
 /// kernel's specs.
-fn kernel_specs_checked(c: &Ctx) -> PathBuf {
-    kernel_specs(c).unwrap_or_else(|e| {
+fn kernel_dirs_checked(c: &Ctx) -> crate::specresolve::KernelDirs {
+    kernel_dirs_of(c).unwrap_or_else(|e| {
         eprintln!("sharukhan: ERROR {e}");
-        c.spec.tree(Tree::Release).join("SPECS/.no-kernel-directory")
+        crate::specresolve::KernelDirs::same(&c.spec.tree(Tree::Release).join("SPECS/.no-kernel-directory"))
     })
+}
+
+/// Both flavours' kernel spec directories at this build's subrelease
+/// (`specresolve::kernel_dirs`): one directory up to subrelease 92, two from
+/// 93 on (linux from SPECS/93/linux, linux-esx from SPECS/92/linux).
+fn kernel_dirs_of(c: &Ctx) -> Result<crate::specresolve::KernelDirs, String> {
+    let release = c.spec.tree(Tree::Release);
+    crate::specresolve::kernel_dirs(&release, build_subrelease(c, &release))
 }
 
 use crate::build::stale_flavour_rpm;
@@ -3329,11 +3342,11 @@ fn patched_specs(c: &mut Ctx) -> Vec<String> {
     for pkg in ["photon-os-installer", "stig-hardening"] {
         add(&format!("SPECS/{pkg}/{pkg}.spec"));
     }
-    // the kernel floor is the build's kernel directory, both flavours
-    match kernel_specs(c) {
+    // the kernel floor is the build's kernel directories, both flavours
+    match kernel_dirs_of(c) {
         Ok(k) => {
-            let rel = k.strip_prefix(&release_tree).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
             for f in ["linux", "linux-esx"] {
+                let rel = k.dir(f).strip_prefix(&release_tree).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
                 add(&format!("{rel}/{f}.spec"));
             }
         }
