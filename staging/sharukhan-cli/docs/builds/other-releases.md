@@ -124,7 +124,12 @@ qemu-aarch64 binfmt handler:
   `sharukhan builder --arch aarch64 lock`;
 - the stage is seeded from `photon_release_4.0_aarch64` and
   `photon_updates_4.0_aarch64`, through `work/published-cache/4.0-aarch64`;
-- only the packages the PRs change are compiled under emulation.
+- only the packages the PRs change are compiled under emulation;
+- the host fixups use the media's architecture: under qemu-user, uname(2) is
+  answered by the host kernel, so an emulated build reports `uname -m`
+  aarch64 with the host's WSL2 release, OpenJDK's config.guess (17, 21, 25)
+  turns that into `aarch64-pc-wsl`, and its configure stops with "Incorrect
+  wsl1 installation" unless the spec names `--build=aarch64-unknown-linux-gnu`.
 
 The 5.0 aarch64 rows (a01-a07, c02) have no build path. The 5.0 cascade
 drives build.py natively and composes its media with the installer image
