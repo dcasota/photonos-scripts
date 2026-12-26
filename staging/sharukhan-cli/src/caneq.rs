@@ -389,10 +389,12 @@ pub fn insert_changelog(text: &str, entry: &str) -> Result<String, String> {
 
 // --- the 6.1 kernel (subrelease 90) ------------------------------------------
 
-/// The 6.1 canister patches vmware's 6.1.191 no longer applies (context drift
-/// of upstream stable; vmware keeps canister_build disabled for 6.1, so nothing
-/// rebuilt them): (file name, sha256 of the version refreshed, refreshed text).
-/// A tree whose file is neither stops the regeneration: refresh it again.
+/// The 6.1 canister patches vmware's 6.1 kernel no longer applies (context
+/// drift of upstream stable; vmware keeps canister_build disabled for 6.1, so
+/// nothing rebuilt them): (file name, sha256 of the version refreshed,
+/// refreshed text). A tree whose file is neither stops the regeneration:
+/// refresh it again. The refreshes apply to the kernel REFRESHED_61_KERNEL
+/// names, proven by `rpmbuild -bp` with canister_build on.
 pub const REFRESHED_61: &[(&str, &str, &str)] = &[
     (
         "0002-FIPS-canister-creation.patch",
@@ -410,6 +412,29 @@ pub const REFRESHED_61: &[(&str, &str, &str)] = &[
         include_str!("embedded/canister61/0008-Move-kernel-structures-usage.patch"),
     ),
 ];
+
+/// The 6.1 kernel version whose sources the REFRESHED_61 patches were
+/// refreshed against and proven to apply to with `rpmbuild -bp`
+/// (canister_build=1, canister_stamp_real=1). Upstream stable changes the
+/// canister's sources without vmware's patches changing (6.1.193's
+/// f04c94bb5f, "crypto: ecc - Handle exceptional points in Shamir
+/// multiplication", rewrote test_akcipher_one's error check that 0008
+/// converts), so a sha256 match on the patches alone does not say they still
+/// apply: another 6.1 version stops the regeneration before a build fails
+/// hours in, in phase A.
+pub const REFRESHED_61_KERNEL: &str = "6.1.196";
+
+/// Refuses a 6.1 kernel the refreshed canister patches were not proven on.
+pub fn refreshed_61_for(version: &str) -> Result<(), String> {
+    if version == REFRESHED_61_KERNEL {
+        return Ok(());
+    }
+    Err(format!(
+        "subrelease 90: the tree builds linux {version}, but the refreshed 6.1 canister patches (src/embedded/canister61/) \
+         were proven against {REFRESHED_61_KERNEL}: refresh them against {version}'s sources (rpmbuild -bp with \
+         canister_build=1 canister_stamp_real=1 photon_subrelease=90), then set REFRESHED_61_KERNEL"
+    ))
+}
 
 const FORCED_OFF_61: &str = "# Disable canister_build always\n%if 0%{?canister_build}\n%global canister_build 0\n%endif\n";
 const FORCED_OFF_61_EQUIVALENT: &str = "# Disable canister_build always, except where a canister is built to be the\n\
@@ -807,6 +832,9 @@ pub fn regenerate(r: &Request, log: &mut dyn FnMut(&str)) -> Result<String, Stri
                     .find_map(|l| l.trim().strip_prefix("%global lkcm_version").map(|v| v.trim().to_string()))
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| format!("{pre61}: no %global lkcm_version"))?;
+                let (spec61, _, _) = kernel_files(&tree, &kdir61, "linux", 90)?;
+                let ver61 = version_of(&read(&spec61)?, 90).map_err(|e| format!("{spec61}: {e}"))?;
+                refreshed_61_for(&ver61)?;
                 let n = refresh_61_patches(&tree.join(&kdir61))?;
                 log(&format!("  subrelease 90: {n} refreshed 6.1 canister patch(es) written"));
                 for flavour in ["linux", "linux-esx"] {
@@ -997,6 +1025,25 @@ mod tests {
         assert!(s.contains("%if 0%{?canister_equivalent}\n# the canister phase A of this canister-equivalent build made, from its RPM\ntar -C .. -xf %{_libdir}/fips-canister/fips-canister-%{fips_canister_version}.tar.bz2\n%else\n# Using autosetup is not feasible\n%setup -q -T -D -b 16 -n linux-%{version}\n%endif"), "{s}");
         assert_eq!(s.matches("# Using autosetup is not feasible").count(), 1, "the comment moves, it is not doubled: {s}");
         assert!(canister_setup_61("%prep\n").unwrap_err().contains("0 `%setup"));
+    }
+
+    #[test]
+    fn the_61_refreshes_hold_only_for_the_kernel_they_were_proven_on() {
+        assert!(refreshed_61_for(REFRESHED_61_KERNEL).is_ok());
+        let e = refreshed_61_for("6.1.197").unwrap_err();
+        assert!(e.contains("6.1.197") && e.contains(REFRESHED_61_KERNEL) && e.contains("rpmbuild -bp"), "{e}");
+        assert!(refreshed_61_for("6.1.19").is_err());
+    }
+
+    #[test]
+    fn the_refreshed_0008_converts_the_akcipher_check_of_6_1_193() {
+        let (_, _, text) = REFRESHED_61.iter().find(|(n, _, _)| *n == "0008-Move-kernel-structures-usage.patch").unwrap();
+        // the hunk as vmware's 6.12 1006 converts the same code: the check and
+        // its message unchanged, only the printk routed through the wrapper
+        let hunk = "@@ -4166,21 +3866,21 @@ static int test_akcipher_one(struct crypto_akcipher *tfm,\n \t\t\t      /* Run asymmetric encrypt */\n \t\t\t      crypto_akcipher_encrypt(req), &wait);\n \tif (err != vecs->verify_error) {\n-\t\tpr_err(\"alg: akcipher: %s test failed: expected %d, got %d\\n\",\n+\t\tfcw_printk(KERN_ERR pr_fmt() \"alg: akcipher: %s test failed: expected %d, got %d\\n\",\n \t\t       op, vecs->verify_error, err);\n \t\terr = err ?: -EINVAL;\n \t\tgoto free_all;\n";
+        assert!(text.contains(hunk));
+        // the encrypt check of 6.1.191 and older is gone; the decrypt one keeps `if (err)`
+        assert!(!text.contains("crypto_akcipher_encrypt(req), &wait);\n \tif (err) {"));
     }
 
     #[test]
