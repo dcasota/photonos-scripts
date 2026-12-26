@@ -34,6 +34,86 @@ impl Ctx<'_> {
     }
 }
 
+/// What a host fixup ([`Fixup`]) acts on: the release tree, the tree that
+/// holds the package builder, the architecture the media are for, and the
+/// subrelease that decides which spec copies build.
+///
+/// The 5.0 cascade fills it from its [`Ctx`] ([`fx_of`]): two trees, the
+/// host's architecture. A release that builds itself (relbuild: 4.0) has
+/// one tree, which is both, and its media may be for another architecture
+/// than the host's (aarch64 under qemu emulation), which the fixups that
+/// name a triplet must use. A tree without a subrelease (4.0) passes None:
+/// every spec builds.
+pub struct Fx<'a> {
+    pub release: PathBuf,
+    pub common: PathBuf,
+    pub arch: String,
+    pub sub: Option<u32>,
+    /// The host is WSL2 ([`host_is_wsl`]); emulated media run on its kernel.
+    pub wsl: bool,
+    pub dry: bool,
+    pub log: &'a mut dyn FnMut(&str),
+}
+
+/// This host's kernel is WSL's: `/proc/version` says "microsoft" or "wsl".
+pub fn host_is_wsl() -> bool {
+    fs::read_to_string("/proc/version")
+        .map(|v| {
+            let v = v.to_ascii_lowercase();
+            v.contains("microsoft") || v.contains("wsl")
+        })
+        .unwrap_or(false)
+}
+
+impl Fx<'_> {
+    fn tree(&self, t: Tree) -> &Path {
+        match t {
+            Tree::Release => &self.release,
+            Tree::Common => &self.common,
+        }
+    }
+    /// The trees whose SPECS a fixup over both trees scans, each once.
+    fn spec_trees(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.release.clone()];
+        if self.common != self.release {
+            v.push(self.common.clone());
+        }
+        v
+    }
+    fn say(&mut self, s: &str) {
+        (self.log)(s);
+    }
+    fn skip(&mut self, phase: &str, why: &str) {
+        (self.log)(&format!("  [skip] {phase}: {why}"));
+    }
+}
+
+/// The cascade's [`Fx`]: its two trees, the host's architecture, the
+/// subrelease it builds.
+fn fx_of<'b>(c: &'b mut Ctx) -> Fx<'b> {
+    let release = c.spec.tree(Tree::Release).to_path_buf();
+    let sub = build_subrelease(c, &release);
+    Fx {
+        common: c.spec.tree(Tree::Common).to_path_buf(),
+        release,
+        arch: cascade_arch().to_string(),
+        sub,
+        wsl: host_is_wsl(),
+        dry: c.dry,
+        log: &mut *c.log,
+    }
+}
+
+/// Every host fixup, in the cascade's order (`buildmode::HOST_FIXUPS`), on
+/// the trees `fx` names. For a build path that has no injection list of its
+/// own (relbuild); the cascade runs them one by one as injections.
+pub fn host_fixups(fx: &mut Fx) -> Result<(), String> {
+    for f in crate::buildmode::HOST_FIXUPS {
+        host_fixup(fx, f)?;
+    }
+    Ok(())
+}
+
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(prog)
         .args(args)
@@ -1085,7 +1165,11 @@ fn pkg_build_options(c: &mut Ctx, mode: CanisterMode, nevr: Option<&str>) -> Res
 /// three - and none of that was a decision about the release. Every one of
 /// these asks the tree whether it needs fixing.
 fn spec_fixup(c: &mut Ctx, f: Fixup) -> Result<(), String> {
-    let root = c.spec.tree(f.tree()).to_path_buf();
+    host_fixup(&mut fx_of(c), f)
+}
+
+fn host_fixup(c: &mut Fx, f: Fixup) -> Result<(), String> {
+    let root = c.tree(f.tree()).to_path_buf();
     let (rel, needle, from, to, note): (&str, &str, &str, &str, &str) = match f {
         Fixup::Python3PgoTestGenerators => (
             "SPECS/python3/python3.spec",
@@ -1180,13 +1264,14 @@ fn spec_copies(root: &Path, rel: &str) -> Vec<PathBuf> {
 ///
 /// Gated on the host actually being WSL2. On any other host the flag would be
 /// a gratuitous spec edit, and the five scripts all carried this guard.
-fn openjdk_wsl2(c: &mut Ctx) -> Result<(), String> {
-    let wsl = fs::read_to_string("/proc/version")
-        .map(|v| {
-            let v = v.to_ascii_lowercase();
-            v.contains("microsoft") || v.contains("wsl")
-        })
-        .unwrap_or(false);
+///
+/// The host's kernel is what counts for emulated media too: under qemu-user
+/// (binfmt) uname(2) is answered by the host kernel, so an aarch64 build
+/// sees `uname -m` aarch64 and `uname -r` "...microsoft-standard-WSL2",
+/// and OpenJDK's config.guess (17, 21, 25) turns aarch64-unknown-linux-gnu
+/// into aarch64-pc-wsl. The triplet is then `fx.arch`, the media's.
+fn openjdk_wsl2(c: &mut Fx) -> Result<(), String> {
+    let wsl = c.wsl;
     if !wsl {
         c.skip(
             "openjdk-wsl2-build-flag",
@@ -1194,17 +1279,26 @@ fn openjdk_wsl2(c: &mut Ctx) -> Result<(), String> {
         );
         return Ok(());
     }
-    let sub = build_subrelease(c, &c.spec.tree(Tree::Release));
-    openjdk_build_flag(c, cascade_arch(), sub)
+    openjdk_flag_in(c)
 }
 
 /// The architecture the cascade builds for. It is the host's by
 /// construction: build.rs refuses a request for any other architecture
 /// before the cascade starts, and emulated media (aarch64 on x86_64) take
-/// their own build path, which must apply this fixup with its own target
-/// arch (`openjdk_build_flag` takes it as an argument for that reason).
+/// their own build path (relbuild), which applies the same fixups with the
+/// media's arch ([`Fx::arch`]).
 fn cascade_arch() -> &'static str {
     std::env::consts::ARCH
+}
+
+/// [`openjdk_flag_in`] on the cascade's trees at an explicit arch and
+/// subrelease.
+#[cfg(test)]
+fn openjdk_build_flag(c: &mut Ctx, arch: &str, sub: Option<u32>) -> Result<(), String> {
+    let mut fx = fx_of(c);
+    fx.arch = arch.to_string();
+    fx.sub = sub;
+    openjdk_flag_in(&mut fx)
 }
 
 /// Gives every openjdk spec of both trees `--build=<arch>-unknown-linux-gnu`,
@@ -1215,12 +1309,15 @@ fn cascade_arch() -> &'static str {
 /// A spec that runs configure without the anchor line is an error only when
 /// it builds at `sub` (it would fail hours in); one that does not build there
 /// is only reported.
-fn openjdk_build_flag(c: &mut Ctx, arch: &str, sub: Option<u32>) -> Result<(), String> {
-    let flag = format!("--build={arch}-unknown-linux-gnu");
+///
+/// Only `openjdk` directories: 4.0's SPECS/openjdk8 (jdk8u) has no such
+/// check in its config.guess or generated configure, so nothing to fix.
+fn openjdk_flag_in(c: &mut Fx) -> Result<(), String> {
+    let flag = format!("--build={}-unknown-linux-gnu", c.arch);
+    let sub = c.sub;
     let mut done = 0;
     let mut unanchored = Vec::new();
-    for tree in [Tree::Release, Tree::Common] {
-        let root = c.spec.tree(tree).to_path_buf();
+    for root in c.spec_trees() {
         for dir in spec_dirs(&root, "openjdk") {
             let Ok(rd) = fs::read_dir(&dir) else { continue };
             let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
@@ -1296,11 +1393,8 @@ fn wrong_build_flag(text: &str) -> Option<String> {
 
 /// Photon's spec checker rejects consecutive blank lines as a formatting error,
 /// and a formatting error fails the whole build long before anything compiles.
-fn spec_blank_lines(c: &mut Ctx) -> Result<(), String> {
-    let path = c
-        .spec
-        .tree(Tree::Release)
-        .join("SPECS/91/python3-setuptools/python3-setuptools.spec");
+fn spec_blank_lines(c: &mut Fx) -> Result<(), String> {
+    let path = c.release.join("SPECS/91/python3-setuptools/python3-setuptools.spec");
     if !path.is_file() {
         c.skip(
             "spec-consecutive-blank-lines",
@@ -6117,6 +6211,95 @@ mod tests {
     /// The precondition is evaluated against the tree, not against which
     /// release is being built - that is the property that stops the five
     /// scripts' fixup table growing back.
+    /// relbuild's tree (4.0) is both trees: every host fixup reaches it once,
+    /// the triplet is the media's arch (aarch64 under emulation), 4.0's
+    /// openjdk8 (jdk8u: no WSL check in its configure) is left alone, and
+    /// without a subrelease an anchorless openjdk spec builds, so it is refused.
+    #[test]
+    fn a_self_contained_tree_gets_the_host_fixups_for_the_media_arch() {
+        let tmp = crate::safepath::test_base().join(format!("shk-fx40-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let t = tmp.join("4.0");
+        for d in ["SPECS/openjdk", "SPECS/openjdk8", "SPECS/python3", "SPECS/sssd", "support/package-builder"] {
+            fs::create_dir_all(t.join(d)).unwrap();
+        }
+        let jdk8 = "sh ./configure \\\n    --with-x\n";
+        fs::write(t.join("SPECS/openjdk/openjdk17.spec"), "sh ./configure \\\n    --with-x \\\n    --disable-warnings-as-errors\n").unwrap();
+        fs::write(t.join("SPECS/openjdk8/openjdk8.spec"), jdk8).unwrap();
+        fs::write(t.join("SPECS/python3/python3.spec"), "%make_build\n").unwrap();
+        fs::write(t.join("SPECS/sssd/sssd.spec"), "%make_install %{?_smp_mflags}\n").unwrap();
+        fs::write(t.join("support/package-builder/run-in-chroot.sh"), "  [ $fd -gt 2 ] && exec {fd}<&-\n").unwrap();
+        let r = |p: &str| fs::read_to_string(t.join(p)).unwrap();
+        let run = |arch: &str, wsl: bool| -> Result<Vec<String>, String> {
+            let mut seen = Vec::new();
+            let res = {
+                let mut fx = Fx {
+                    release: t.clone(),
+                    common: t.clone(),
+                    arch: arch.into(),
+                    sub: None,
+                    wsl,
+                    dry: false,
+                    log: &mut |l: &str| seen.push(l.to_string()),
+                };
+                host_fixups(&mut fx)
+            };
+            res.map(|_| seen)
+        };
+        run("aarch64", true).unwrap();
+        let j = r("SPECS/openjdk/openjdk17.spec");
+        assert!(j.contains("--disable-warnings-as-errors \\\n    --build=aarch64-unknown-linux-gnu\n"), "{j}");
+        assert_eq!(j.matches("--build=").count(), 1, "the one tree is scanned once: {j}");
+        assert_eq!(r("SPECS/openjdk8/openjdk8.spec"), jdk8);
+        assert!(r("SPECS/python3/python3.spec").contains("PROFILE_TASK"));
+        assert_eq!(r("SPECS/sssd/sssd.spec"), "%make_install\n");
+        assert!(r("support/package-builder/run-in-chroot.sh").contains("[ $fd -ne 255 ]"));
+        // a second pass has nothing left to do
+        let before: Vec<String> = ["SPECS/openjdk/openjdk17.spec", "SPECS/python3/python3.spec", "SPECS/sssd/sssd.spec", "support/package-builder/run-in-chroot.sh"].iter().map(|p| r(p)).collect();
+        let seen = run("aarch64", true).unwrap();
+        assert!(seen.iter().all(|l| !l.contains("fixed ")), "{seen:?}");
+        let after: Vec<String> = ["SPECS/openjdk/openjdk17.spec", "SPECS/python3/python3.spec", "SPECS/sssd/sssd.spec", "support/package-builder/run-in-chroot.sh"].iter().map(|p| r(p)).collect();
+        assert_eq!(before, after);
+        // native 4.0 on this host: an aarch64 triplet left by an emulated build is corrected
+        run("x86_64", true).unwrap();
+        assert!(r("SPECS/openjdk/openjdk17.spec").contains("--build=x86_64-unknown-linux-gnu\n") && !r("SPECS/openjdk/openjdk17.spec").contains("aarch64"));
+        // no subrelease: every spec builds, so an anchorless one is refused before the build
+        fs::write(t.join("SPECS/openjdk/openjdk21.spec"), jdk8).unwrap();
+        assert!(run("aarch64", true).unwrap_err().contains("SPECS/openjdk/openjdk21.spec"));
+        // not WSL: openjdk is left as it is
+        let seen = run("aarch64", false).unwrap();
+        assert!(seen.iter().any(|l| l.contains("[skip] openjdk-wsl2-build-flag: not a WSL host")), "{seen:?}");
+        assert_eq!(r("SPECS/openjdk/openjdk21.spec"), jdk8);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The cascade's context: its two trees and the host's architecture, as
+    /// before the shared entry point.
+    #[test]
+    fn the_cascade_fixes_its_two_trees_for_the_host_arch() {
+        let tmp = crate::safepath::test_base().join(format!("shk-fxcas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let anchored = "sh ./configure \\\n    --disable-warnings-as-errors\n";
+        for d in ["5.0/SPECS/openjdk", "common/SPECS/openjdk"] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+            fs::write(tmp.join(d).join("openjdk21.spec"), anchored).unwrap();
+        }
+        let s = spec_at(&tmp);
+        {
+            let mut c = Ctx { spec: &s, dry: false, log: &mut |_: &str| {} };
+            let mut fx = fx_of(&mut c);
+            assert_eq!(fx.arch, std::env::consts::ARCH);
+            assert_eq!(fx.spec_trees(), vec![tmp.join("5.0"), tmp.join("common")]);
+            fx.wsl = true;
+            openjdk_wsl2(&mut fx).unwrap();
+        }
+        let flag = format!("--build={}-unknown-linux-gnu\n", std::env::consts::ARCH);
+        for d in ["5.0/SPECS/openjdk", "common/SPECS/openjdk"] {
+            assert!(fs::read_to_string(tmp.join(d).join("openjdk21.spec")).unwrap().contains(&flag), "{d}");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn a_fixup_that_is_already_correct_is_skipped() {
         let tmp = crate::safepath::test_base().join(format!("shk-fix-{}", std::process::id()));

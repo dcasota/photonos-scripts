@@ -272,6 +272,17 @@ pub enum Fixup {
     SpecBlankLines,
 }
 
+/// Every host fixup, in the order a build applies them. The 5.0 cascade
+/// carries them as injections; a release that builds itself (relbuild)
+/// applies the same list (`buildexec::host_fixups`).
+pub const HOST_FIXUPS: [Fixup; 5] = [
+    Fixup::SpecBlankLines,
+    Fixup::OpenJdkWsl2,
+    Fixup::Python3PgoTestGenerators,
+    Fixup::SssdSerialMakeInstall,
+    Fixup::RunInChrootFd255,
+];
+
 impl Fixup {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -565,13 +576,7 @@ pub fn spec_for(
     // against this host and tree and skips with a reason - which is the whole
     // point: the five scripts each carried a different subset, and that subset
     // was never a decision about the release.
-    for f in [
-        Fixup::SpecBlankLines,
-        Fixup::OpenJdkWsl2,
-        Fixup::Python3PgoTestGenerators,
-        Fixup::SssdSerialMakeInstall,
-        Fixup::RunInChrootFd255,
-    ] {
+    for f in HOST_FIXUPS {
         spec.injections.push(Injection::SpecFixup(f));
     }
     Ok(spec)
