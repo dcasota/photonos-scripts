@@ -283,7 +283,10 @@ mod tests {
         assert_eq!(again.iso_cache, k.iso_cache);
         assert_eq!(again.build_root, k.build_root);
         if let Ok(rows) = crate::matrix::rows(&k) {
-            assert!(rows.iter().all(|p| p.canister == "equivalent"));
+            // the tree's own rows take it; another release's are skipped
+            // with their reason and keep their axes
+            assert!(rows.iter().filter(|p| p.release.is_none()).all(|p| p.canister == "equivalent"));
+            assert!(rows.iter().filter(|p| p.release.is_some()).all(|p| p.canister != "equivalent" && crate::matrix::profile_skip(&k, p).is_some()));
         }
     }
 

@@ -39,7 +39,8 @@
 //!    ([`DRIVER`]) that routes build.py's fetches through caches under the
 //!    work directory and hard-links the file into the stage. Published RPMs
 //!    (PullSources.downloadFile) are cached per release and architecture,
-//!    checked against the repository's own index and its sha256. Sources
+//!    checked against the repository's own index and its sha256 on every
+//!    use (a verified marker spares the hash of an unchanged file). Sources
 //!    (PullSources.get) are cached by the checksum the spec names
 //!    (`SOURCES/<algo>/<hex>/<file>`), so a file name that another release
 //!    pins to other bytes never meets this one; a cached file that fails its
@@ -78,10 +79,13 @@ pub const MANIFEST: &str = ".sharukhan-published";
 
 /// Runs the tree's build.py with PullSources.downloadFile routed through the
 /// shared caches. argv: tree, rpm cache, source cache, then build.py's own
-/// arguments. A file already in a cache is hard-linked (copied across
-/// filesystems); one that is not is downloaded into the cache first, with
-/// build.py's own downloader, which writes atomically. Only a downloaded
-/// file ever enters a cache, so a cache holds published content alone.
+/// arguments. Every RPM is checked against the repository's own index: one
+/// the index does not list is refused without a request; a cached one is
+/// used only with a verified marker (the index's sha256, bound to the file's
+/// size, mtime and inode) or after hashing to that sha256, and is evicted
+/// otherwise; a missing one is downloaded through `.part` and enters the
+/// cache only with the index's sha256. A cached file is hard-linked into the
+/// stage (copied across filesystems). So a cache holds published content alone.
 pub const DRIVER: &str = r#"
 import gzip, hashlib, os, shutil, sys
 import xml.etree.ElementTree as ET
@@ -98,17 +102,25 @@ stage_rpms = os.path.join(tree, "stage", "RPMS") + os.sep
 # the sha256 a fetched RPM must have
 indexes = {}
 def index(base):
+    """The repository's index (href -> sha256), or None when `base` is not
+    a repository (no index there); remembered either way."""
     if base not in indexes:
         ns = {"r": "http://linux.duke.edu/metadata/repo", "c": "http://linux.duke.edu/metadata/common"}
         tmp = os.path.join(rpm_cache, ".index")
         os.makedirs(tmp, exist_ok=True)
-        repomd = orig(base + "/repodata/repomd.xml", os.path.join(tmp, "repomd.xml"))
-        href = next(d.find("r:location", ns).get("href") for d in ET.parse(repomd).getroot().findall("r:data", ns) if d.get("type") == "primary")
-        primary = orig(base + "/" + href, os.path.join(tmp, "primary.xml.gz"))
-        with gzip.open(primary) as f:
-            root = ET.parse(f).getroot()
-        for x in (repomd, primary):
-            os.remove(x)
+        try:
+            repomd = orig(base + "/repodata/repomd.xml", os.path.join(tmp, "repomd.xml"))
+            href = next(d.find("r:location", ns).get("href") for d in ET.parse(repomd).getroot().findall("r:data", ns) if d.get("type") == "primary")
+            primary = orig(base + "/" + href, os.path.join(tmp, "primary.xml.gz"))
+            with gzip.open(primary) as f:
+                root = ET.parse(f).getroot()
+        except Exception:
+            indexes[base] = None
+            return None
+        finally:
+            for x in ("repomd.xml", "primary.xml.gz"):
+                if os.path.exists(os.path.join(tmp, x)):
+                    os.remove(os.path.join(tmp, x))
         idx = {}
         for pkg in root.findall("c:package", ns):
             ck = pkg.find("c:checksum", ns)
@@ -125,44 +137,6 @@ def sha256(path):
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
-def cached(url, dst):
-    d = os.path.abspath(dst)
-    if d.startswith(stage_rpms):
-        rel = d[len(stage_rpms):]
-        c = os.path.join(rpm_cache, rel)
-        if not os.path.isfile(c) and url.endswith("/" + rel):
-            want = index(url[: -len(rel) - 1]).get(rel)
-            if want is None:
-                raise FileNotFoundError("%s: not in the repository's index" % rel)
-            tmp = c + ".part"
-            os.makedirs(os.path.dirname(c), exist_ok=True)
-            orig(url, tmp)
-            got = sha256(tmp)
-            if got != want:
-                os.remove(tmp)
-                raise SystemExit("sharukhan-cache: %s has sha256 %s, the index says %s" % (rel, got, want))
-            os.replace(tmp, c)
-            print("sharukhan-cache: fetched %s" % os.path.basename(c))
-    else:
-        return orig(url, dst)
-    if not os.path.isfile(c):
-        os.makedirs(os.path.dirname(c), exist_ok=True)
-        orig(url, c)
-        print("sharukhan-cache: fetched %s" % os.path.basename(c))
-    if not os.path.exists(d):
-        os.makedirs(os.path.dirname(d), exist_ok=True)
-        try:
-            os.link(c, d)
-        except OSError:
-            shutil.copy2(c, d)
-    return dst
-build.downloader.downloadFile = cached
-# sources: keyed by the checksum the spec names (<algo>/<hex>/<file>), so a
-# file name another release or spec pins to other bytes never meets it; a
-# cached file that fails its checksum is evicted, a stage copy that fails
-# it is replaced, and only a file that passes enters the cache
-orig_get = build.downloader.get
-ALGOS = ("sha512", "sha256", "sha1", "md5")
 def link(src, dst):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = dst + ".sharukhan-link"
@@ -173,6 +147,69 @@ def link(src, dst):
     except OSError:
         shutil.copy2(src, tmp)
     os.replace(tmp, dst)
+def published_sha256(url):
+    """The sha256 the repository's index gives the file `url` names: the
+    repository is the url without its last two segments (<arch>/<file>),
+    else without its last one. None when no index lists it."""
+    parts = url.split("/")
+    for n in (2, 1):
+        if len(parts) <= n + 3:
+            continue
+        idx = index("/".join(parts[:-n]))
+        if idx is not None and "/".join(parts[-n:]) in idx:
+            return idx["/".join(parts[-n:])]
+    return None
+# a cached RPM is trusted only through its marker: the index's sha256 it was
+# checked against, bound to the file's size, mtime and inode; anything else
+# (no marker, another checksum, the file changed) is hashed again
+def marker_of(c, want):
+    st = os.stat(c)
+    return "%s %d %d %d\n" % (want, st.st_size, st.st_mtime_ns, st.st_ino)
+def verified(c, want):
+    m = c + ".sha256"
+    if os.path.isfile(m) and open(m).read() == marker_of(c, want):
+        return True
+    if sha256(c) != want:
+        return False
+    open(m, "w").write(marker_of(c, want))
+    return True
+def cached(url, dst):
+    d = os.path.abspath(dst)
+    if not d.startswith(stage_rpms):
+        return orig(url, dst)
+    rel = d[len(stage_rpms):]
+    c = os.path.join(rpm_cache, rel)
+    want = published_sha256(url)
+    if want is None:
+        raise FileNotFoundError("%s: not in the repository's index" % rel)
+    if os.path.isfile(c) and not verified(c, want):
+        for x in (c, c + ".sha256"):
+            if os.path.exists(x):
+                os.remove(x)
+        print("sharukhan-cache: evicted %s (not the index's sha256)" % os.path.basename(c))
+    if not os.path.isfile(c):
+        tmp = c + ".part"
+        os.makedirs(os.path.dirname(c), exist_ok=True)
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        orig(url, tmp)
+        got = sha256(tmp)
+        if got != want:
+            os.remove(tmp)
+            raise SystemExit("sharukhan-cache: %s has sha256 %s, the index says %s" % (rel, got, want))
+        os.replace(tmp, c)
+        open(c + ".sha256", "w").write(marker_of(c, want))
+        print("sharukhan-cache: fetched %s" % os.path.basename(c))
+    if not (os.path.exists(d) and os.path.samefile(c, d)):
+        link(c, d)
+    return dst
+build.downloader.downloadFile = cached
+# sources: keyed by the checksum the spec names (<algo>/<hex>/<file>), so a
+# file name another release or spec pins to other bytes never meets it; a
+# cached file that fails its checksum is evicted, a stage copy that fails
+# it is replaced, and only a file that passes enters the cache
+orig_get = build.downloader.get
+ALGOS = ("sha512", "sha256", "sha1", "md5")
 def cached_get(package, source, checksum, sourcesPath, URLs, logger):
     algo = next((a for a in ALGOS if a in checksum), None)
     if algo is None or os.sep in source:
@@ -654,6 +691,18 @@ pub fn rpm_of(file: &str, names: &BTreeSet<String>) -> bool {
     }
 }
 
+/// Every package of a spec (`name`, `version-release` without the dist tag)
+/// is in the stage at exactly that version-release: the build takes them
+/// from the published repositories and compiles nothing of the spec.
+pub fn seeded(pkgs: &[(String, String)], stage: &[String], dist: &str) -> bool {
+    let have: BTreeSet<(String, String)> = stage
+        .iter()
+        .filter_map(|f| crate::buildexec::parse_rpm_name(f.rsplit('/').next().unwrap_or(f)))
+        .filter_map(|(n, v, r)| r.strip_suffix(dist).map(|r| (n, format!("{v}-{r}"))))
+        .collect();
+    !pkgs.is_empty() && pkgs.iter().all(|p| have.contains(p))
+}
+
 /// The files of `present` a run must remove: everything the manifest does
 /// not list (a local build of an earlier run), and every RPM of a changed
 /// spec. Without a manifest nothing in the stage is known to be published.
@@ -826,24 +875,6 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
         return Err(format!("release {r}: {why}"));
     }
 
-    // the host fixups the 5.0 cascade applies (buildmode::HOST_FIXUPS), on
-    // this tree and for the media's architecture: an emulated aarch64 build
-    // runs on this host's kernel (qemu-user answers uname(2) from it), so
-    // OpenJDK's configure detects WSL there as natively and needs
-    // --build=aarch64-unknown-linux-gnu. 4.0 has no subrelease (None: every
-    // spec builds). Only now: they edit the working tree, and what the PRs
-    // change (changed_specs, a diff of the working tree against the base)
-    // was read before; `assemble` resets the tree for the next build.
-    let mut fx = crate::buildexec::Fx {
-        release: t.clone(),
-        common: t.clone(),
-        arch: arch.to_string(),
-        sub: crate::specresolve::tree_subrelease(&t),
-        wsl: crate::buildexec::host_is_wsl(),
-        dry: false,
-        log: &mut *log,
-    };
-    crate::buildexec::host_fixups(&mut fx)?;
 
     let stage = t.join("stage");
     let rpms = stage.join("RPMS");
@@ -898,6 +929,34 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     let published = stage_rpms(&rpms);
     fs::write(rpms.join(MANIFEST), published.join("\n") + "\n").map_err(|e| format!("{MANIFEST}: {e}"))?;
     log(&format!("  stage: {} published RPM(s)", published.len()));
+
+    // the host fixups the 5.0 cascade applies (buildmode::HOST_FIXUPS), on
+    // this tree, for the architecture built (the host's). 4.0 has no
+    // subrelease. After the seeding: a spec a fixup cannot fix stops the
+    // build only when the build compiles it - a PR changes it, or a package
+    // of it is not in the stage - not when its packages are published. And
+    // after changed_specs (a diff of the working tree against the base), so
+    // a fixed spec is never taken for a PR's change; `assemble` resets the
+    // tree for the next build.
+    let mut fx = crate::buildexec::Fx {
+        release: t.clone(),
+        common: t.clone(),
+        arch: arch.to_string(),
+        sub: crate::specresolve::tree_subrelease(&t),
+        wsl: crate::buildexec::host_is_wsl(),
+        building: None,
+        dry: false,
+        log: &mut *log,
+    };
+    let mut building = BTreeSet::new();
+    for p in crate::buildexec::openjdk_specs_without_anchor(&fx) {
+        let rel = p.strip_prefix(&t).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+        if specs.contains(&rel) || !seeded(&spec_packages(&t, &rel, &dist, arch, fx.log)?, &published, &dist) {
+            building.insert(p);
+        }
+    }
+    fx.building = Some(building);
+    crate::buildexec::host_fixups(&mut fx)?;
 
     let target = req.img()?;
     let mut produced = None;
@@ -991,20 +1050,33 @@ mod tests {
         fs::create_dir_all(rc.join("x86_64")).unwrap();
         fs::create_dir_all(&sc).unwrap();
         fs::write(rc.join("x86_64/cached-1-1.ph4.x86_64.rpm"), "from-cache").unwrap();
-        // the repository: its index lists new-1-1 (with the sha256 of what it
-        // serves) and not absent-1-1
+        // a cached file whose bytes are not the index's: evicted, fetched again
+        fs::write(rc.join("x86_64/stale-1-1.ph4.x86_64.rpm"), "corrupt").unwrap();
+        // the repository: its index lists cached-1-1, new-1-1 and stale-1-1
+        // (with the sha256 of the published bytes) and not absent-1-1
         let served = d.join("served/RPMS");
         fs::create_dir_all(served.join("repodata")).unwrap();
         fs::create_dir_all(served.join("x86_64")).unwrap();
         fs::write(served.join("x86_64/new-1-1.ph4.x86_64.rpm"), "new-rpm").unwrap();
+        fs::write(served.join("x86_64/stale-1-1.ph4.x86_64.rpm"), "stale-rpm").unwrap();
+        let sha256_of = |s: &str| {
+            let o = Command::new("sh").arg("-c").arg(format!("printf '%s' '{s}' | sha256sum")).output().unwrap();
+            String::from_utf8(o.stdout).unwrap().split_whitespace().next().unwrap().to_string()
+        };
         fs::write(
             served.join("repodata/repomd.xml"),
             r#"<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary"><location href="repodata/p-primary.xml.gz"/></data></repomd>"#,
         )
         .unwrap();
-        let primary = r#"<metadata xmlns="http://linux.duke.edu/metadata/common"><package><checksum type="sha256" pkgid="YES">9ef0bcb1a2b22b9bc4ab6c3e1a7436ab2f9e47e25b6ab6d1a8d84a2d9d6a0bd0</checksum><location href="x86_64/new-1-1.ph4.x86_64.rpm"/></package></metadata>"#;
-        let want = String::from_utf8(Command::new("sha256sum").arg(served.join("x86_64/new-1-1.ph4.x86_64.rpm")).output().unwrap().stdout).unwrap();
-        let primary = primary.replace("9ef0bcb1a2b22b9bc4ab6c3e1a7436ab2f9e47e25b6ab6d1a8d84a2d9d6a0bd0", want.split_whitespace().next().unwrap());
+        let pkg = |file: &str, bytes: &str| {
+            format!(r#"<package><checksum type="sha256" pkgid="YES">{}</checksum><location href="x86_64/{file}"/></package>"#, sha256_of(bytes))
+        };
+        let primary = format!(
+            r#"<metadata xmlns="http://linux.duke.edu/metadata/common">{}{}{}</metadata>"#,
+            pkg("cached-1-1.ph4.x86_64.rpm", "from-cache"),
+            pkg("new-1-1.ph4.x86_64.rpm", "new-rpm"),
+            pkg("stale-1-1.ph4.x86_64.rpm", "stale-rpm")
+        );
         let gz = Command::new("sh").arg("-c").arg(format!("printf '%s' '{primary}' | gzip -c > {}", served.join("repodata/p-primary.xml.gz").display())).status().unwrap();
         assert!(gz.success());
         // the stand-in: downloads write the URL into the file and are counted
@@ -1041,7 +1113,7 @@ def main():
     src = os.path.join(s, "SOURCES")
     for f in ["a-1.tar.gz", "bad-1.tar.gz", "good-1.tar.gz"]:
         downloader.get("p", f, {"sha512": sha("https://src/" + f)}, src, ["https://src"], None)
-    for f in ["RPMS/x86_64/cached-1-1.ph4.x86_64.rpm", "RPMS/x86_64/new-1-1.ph4.x86_64.rpm", "RPMS/x86_64/absent-1-1.ph4.x86_64.rpm"]:
+    for f in ["RPMS/x86_64/cached-1-1.ph4.x86_64.rpm", "RPMS/x86_64/new-1-1.ph4.x86_64.rpm", "RPMS/x86_64/stale-1-1.ph4.x86_64.rpm", "RPMS/x86_64/absent-1-1.ph4.x86_64.rpm"]:
         try:
             downloader.downloadFile("https://repo/" + f, os.path.join(s, f))
         except Exception as e:
@@ -1089,6 +1161,33 @@ def main():
         assert!(!sc.join("a-1.tar.gz").exists(), "sources are never cached by name alone");
         assert!(tree.join("stage/SOURCES/a-1.tar.gz").is_file());
         assert!(!rc.join("other").exists() && tree.join("other").is_file());
+        // the stale cache entry: evicted, fetched from the repository
+        assert!(calls.contains("https://repo/RPMS/x86_64/stale-1-1"), "{calls}");
+        assert_eq!(fs::read_to_string(rc.join("x86_64/stale-1-1.ph4.x86_64.rpm")).unwrap(), "stale-rpm");
+        assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/stale-1-1.ph4.x86_64.rpm")).unwrap(), "stale-rpm");
+        // every cached RPM carries its marker, bound to the index's sha256
+        for (f, b) in [("cached", "from-cache"), ("new", "new-rpm"), ("stale", "stale-rpm")] {
+            let m = fs::read_to_string(rc.join(format!("x86_64/{f}-1-1.ph4.x86_64.rpm.sha256"))).unwrap();
+            assert!(m.starts_with(&format!("{} ", sha256_of(b))), "{f}: {m}");
+        }
+        assert!(fs::read_dir(rc.join("x86_64")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
+        let run = || Command::new("python3").arg(&drv).arg(&tree).arg(&rc).arg(&sc).args(["-c", "cfg.json", "-t", "minimal-iso"]).output().unwrap();
+        // again, nothing changed: no RPM is downloaded
+        for f in ["cached", "new", "stale"] {
+            fs::remove_file(tree.join(format!("stage/RPMS/x86_64/{f}-1-1.ph4.x86_64.rpm"))).unwrap();
+        }
+        assert!(run().status.success());
+        let calls = fs::read_to_string(tree.join("calls")).unwrap();
+        assert!(!calls.contains("x86_64/cached-1-1") && !calls.contains("x86_64/new-1-1") && !calls.contains("x86_64/stale-1-1"), "{calls}");
+        assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/new-1-1.ph4.x86_64.rpm")).unwrap(), "new-rpm");
+        // a cached file changed behind the marker (same size): hashed, evicted;
+        // the repository does not serve it, so the fetch fails its sha256
+        fs::write(rc.join("x86_64/cached-1-1.ph4.x86_64.rpm"), "from-cachX").unwrap();
+        let o = run();
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr).to_string() + &String::from_utf8_lossy(&o.stdout);
+        assert!(err.contains("evicted cached-1-1") && err.contains("the index says"), "{err}");
+        assert!(!rc.join("x86_64/cached-1-1.ph4.x86_64.rpm").exists() && !rc.join("x86_64/cached-1-1.ph4.x86_64.rpm.part").exists());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1114,6 +1213,23 @@ def main():
         assert!(e.contains("security") && e.contains("2.7"), "{e}");
         assert!(variant_unsupported("4.0", "none").is_none());
         assert!(variant_unsupported("5.0", "fips").is_none());
+    }
+
+    /// A spec is taken from the repositories only when the stage holds every
+    /// package of it at the spec's own version-release (dist tag included).
+    #[test]
+    fn a_spec_counts_as_seeded_only_with_every_package_at_its_version_release() {
+        let pk = vec![("openjdk21".to_string(), "21.0.13.1-1".to_string()), ("openjdk21-doc".to_string(), "21.0.13.1-1".to_string())];
+        let stage = vec![
+            "x86_64/openjdk21-21.0.13.1-1.ph4.x86_64.rpm".to_string(),
+            "x86_64/openjdk21-doc-21.0.13.1-1.ph4.x86_64.rpm".to_string(),
+        ];
+        assert!(seeded(&pk, &stage, ".ph4"));
+        assert!(!seeded(&pk, &stage[..1], ".ph4"), "a package missing: compiled");
+        let older = vec!["x86_64/openjdk21-21.0.12-1.ph4.x86_64.rpm".to_string(), stage[1].clone()];
+        assert!(!seeded(&pk, &older, ".ph4"), "another version: compiled");
+        assert!(!seeded(&pk, &stage, ".ph5"), "another dist");
+        assert!(!seeded(&[], &stage, ".ph4"), "a spec without packages is not known to be published");
     }
 
     #[test]

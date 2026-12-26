@@ -92,14 +92,8 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
 
     // --- what this host and this harness can actually drive ----------------
     println!("selection: {} row(s)", sel.len());
-    let own: Vec<Permutation>;
-    let sel = if o.own_release {
-        own = own_release_rows(cfg, &sel, &mut |m| println!("{m}"));
-        &own[..]
-    } else {
-        &sel[..]
-    };
-    let runnable = host_runnable(sel, &mut |m| println!("{m}"));
+    let sel = in_scope_rows(cfg, &sel, o.own_release, &mut |m| println!("{m}"));
+    let runnable = host_runnable(&sel, &mut |m| println!("{m}"));
     if runnable.is_empty() {
         return Err("nothing in the selection can be run autonomously on this host".into());
     }
@@ -380,14 +374,18 @@ fn excluded_groups(groups: &[Group]) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// `--own-release`: the rows of the configured release built for the host's
-/// architecture; another release's rows and build-only rows are named and
-/// left out.
-fn own_release_rows(cfg: &Config, sel: &[Permutation], say: &mut dyn FnMut(&str)) -> Vec<Permutation> {
+/// The rows of `sel` this run is about; every other one is named, skipped.
+/// `--own-release` keeps the configured release's rows built for the host's
+/// architecture (another release's rows and build-only rows are left out);
+/// a configured kernel or systemd profile leaves out another release's rows
+/// (matrix::profile_skip).
+fn in_scope_rows(cfg: &Config, sel: &[Permutation], own_release: bool, say: &mut dyn FnMut(&str)) -> Vec<Permutation> {
     let mut out = Vec::new();
     for p in sel {
-        if p.release.as_deref().is_some_and(|r| r != cfg.release) || p.is_build_only() {
+        if own_release && (p.release.as_deref().is_some_and(|r| r != cfg.release) || p.is_build_only()) {
             say(&format!("  skipped {:<5} not the configured release on this architecture (--own-release)", p.id));
+        } else if let Some(why) = matrix::profile_skip(cfg, p) {
+            say(&format!("  skipped {:<5} {why}", p.id));
         } else {
             out.push(p.clone());
         }
