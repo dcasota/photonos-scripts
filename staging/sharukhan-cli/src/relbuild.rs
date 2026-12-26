@@ -826,6 +826,25 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
         return Err(format!("release {r}: {why}"));
     }
 
+    // the host fixups the 5.0 cascade applies (buildmode::HOST_FIXUPS), on
+    // this tree and for the media's architecture: an emulated aarch64 build
+    // runs on this host's kernel (qemu-user answers uname(2) from it), so
+    // OpenJDK's configure detects WSL there as natively and needs
+    // --build=aarch64-unknown-linux-gnu. 4.0 has no subrelease (None: every
+    // spec builds). Only now: they edit the working tree, and what the PRs
+    // change (changed_specs, a diff of the working tree against the base)
+    // was read before; `assemble` resets the tree for the next build.
+    let mut fx = crate::buildexec::Fx {
+        release: t.clone(),
+        common: t.clone(),
+        arch: arch.to_string(),
+        sub: crate::specresolve::tree_subrelease(&t),
+        wsl: crate::buildexec::host_is_wsl(),
+        dry: false,
+        log: &mut *log,
+    };
+    crate::buildexec::host_fixups(&mut fx)?;
+
     let stage = t.join("stage");
     let rpms = stage.join("RPMS");
     fs::create_dir_all(&rpms).map_err(|e| format!("{}: {e}", rpms.display()))?;
