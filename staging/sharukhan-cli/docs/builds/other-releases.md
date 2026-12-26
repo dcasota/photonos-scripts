@@ -23,7 +23,7 @@ the 5.0 build root's configuration.
 | PRs | the `[release 4.0]` section of `config/variants.conf`. Their commits are cherry-picked onto `fork/4.0`, each commit once; a conflict fails the build and names the branch. An empty section builds the tree as it is. |
 | published RPMs | build.py's `pull-stage-rpms` seeds the stage with every RPM the tree's specs produce that Broadcom publishes (`photon_release_4.0_<arch>`, then `photon_updates_4.0_<arch>`; `MC_PUBLISHED_REPOS` replaces the list). Every RPM of a spec the PRs change is removed before and after the seeding, so the PRs' packages are always built from the PRs. |
 | stage | only the files the last seeding recorded (`stage/RPMS/.sharukhan-published`) survive into the next build; a local build of an earlier run never does. |
-| host fixups | the fixups the 5.0 cascade applies to its trees (`buildmode::HOST_FIXUPS`), on the one tree: `--build=<arch>-unknown-linux-gnu` for OpenJDK's configure on a WSL2 host, python3's PGO training without `test_generators`, sssd's serial `make install`, run-in-chroot.sh keeping fd 255. They run after the stage is seeded and the PRs' changes are read, so a fixed spec is never taken for a changed one, and the next build's checkout resets them. An OpenJDK spec without the line the flag is appended to stops the build before it starts only when the build compiles it: a PR changes it, or a package of it is not in the stage at the spec's version-release. A spec whose packages are published is only reported. The architecture is the host's. `SPECS/openjdk8` (jdk8u) has no WSL check in its configure and is left as it is. |
+| host fixups | the fixups the 5.0 cascade applies to its trees (`buildmode::HOST_FIXUPS`), on the one tree: `--build=<arch>-unknown-linux-gnu` for OpenJDK's configure on a WSL2 host, python3's PGO training without `test_generators`, sssd's serial `make install`, run-in-chroot.sh keeping fd 255. They run after the stage is seeded and the PRs' changes are read, so a fixed spec is never taken for a changed one, and the next build's checkout resets them. An OpenJDK spec without the line the flag is appended to stops the build before it starts only when the build compiles it: a PR changes it, or a package of it is not in the stage at the spec's version-release. A spec whose packages are published is only reported. The triplet is the media's architecture (aarch64 under emulation: see below). `SPECS/openjdk8` (jdk8u) has no WSL check in its configure and is left as it is. |
 | build | `build.py -t minimal-iso` or `-t iso` in the builder container, at the host's thread count. |
 | media | the ISO must carry each changed spec's packages at the spec's own version-release, and the installer the tree's spec builds; it is then delivered like any other ISO (cache, `photon.iso`, sha256, `MC_ISO_STORE`). `inputs.txt` records the fork's 4.0 commit, each PR branch's commit (one `pr:<branch>` line each), the image type, the installer version, the builder image and the repositories. |
 
@@ -94,11 +94,57 @@ the work filesystem has at least `MC_MIN_FREE_GB` (default 60) GB free. Below
 that the run stops with the free and the required space, rather than start a
 root of 40-50 GB that would fill the disk part-way through.
 
+## aarch64 media, built under emulation
+
+A row whose canister is `fips0-aarch64` asks for aarch64 media. VMware on this
+x86_64 host cannot run an aarch64 guest, so such a row is **build-only**: its
+verdict is the ISO build, the media gate and the media checks
+(`oracle::media`), recorded as evidence like any row's, with `install`
+recorded as skipped. `build.iso` passes only for media of the row's
+architecture: every RPM is aarch64 or noarch, every EFI loader (in
+`efiboot.img` and under `EFI/BOOT`) is an aarch64 PE image, and so is every
+kernel with an EFI stub.
+
+The one emulated path is aarch64 media on an x86_64 host. It needs the
+qemu-aarch64 binfmt handler registered, `enabled` and with flag `F`; the
+builder and the matrix read that one probe. On an aarch64 host, aarch64
+media build natively (the same base image, no `--platform`), and a row of
+any other architecture is skipped with "no emulated path".
+
+A 4.0 aarch64 row (a08, a09) is built by the same relbuild path, in its own
+root (`work/rel4.0-root-aarch64`), by the aarch64 builder under the host's
+qemu-aarch64 binfmt handler:
+
+- the aarch64 builder is the builder's definition on the official
+  `photon:5.0-arm64` image, accepted only with its pinned ID. Its packages are
+  resolved by that image's own tdnf against the aarch64 repositories,
+  pinned to the host's version-release, and VMware-signed. The pure wheels are
+  shared, and each binary wheel is the same requirement's aarch64 file
+  (`wheels-aarch64.lock`). Make its lock with
+  `sharukhan builder --arch aarch64 lock`;
+- the stage is seeded from `photon_release_4.0_aarch64` and
+  `photon_updates_4.0_aarch64`, through `work/published-cache/4.0-aarch64`;
+- only the packages the PRs change are compiled under emulation;
+- the host fixups use the media's architecture: under qemu-user, uname(2) is
+  answered by the host kernel, so an emulated build reports `uname -m`
+  aarch64 with the host's WSL2 release, OpenJDK's config.guess (17, 21, 25)
+  turns that into `aarch64-pc-wsl`, and its configure stops with "Incorrect
+  wsl1 installation" unless the spec names `--build=aarch64-unknown-linux-gnu`.
+
+The 5.0 aarch64 rows (a01-a07, c02) have no build path. The 5.0 cascade
+drives build.py natively and composes its media with the installer image
+sharukhan builds for this host (`poiimage`). An emulated 5.0 build would need
+that image for aarch64 on a base image whose provenance is recorded, and the
+cascade's stages run in the aarch64 builder. The rows are listed with that
+reason and skipped.
+
 ## Running it
 
 ```
 sharukhan build-iso --release 4.0 --iso-type minimal --poi 2.7 --allow-build
 sharukhan run --only v01,v02 --allow-build
+sharukhan builder --arch aarch64 lock
+sharukhan run --only a08 --allow-build
 ```
 
 `run --all` includes the 4.0 rows; `run --all --own-release` leaves them

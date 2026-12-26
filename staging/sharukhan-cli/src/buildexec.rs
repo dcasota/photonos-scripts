@@ -40,8 +40,9 @@ impl Ctx<'_> {
 ///
 /// The 5.0 cascade fills it from its [`Ctx`] ([`fx_of`]): two trees, the
 /// host's architecture. A release that builds itself (relbuild: 4.0) has
-/// one tree, which is both; it builds for the host's architecture too, and
-/// names it here, since the fixups that write a triplet take it from `arch`.
+/// one tree, which is both, and its media may be for another architecture
+/// than the host's (aarch64 under qemu emulation): the fixups that write a
+/// triplet take it from `arch`, the media's.
 /// A tree without a subrelease (4.0) passes None: every spec builds, unless
 /// the build names what it compiles (`building`).
 pub struct Fx<'a> {
@@ -76,6 +77,10 @@ impl Fx<'_> {
             Tree::Release => &self.release,
             Tree::Common => &self.common,
         }
+    }
+    #[cfg(test)]
+    pub fn spec_trees_for_test(&self) -> Vec<PathBuf> {
+        self.spec_trees()
     }
     /// The trees whose SPECS a fixup over both trees scans, each once.
     fn spec_trees(&self) -> Vec<PathBuf> {
@@ -1273,6 +1278,11 @@ fn spec_copies(root: &Path, rel: &str) -> Vec<PathBuf> {
 ///
 /// OpenJDK's config.guess (17, 21, 25) rewrites `(unknown|pc)-linux-gnu` to
 /// `pc-wsl` for any architecture; the triplet written is `fx.arch`'s.
+///
+/// The host's kernel is what counts for emulated media too: under qemu-user
+/// (binfmt) uname(2) is answered by the host kernel, so an aarch64 build
+/// sees `uname -m` aarch64 and `uname -r` "...microsoft-standard-WSL2",
+/// and config.guess turns aarch64-unknown-linux-gnu into aarch64-pc-wsl.
 fn openjdk_wsl2(c: &mut Fx) -> Result<(), String> {
     let wsl = c.wsl;
     if !wsl {
@@ -1287,8 +1297,9 @@ fn openjdk_wsl2(c: &mut Fx) -> Result<(), String> {
 
 /// The architecture the cascade builds for. It is the host's by
 /// construction: build.rs refuses a request for any other architecture
-/// before the cascade starts. relbuild applies the same fixups with the
-/// architecture it builds ([`Fx::arch`]), which is the host's as well.
+/// before the cascade starts. Emulated media (aarch64 on x86_64) take their
+/// own build path (relbuild), which applies the same fixups with the
+/// media's arch ([`Fx::arch`]).
 fn cascade_arch() -> &'static str {
     std::env::consts::ARCH
 }

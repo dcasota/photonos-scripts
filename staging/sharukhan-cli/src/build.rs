@@ -464,6 +464,13 @@ pub fn subrelease_cfg(cfg: &Config, req: &IsoRequest) -> Result<Config, String> 
             cfg.release
         ));
     }
+    // The cascade builds for the host's architecture and composes the media
+    // with the host's installer image; an aarch64 request of this release
+    // would come out as x86_64 media under the aarch64 name.
+    let arch = crate::relbuild::req_arch(req);
+    if arch != std::env::consts::ARCH {
+        return Err(format!("{}", crate::relbuild::NO_CASCADE_ARCH.replace("{arch}", arch).replace("{release}", &cfg.release)));
+    }
     if req.subrelease.is_some() && (req.kernel.is_some() || req.systemd.is_some()) {
         return Err("a pinned subrelease cannot be combined with a kernel or systemd profile".into());
     }
