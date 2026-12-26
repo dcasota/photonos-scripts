@@ -91,6 +91,10 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
             println!("  skipped {:<5} not the configured release on this architecture (--own-release)", p.id);
             continue;
         }
+        if let Some(why) = matrix::profile_skip(cfg, p) {
+            println!("  skipped {:<5} {why}", p.id);
+            continue;
+        }
         if let Some(why) = p.unrunnable_reason() {
             // The REASON, not just the refusal: a row absent from a run is
             // only recoverable a year later if the run said why.

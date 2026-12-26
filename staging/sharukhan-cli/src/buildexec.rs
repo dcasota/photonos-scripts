@@ -40,17 +40,22 @@ impl Ctx<'_> {
 ///
 /// The 5.0 cascade fills it from its [`Ctx`] ([`fx_of`]): two trees, the
 /// host's architecture. A release that builds itself (relbuild: 4.0) has
-/// one tree, which is both, and its media may be for another architecture
-/// than the host's (aarch64 under qemu emulation), which the fixups that
-/// name a triplet must use. A tree without a subrelease (4.0) passes None:
-/// every spec builds.
+/// one tree, which is both; it builds for the host's architecture too, and
+/// names it here, since the fixups that write a triplet take it from `arch`.
+/// A tree without a subrelease (4.0) passes None: every spec builds, unless
+/// the build names what it compiles (`building`).
 pub struct Fx<'a> {
     pub release: PathBuf,
     pub common: PathBuf,
     pub arch: String,
     pub sub: Option<u32>,
-    /// The host is WSL2 ([`host_is_wsl`]); emulated media run on its kernel.
+    /// The host is WSL2 ([`host_is_wsl`]).
     pub wsl: bool,
+    /// The specs this build compiles from source, when the build knows them
+    /// (relbuild: the PRs' specs and whatever the published repositories did
+    /// not seed). A spec a fixup cannot fix stops the build only if it is
+    /// one of them; None decides by `sub`, as the cascade does.
+    pub building: Option<std::collections::BTreeSet<PathBuf>>,
     pub dry: bool,
     pub log: &'a mut dyn FnMut(&str),
 }
@@ -99,6 +104,7 @@ fn fx_of<'b>(c: &'b mut Ctx) -> Fx<'b> {
         arch: cascade_arch().to_string(),
         sub,
         wsl: host_is_wsl(),
+        building: None,
         dry: c.dry,
         log: &mut *c.log,
     }
@@ -1265,11 +1271,8 @@ fn spec_copies(root: &Path, rel: &str) -> Vec<PathBuf> {
 /// Gated on the host actually being WSL2. On any other host the flag would be
 /// a gratuitous spec edit, and the five scripts all carried this guard.
 ///
-/// The host's kernel is what counts for emulated media too: under qemu-user
-/// (binfmt) uname(2) is answered by the host kernel, so an aarch64 build
-/// sees `uname -m` aarch64 and `uname -r` "...microsoft-standard-WSL2",
-/// and OpenJDK's config.guess (17, 21, 25) turns aarch64-unknown-linux-gnu
-/// into aarch64-pc-wsl. The triplet is then `fx.arch`, the media's.
+/// OpenJDK's config.guess (17, 21, 25) rewrites `(unknown|pc)-linux-gnu` to
+/// `pc-wsl` for any architecture; the triplet written is `fx.arch`'s.
 fn openjdk_wsl2(c: &mut Fx) -> Result<(), String> {
     let wsl = c.wsl;
     if !wsl {
@@ -1284,9 +1287,8 @@ fn openjdk_wsl2(c: &mut Fx) -> Result<(), String> {
 
 /// The architecture the cascade builds for. It is the host's by
 /// construction: build.rs refuses a request for any other architecture
-/// before the cascade starts, and emulated media (aarch64 on x86_64) take
-/// their own build path (relbuild), which applies the same fixups with the
-/// media's arch ([`Fx::arch`]).
+/// before the cascade starts. relbuild applies the same fixups with the
+/// architecture it builds ([`Fx::arch`]), which is the host's as well.
 fn cascade_arch() -> &'static str {
     std::env::consts::ARCH
 }
@@ -1312,6 +1314,37 @@ fn openjdk_build_flag(c: &mut Ctx, arch: &str, sub: Option<u32>) -> Result<(), S
 ///
 /// Only `openjdk` directories: 4.0's SPECS/openjdk8 (jdk8u) has no such
 /// check in its config.guess or generated configure, so nothing to fix.
+/// The openjdk specs of `fx`'s trees that [`openjdk_flag_in`] cannot fix:
+/// they run configure without the flag, name no other `--build=` triplet,
+/// and have no `--disable-warnings-as-errors` line to append it to. Whether
+/// the build compiles them decides whether that stops it (`Fx::building`).
+pub fn openjdk_specs_without_anchor(fx: &Fx) -> Vec<PathBuf> {
+    let flag = format!("--build={}-unknown-linux-gnu", fx.arch);
+    let mut v = Vec::new();
+    for root in fx.spec_trees() {
+        for dir in spec_dirs(&root, "openjdk") {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for path in entries {
+                let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                if !(name.starts_with("openjdk") && name.ends_with(".spec")) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else { continue };
+                if text.contains("sh ./configure")
+                    && !text.contains(&flag)
+                    && wrong_build_flag(&text).is_none()
+                    && !text.contains("--disable-warnings-as-errors\n")
+                {
+                    v.push(path);
+                }
+            }
+        }
+    }
+    v
+}
+
 fn openjdk_flag_in(c: &mut Fx) -> Result<(), String> {
     let flag = format!("--build={}-unknown-linux-gnu", c.arch);
     let sub = c.sub;
@@ -1342,16 +1375,23 @@ fn openjdk_flag_in(c: &mut Fx) -> Result<(), String> {
                     ),
                 };
                 if out == text {
-                    let active = match (text.lines().find_map(|l| l.trim().strip_prefix("%global build_if").map(str::trim)), sub) {
-                        (Some(expr), Some(n)) => crate::sync::eval_build_if(expr, n).unwrap_or(true),
-                        _ => true,
+                    let active = match &c.building {
+                        Some(built) => built.contains(&path),
+                        None => match (text.lines().find_map(|l| l.trim().strip_prefix("%global build_if").map(str::trim)), sub) {
+                            (Some(expr), Some(n)) => crate::sync::eval_build_if(expr, n).unwrap_or(true),
+                            _ => true,
+                        },
                     };
                     if active {
                         unanchored.push(shown);
                     } else {
+                        let why = if c.building.is_some() {
+                            "this build takes its packages from the published repositories"
+                        } else {
+                            "it does not build at this subrelease"
+                        };
                         c.say(&format!(
-                            "  warning: {shown} runs configure without a `--disable-warnings-as-errors` line for {flag}; \
-                             it does not build at this subrelease"
+                            "  warning: {shown} runs configure without a `--disable-warnings-as-errors` line for {flag}; {why}"
                         ));
                     }
                     continue;
@@ -6212,7 +6252,7 @@ mod tests {
     /// release is being built - that is the property that stops the five
     /// scripts' fixup table growing back.
     /// relbuild's tree (4.0) is both trees: every host fixup reaches it once,
-    /// the triplet is the media's arch (aarch64 under emulation), 4.0's
+    /// the triplet is `arch`'s (any architecture: the argument), 4.0's
     /// openjdk8 (jdk8u: no WSL check in its configure) is left alone, and
     /// without a subrelease an anchorless openjdk spec builds, so it is refused.
     #[test]
@@ -6239,6 +6279,7 @@ mod tests {
                     arch: arch.into(),
                     sub: None,
                     wsl,
+                    building: None,
                     dry: false,
                     log: &mut |l: &str| seen.push(l.to_string()),
                 };
@@ -6266,6 +6307,39 @@ mod tests {
         // no subrelease: every spec builds, so an anchorless one is refused before the build
         fs::write(t.join("SPECS/openjdk/openjdk21.spec"), jdk8).unwrap();
         assert!(run("aarch64", true).unwrap_err().contains("SPECS/openjdk/openjdk21.spec"));
+        // it is the one spec the fixup cannot fix
+        {
+            let fx = Fx { release: t.clone(), common: t.clone(), arch: "x86_64".into(), sub: None, wsl: true, building: None, dry: false, log: &mut |_: &str| {} };
+            assert_eq!(openjdk_specs_without_anchor(&fx), vec![t.join("SPECS/openjdk/openjdk21.spec")]);
+        }
+        // the build knows what it compiles: published, the spec is only reported ...
+        let mut seen = Vec::new();
+        {
+            let mut fx = Fx {
+                release: t.clone(),
+                common: t.clone(),
+                arch: "x86_64".into(),
+                sub: None,
+                wsl: true,
+                building: Some(Default::default()),
+                dry: false,
+                log: &mut |l: &str| seen.push(l.to_string()),
+            };
+            host_fixups(&mut fx).unwrap();
+        }
+        assert!(seen.iter().any(|l| l.contains("warning: SPECS/openjdk/openjdk21.spec") && l.contains("published repositories")), "{seen:?}");
+        // ... compiled from source, it stops the build
+        let mut fx = Fx {
+            release: t.clone(),
+            common: t.clone(),
+            arch: "x86_64".into(),
+            sub: None,
+            wsl: true,
+            building: Some([t.join("SPECS/openjdk/openjdk21.spec")].into_iter().collect()),
+            dry: false,
+            log: &mut |_: &str| {},
+        };
+        assert!(host_fixups(&mut fx).unwrap_err().contains("SPECS/openjdk/openjdk21.spec"));
         // not WSL: openjdk is left as it is
         let seen = run("aarch64", false).unwrap();
         assert!(seen.iter().any(|l| l.contains("[skip] openjdk-wsl2-build-flag: not a WSL host")), "{seen:?}");
