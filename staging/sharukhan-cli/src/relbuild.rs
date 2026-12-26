@@ -741,6 +741,22 @@ pub fn rpm_of(file: &str, names: &BTreeSet<String>) -> bool {
     }
 }
 
+/// The host fixups' context for a request's build: its one tree as both
+/// trees, the request's media architecture (`req_arch`: aarch64 for an
+/// emulated row), the tree's subrelease (None on 4.0), this host's WSL.
+pub fn fixups_for<'a>(t: &Path, req: &IsoRequest, log: &'a mut dyn FnMut(&str)) -> crate::buildexec::Fx<'a> {
+    crate::buildexec::Fx {
+        release: t.to_path_buf(),
+        common: t.to_path_buf(),
+        arch: req_arch(req).to_string(),
+        sub: crate::specresolve::tree_subrelease(t),
+        wsl: crate::buildexec::host_is_wsl(),
+        building: None,
+        dry: false,
+        log,
+    }
+}
+
 /// Every package of a spec (`name`, `version-release` without the dist tag)
 /// is in the stage at exactly that version-release: the build takes them
 /// from the published repositories and compiles nothing of the spec.
@@ -982,23 +998,17 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     log(&format!("  stage: {} published RPM(s)", published.len()));
 
     // the host fixups the 5.0 cascade applies (buildmode::HOST_FIXUPS), on
-    // this tree, for the architecture built (the host's). 4.0 has no
+    // this tree, for the media's architecture: an emulated aarch64 build runs
+    // on this host's kernel (qemu-user answers uname(2) from it), so OpenJDK's
+    // configure detects WSL there as natively and needs
+    // --build=aarch64-unknown-linux-gnu. 4.0 has no
     // subrelease. After the seeding: a spec a fixup cannot fix stops the
     // build only when the build compiles it - a PR changes it, or a package
     // of it is not in the stage - not when its packages are published. And
     // after changed_specs (a diff of the working tree against the base), so
     // a fixed spec is never taken for a PR's change; `assemble` resets the
     // tree for the next build.
-    let mut fx = crate::buildexec::Fx {
-        release: t.clone(),
-        common: t.clone(),
-        arch: arch.to_string(),
-        sub: crate::specresolve::tree_subrelease(&t),
-        wsl: crate::buildexec::host_is_wsl(),
-        building: None,
-        dry: false,
-        log: &mut *log,
-    };
+    let mut fx = fixups_for(&t, req, &mut *log);
     let mut building = BTreeSet::new();
     for p in crate::buildexec::openjdk_specs_without_anchor(&fx) {
         let rel = p.strip_prefix(&t).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
@@ -1281,6 +1291,30 @@ def main():
         assert!(!seeded(&pk, &older, ".ph4"), "another version: compiled");
         assert!(!seeded(&pk, &stage, ".ph5"), "another dist");
         assert!(!seeded(&[], &stage, ".ph4"), "a spec without packages is not known to be published");
+    }
+
+    /// The fixups of an emulated row's build write the media's triplet, a
+    /// native row's the host's: the request's architecture reaches them.
+    #[test]
+    fn an_emulated_rows_fixups_name_the_media_arch() {
+        let d = std::env::temp_dir().join(format!("relbuild-fx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("SPECS/openjdk")).unwrap();
+        let spec = d.join("SPECS/openjdk/openjdk21.spec");
+        for (canister, arch) in [("fips0-aarch64", "aarch64"), ("prebuilt", std::env::consts::ARCH)] {
+            fs::write(&spec, "sh ./configure \\\n    --disable-warnings-as-errors\n").unwrap();
+            let mut log = |_: &str| {};
+            let mut fx = fixups_for(&d, &req(canister), &mut log);
+            assert_eq!(fx.arch, arch);
+            assert_eq!(fx.spec_trees_for_test(), vec![d.clone()]);
+            assert_eq!(fx.sub, None, "4.0 has no subrelease");
+            fx.wsl = true;
+            fx.building = Some(Default::default());
+            crate::buildexec::host_fixups(&mut fx).unwrap();
+            let text = fs::read_to_string(&spec).unwrap();
+            assert!(text.contains(&format!("--build={arch}-unknown-linux-gnu\n")), "{canister}: {text}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
