@@ -925,7 +925,9 @@ fn gate(ctx: &Ctx) -> Result<Outcome, String> {
     // this run's fast-loop results count where everything that decides them
     // is unchanged (reuse::find); none from before this run's fast loop
     let since = fastloop_since(ctx)?;
-    let mut a = vec!["run", "--all", "--allow-build"];
+    // the gate decides on the configured release's PRs: another release's
+    // rows and build-only rows are not its business
+    let mut a = vec!["run", "--all", "--own-release", "--allow-build"];
     if let Some(s) = since.as_deref() {
         a.extend(["--reuse-since", s]);
     }

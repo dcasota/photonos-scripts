@@ -486,6 +486,69 @@ pub fn stop_job_containers(job: i64) -> Result<Vec<String>, String> {
 }
 
 pub fn container_make(image: &str, root: &Path, release: &Path, args: &[&str]) -> Command {
+    container_run(image, root, release, "make", args)
+}
+
+/// A build program of a release tree (`make`, or `python3 build.py` for a
+/// target the Makefile cannot pass arguments to, such as
+/// `pull-stage-rpms <url>`), run the way `make` is: as root, with the
+/// network, the docker socket and the shared root. Unlike `tool_command`,
+/// this is the build itself, not a reader of specs.
+pub fn build_command(release: &Path, prog: &str, args: &[&str], log: &mut dyn FnMut(&str)) -> Result<Command, String> {
+    match mode()? {
+        Mode::Host => {
+            let mut c = Command::new("sudo");
+            c.arg(prog).args(args).current_dir(release);
+            Ok(c)
+        }
+        Mode::Container => {
+            let root = shared_root();
+            if !under(release, &root) {
+                return Err(format!(
+                    "{} is outside the builder's shared root {}: the container sees only that tree",
+                    release.display(),
+                    root.display()
+                ));
+            }
+            check_shared(&root)?;
+            // the container mounts the shared root only: a path argument
+            // outside it (a driver script, a cache) would name a file the
+            // build cannot see, or one it would create inside the container
+            let outside = outside_root(&root, args);
+            if !outside.is_empty() {
+                return Err(format!(
+                    "{prog}: {} outside the builder's shared root {}: the container sees only that tree",
+                    outside.join(", "),
+                    root.display()
+                ));
+            }
+            let image = ensure(log)?;
+            Ok(container_run(&image, &root, release, prog, args))
+        }
+    }
+}
+
+/// The absolute path arguments (also `--opt=/path`) that do not lie under
+/// `root`; a path that climbs with `..` counts as outside, whatever it
+/// resolves to.
+pub fn outside_root(root: &Path, args: &[&str]) -> Vec<String> {
+    args.iter()
+        .filter_map(|a| {
+            let p = match a.split_once('=') {
+                Some((k, v)) if k.starts_with('-') => v,
+                _ => a,
+            };
+            p.starts_with('/').then_some(p)
+        })
+        .filter(|p| {
+            let path = Path::new(p);
+            path.components().any(|c| c == std::path::Component::ParentDir) || !under(path, root)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn container_run(image: &str, root: &Path, cwd: &Path, prog: &str, args: &[&str]) -> Command {
     let mut c = Command::new("docker");
     c.args(["run", "--rm", "--privileged", "--network", "host"]);
     label_job(&mut c);
@@ -497,9 +560,9 @@ pub fn container_make(image: &str, root: &Path, release: &Path, args: &[&str]) -
             r = root.display()
         ))
         .arg("-w")
-        .arg(release)
+        .arg(cwd)
         .arg(image)
-        .arg("make")
+        .arg(prog)
         .args(args);
     c
 }
@@ -824,6 +887,15 @@ pub fn cli(args: &[String]) -> u8 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_build_argument_outside_the_shared_root_is_named() {
+        let root = Path::new("/r/gate");
+        let args = ["/r/gate/work/drv.py", "-c", "cfg.json", "--cache=/var/cache/x", "/r/gate/../etc/x", "/r/gatex/y", "relative/z"];
+        assert_eq!(outside_root(root, &args), vec!["/var/cache/x", "/r/gate/../etc/x", "/r/gatex/y"]);
+        assert!(outside_root(root, &["/r/gate/a", "-t", "minimal-iso"]).is_empty());
+    }
+
 
     /// The probe is a printf format: no `%`, no quote may reach the shell.
     #[test]

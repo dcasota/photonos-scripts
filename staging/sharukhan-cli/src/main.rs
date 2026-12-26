@@ -12,6 +12,7 @@ mod branchguard;
 mod build;
 mod tslog;
 mod reuse;
+mod relbuild;
 mod safepath;
 mod sdver;
 mod specswitch;
@@ -172,6 +173,8 @@ OPTIONS:
                         verify, teardown)
     --only <ids>        comma-separated permutation ids (plan, report, run)
     --all               every permutation in the matrix (run); every running job (stop)
+    --own-release       only the configured release's rows on this architecture (run);
+                        what a sync's gate runs
     --allow-build       permit an ISO build; OFF by default, because a build takes
                         hours and shares $PHOTON_TREE/stage with everything else
     --iso <path>        ISO to attach (create-vm) or under test (verify: media checks
@@ -203,7 +206,8 @@ OPTIONS:
                         schema/package-lifecycle-policy.json (package lifecycle)
     --pkg-force-unverified  run the lifecycle although verify failed checks
     --purge             delete old stashes as well (teardown)
-    --release <r>       4.0 | 5.0 | 6.0 (build); default 5.0
+    --release <r>       4.0 | 5.0 | 6.0 (build); 4.0 (build-iso: another release's
+                        ISO from its own tree, docs/builds/other-releases.md); default 5.0
     --subrelease <s>    mainline | 90 | 91 | 93 (build, build-iso); default mainline.
                         build-iso builds a pinned ISO in its own root
                         (work/sr<n>-root), cached as <iso>-sr<n>
@@ -323,6 +327,7 @@ struct Args {
     severity: Option<String>,
     jobs: Option<u64>,
     all: bool,
+    own_release: bool,
     job: Option<i64>,
     dry_run: bool,
     deliver_only: bool,
@@ -452,6 +457,7 @@ fn parse_from(mut a: impl Iterator<Item = String>) -> Result<Args, String> {
         severity: None,
         jobs: None,
         all: false,
+        own_release: false,
         job: None,
         dry_run: false,
         deliver_only: false,
@@ -548,6 +554,7 @@ fn parse_from(mut a: impl Iterator<Item = String>) -> Result<Args, String> {
                 out.job = Some(v.parse().map_err(|_| format!("--job: not a number: {v}"))?);
             }
             "--all" => out.all = true,
+            "--own-release" => out.own_release = true,
             "--dry-run" => out.dry_run = true,
             "--keep" => out.keep = true,
             "--record-reuse" => out.record_reuse = true,
@@ -863,6 +870,7 @@ fn main() -> ExitCode {
                 allow_build: args.allow_build,
                 lifecycle: lifecycle.clone(),
                 reuse_since: args.reuse_since.clone(),
+                own_release: args.own_release,
             },
         ),
         "card" => need_id(&args).and_then(|id| phases::cmd_card(&cfg, id)),
@@ -885,7 +893,18 @@ fn main() -> ExitCode {
                 phases::cmd_verify(&cfg, id, args.ip.as_deref(), lifecycle.as_ref(), args.iso.as_deref(), args.record_reuse)
             }),
         "teardown" => need_id(&args).and_then(|id| phases::cmd_teardown(&cfg, id, args.purge)),
-        "build-iso" => args.poi.clone().map(Ok).unwrap_or_else(|| default_poi(&cfg)).and_then(|poi| {
+        "build-iso" => {
+            // another release's ISO: its installer is its tree's own (4.0: 2.7),
+            // not a variant of this release's variants file
+            let release = matrix::parse_release(args.release.as_deref().filter(|r| *r != cfg.release).unwrap_or("-"));
+            let poi = match (&args.poi, &release) {
+                (_, Err(e)) => Err(e.clone()),
+                (Some(p), _) => Ok(p.clone()),
+                (None, Ok(Some(_))) => Err("--release needs --poi: the installer version that release ships (4.0: 2.7)".to_string()),
+                (None, Ok(None)) => default_poi(&cfg),
+            };
+            let release = release.unwrap_or(None);
+            poi.and_then(|poi| {
             // --hyperv-flavours without --hyperv would be ignored: refuse it instead
             let hyperv = match (args.hyperv, args.hyperv_flavours.as_deref()) {
                 (false, None) => Vec::new(),
@@ -906,8 +925,10 @@ fn main() -> ExitCode {
                 args.wait_idle,
                 hyperv,
                 matrix::parse_subrelease(args.subrelease.as_deref().unwrap_or("-"))?,
+                release,
             )
-        }),
+        })
+        }
         "build" => cmd_build(&args, &cfg),
         "remaster" => cmd_remaster(&args),
         "azure-console" => azure::cli(args.input.as_deref(), args.out.as_deref(), args.arch.as_deref()),

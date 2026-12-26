@@ -236,16 +236,15 @@ impl Permutation {
             ));
         }
         if let Some(r) = &self.release {
-            // The ISO of another release comes from that release's tree, with
-            // its own installer (4.0: photon-os-installer 2.7) and canister.
-            // The variant patches (`variant-patches`, variants.conf) are made
-            // from origin/5.0..<branch> and the build root holds the 5.0 tree,
-            // so a run here would build 5.0 media and call it 4.0.
-            return Some(format!(
-                "release={r}: its ISO needs a {r} build root and {r} variant patches; \
-                 `variant-patches` builds them from origin/5.0 only and variants.conf has \
-                 no {r} section, so this host cannot build {r} media yet"
-            ));
+            // Another release's ISO comes from that release's own tree
+            // (crate::relbuild); a release without such a path is skipped
+            // with the reason, never built as this release's media.
+            if let Some(why) = crate::relbuild::unsupported(r) {
+                return Some(format!("release={r}: {why}"));
+            }
+            if let Some(why) = crate::relbuild::variant_unsupported(r, &self.variant) {
+                return Some(format!("release={r}: {why}"));
+            }
         }
         self.net
             .unrunnable_reason()
@@ -259,11 +258,33 @@ impl Permutation {
 pub fn rows(cfg: &crate::config::Config) -> Result<Vec<Permutation>, String> {
     let mut all = load_file(&cfg.matrix_tsv)?;
     if cfg.kernel.is_some() {
-        for p in &mut all {
+        // another release's rows keep their axes: a profile does not apply
+        // to them, and they are skipped (`profile_skip`)
+        for p in all.iter_mut().filter(|p| profile_skip(cfg, p).is_none()) {
             p.canister = "equivalent".into();
         }
     }
     Ok(all)
+}
+
+/// Why a row is skipped under a kernel or systemd profile: the profile is an
+/// axis of the configured release, and another release's row (a 4.0 row of
+/// a 5.0 build root) has no such axis. Skipped with this reason, not
+/// refused: the run's outcome is the configured release's rows.
+///
+/// A row names a release only when it is another one (`-` is the tree's
+/// own, `parse_release`); the configured release is not compared, since a
+/// profile's build root names its own tree (experimental/linux-7.3-rc4).
+pub fn profile_skip(cfg: &crate::config::Config, p: &Permutation) -> Option<String> {
+    let r = p.release.as_deref()?;
+    let (profile, base) = match (&cfg.kernel, &cfg.systemd) {
+        (Some(k), _) => (format!("kernel profile {}", k.name), k.userland.as_str()),
+        (None, Some(s)) => (format!("systemd profile {}", s.name), s.base_release.as_str()),
+        (None, None) => return None,
+    };
+    Some(format!(
+        "release={r}: the {profile} is configured; it is a {base} axis and does not apply to a {r} ISO"
+    ))
 }
 
 /// A matrix file on disk (tests); everything else goes through [`load_file`].
@@ -392,7 +413,7 @@ mod tests {
     /// own cache key, a typo fails the load, and a 4.0 row is recorded and
     /// skipped with the reason rather than built as 5.0 media.
     #[test]
-    fn the_release_column_is_a_build_time_axis_and_another_release_is_unrunnable_until_built() {
+    fn the_release_column_is_a_build_time_axis_and_only_a_release_with_a_build_path_runs() {
         let m = parse(
             "x01 minimal 2.7 no ext4 ks none - pass prebuilt - - - 4.0\nx02 minimal 2.8 no ext4 ks none - pass prebuilt",
             "t",
@@ -402,8 +423,10 @@ mod tests {
         assert_eq!(m[1].release, None);
         assert_eq!(m[0].iso_key(), "minimal/2.7/prebuilt/rel4.0");
         assert_eq!(m[1].iso_key(), "minimal/2.8/prebuilt");
-        let why = m[0].unrunnable_reason_with(false).expect("a 4.0 row has no build path yet");
-        assert!(why.contains("release=4.0") && why.contains("variant"), "{why}");
+        assert_eq!(m[0].unrunnable_reason_with(false), None, "4.0 builds from its own tree (relbuild)");
+        let six = parse("x03 minimal 2.7 no ext4 ks none - pass prebuilt - - - 6.0", "t").unwrap();
+        let why = six[0].unrunnable_reason_with(false).expect("6.0 has no build path");
+        assert!(why.contains("release=6.0") && why.contains("no build path"), "{why}");
         assert!(!m[0].is_build_only(), "4.0 x86_64 media would be installable once built");
         for bad in ["4", "5.1", "four"] {
             let e = parse(&format!("x01 minimal 2.7 no ext4 ks none - pass prebuilt - - - {bad}"), "t").unwrap_err();
@@ -411,6 +434,12 @@ mod tests {
         }
         let shipped = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
         let rel: Vec<&str> = shipped.iter().filter(|p| p.release.is_some()).map(|p| p.id.as_str()).collect();
+        // v03 asks for FIPS through a kickstart key 4.0's installer lacks
+        let v03 = shipped.iter().find(|p| p.id == "v03").unwrap();
+        assert!(v03.unrunnable_reason_with(false).unwrap().contains("security"));
+        for id in ["v01", "v02"] {
+            assert_eq!(shipped.iter().find(|p| p.id == id).unwrap().unrunnable_reason_with(false), None, "{id}");
+        }
         assert_eq!(rel, vec!["v01", "v02", "v03", "a08", "a09"]);
     }
 
@@ -652,4 +681,43 @@ mod tests {
         assert!(without.contains("no qemu-aarch64 binfmt handler"), "{without}");
         assert!(r.is_build_only());
     }
+    /// A kernel or systemd profile is a 5.0 axis: another release's rows are
+    /// skipped with the reason and keep their own axes; the 5.0 rows take it.
+    #[test]
+    fn a_profile_skips_another_releases_rows_with_a_reason() {
+        let mut cfg = crate::config::Config::defaults();
+        let all = rows(&cfg).unwrap();
+        let other: Vec<&Permutation> = all.iter().filter(|p| p.release.is_some()).collect();
+        assert!(!other.is_empty(), "the matrix has rows of another release");
+        assert!(all.iter().all(|p| profile_skip(&cfg, p).is_none()), "no profile: nothing skipped");
+        cfg.systemd = Some(crate::config::SystemdAxis {
+            name: "262.2".into(),
+            nevr: "262.2-1.ph5".into(),
+            profile_sha256: String::new(),
+            base_release: cfg.release.clone(),
+            gate_stage: std::path::PathBuf::new(),
+        });
+        for p in &all {
+            let why = profile_skip(&cfg, p);
+            if other.iter().any(|o| o.id == p.id) {
+                let why = why.unwrap();
+                assert!(why.contains("systemd profile 262.2") && why.contains(&format!("a {} axis", cfg.release)) && why.contains("does not apply"), "{why}");
+            } else {
+                assert!(why.is_none(), "{} is a {} row", p.id, cfg.release);
+            }
+        }
+        cfg.systemd = None;
+        cfg.kernel = Some(crate::config::KernelAxis { name: "7.3".into(), nevr: "7.3.9-1.ph5".into(), userland: "5.0".into(), installer_release_bump: 0 });
+        let under = rows(&cfg).unwrap();
+        for p in &under {
+            if other.iter().any(|o| o.id == p.id) {
+                let before = all.iter().find(|q| q.id == p.id).unwrap();
+                assert_eq!(p.canister, before.canister, "{} keeps its canister", p.id);
+                assert!(profile_skip(&cfg, p).unwrap().contains("kernel profile 7.3"));
+            } else {
+                assert_eq!(p.canister, "equivalent", "{}", p.id);
+            }
+        }
+    }
+
 }
