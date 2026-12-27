@@ -47,8 +47,6 @@ pub const STORE_DIR: &str = ".sharukhan-kernel-store";
 /// Bumped whenever the meaning of an input line changes, so entries written
 /// under an older reading can never match.
 const SCHEMA: &str = "1";
-/// Per phase: the key its latest build computed ([`restore`] writes it).
-pub const CURRENT: &str = "current.tsv";
 /// Keyed entries kept per phase; the oldest beyond this are pruned.
 pub const KEEP_ENTRIES: usize = 3;
 /// Class name of every canister-equivalent phase.
@@ -636,42 +634,17 @@ fn entries(root: &Path, mode: &str) -> Vec<PathBuf> {
     v.into_iter().map(|(_, d)| d).collect()
 }
 
-/// The keyed entry of `mode` its latest build used: the key in
-/// [`CURRENT`]. A store written before that record existed has none; then
-/// the entry a build reused or stored last (newest manifest) stands in.
-fn current_entry(root: &Path, mode: &str) -> Option<PathBuf> {
-    match fs::read_to_string(mode_dir(root, mode).join(CURRENT)) {
-        Ok(k) => {
-            let k = k.trim();
-            (k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).then(|| mode_dir(root, mode).join(k))
-        }
-        Err(_) => entries(root, mode).into_iter().next(),
+/// The sha256 of the copy of `rel` parked for `class` (a non-equivalent
+/// class), if its file is present. A build of that class puts it back,
+/// verified against this hash.
+pub fn parked_sha(root: &Path, class: &str, rel: &str) -> Option<String> {
+    if class == EQUIVALENT {
+        return None;
     }
-}
-
-/// The sha256 of every copy of `rel` kept aside for `class` that a build of
-/// that class would use now: for the equivalent class the entry of each
-/// phase's current key ([`current_entry`]) - never an older key, which may
-/// have been built from inputs that have moved since - and for another class
-/// its parked copy. Only a copy whose file is present counts.
-pub fn kept_aside_shas(root: &Path, class: &str, rel: &str) -> Vec<String> {
-    let lookup = |dir: &Path| -> Option<String> {
-        let man = parse_manifest(&fs::read_to_string(dir.join("manifest.tsv")).ok()?);
-        let (_, h) = man.into_iter().find(|(r, _)| r == rel)?;
-        dir.join("rpms").join(rel).is_file().then_some(h)
-    };
-    if class != EQUIVALENT {
-        return lookup(&parked_dir(root, class)).into_iter().collect();
-    }
-    let Ok(modes) = fs::read_dir(root.join(EQUIVALENT)) else { return Vec::new() };
-    let mut v: Vec<String> = modes
-        .flatten()
-        .filter_map(|m| current_entry(root, &m.file_name().to_string_lossy()))
-        .filter_map(|d| lookup(&d))
-        .collect();
-    v.sort();
-    v.dedup();
-    v
+    let dir = parked_dir(root, class);
+    let man = parse_manifest(&fs::read_to_string(dir.join("manifest.tsv")).ok()?);
+    let (_, h) = man.into_iter().find(|(r, _)| r == rel)?;
+    dir.join("rpms").join(rel).is_file().then_some(h)
 }
 
 /// The outcome of a restore.
@@ -698,9 +671,6 @@ pub fn restore(root: &Path, inp: &Inputs, stage: &Path, say: &mut dyn FnMut(&str
         md.join("pending.tsv"),
         format!("key\t{}\n{}", inp.key, inp.text),
     );
-    // Kept after the build (unlike pending.tsv): the key this phase's latest
-    // build computed from its inputs, which the ISO cache check judges by.
-    let _ = fs::write(md.join(CURRENT), format!("{}\n", inp.key));
     let dir = md.join(&inp.key);
     let man_path = dir.join("manifest.tsv");
     let Ok(man_text) = fs::read_to_string(&man_path) else {
@@ -1306,31 +1276,5 @@ BuildRequires: gcc\nBuildRequires: openssl-devel\n%package devel\n";
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(entries(&root, "equivalent-b").len(), KEEP_ENTRIES);
-    }
-}
-
-
-#[cfg(test)]
-mod current_key_tests {
-    use super::*;
-
-    #[test]
-    fn restore_records_the_key_this_phase_computed_and_store_keeps_it() {
-        let d = crate::safepath::test_base().join(format!("shk-curkey-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let (root, stage) = (d.join("store"), d.join("stage"));
-        fs::create_dir_all(stage.join("RPMS/x86_64")).unwrap();
-        let text = "schema\t1\nmode\tequivalent-b\n".to_string();
-        let inp = Inputs { mode: "equivalent-b".into(), key: sha256::bytes(text.as_bytes()), text };
-        let mut say = |_: &str| {};
-        assert!(matches!(restore(&root, &inp, &stage, &mut say), Restore::Miss(_)));
-        let cur = mode_dir(&root, "equivalent-b").join(CURRENT);
-        assert_eq!(fs::read_to_string(&cur).unwrap().trim(), inp.key, "recorded even on a miss");
-        let f = stage.join("RPMS/x86_64/linux-6.12.1-1.ph5.x86_64.rpm");
-        fs::write(&f, "k").unwrap();
-        store(&root, "equivalent-b", &stage, std::slice::from_ref(&f), &mut say).unwrap();
-        assert_eq!(fs::read_to_string(&cur).unwrap().trim(), inp.key, "kept after the store");
-        assert_eq!(kept_aside_shas(&root, EQUIVALENT, "x86_64/linux-6.12.1-1.ph5.x86_64.rpm"), vec![sha256::bytes(b"k")]);
-        let _ = fs::remove_dir_all(&d);
     }
 }

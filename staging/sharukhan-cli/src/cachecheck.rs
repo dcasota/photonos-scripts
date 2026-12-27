@@ -292,12 +292,34 @@ pub fn pyc_same_code(a: &[u8], b: &[u8]) -> bool {
     a[12..16] == b[12..16] && a[16..] == b[16..]
 }
 
+/// Where absolute package path `p` lands below `dest`, refusing anything
+/// that could name another place: no glob characters (cpio patterns), no
+/// `.`/`..` components, and the joined path must stay under `dest`.
+fn safe_member(dest: &Path, p: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    let bad = || format!("{p}: cannot be extracted by name");
+    if p.contains(['*', '?', '[', '\\']) || !p.starts_with('/') {
+        return Err(bad());
+    }
+    // the raw segments: Path::components() drops interior `.` silently
+    if p[1..].split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+        return Err(bad());
+    }
+    let rel = Path::new(&p[1..]);
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(bad());
+    }
+    let joined = dest.join(rel);
+    if !joined.starts_with(dest) {
+        return Err(bad());
+    }
+    Ok(joined)
+}
+
 /// Extract `paths` from `rpm` into `dest`.
 fn extract_files(rpm: &Path, paths: &[String], dest: &Path) -> Result<(), String> {
     for p in paths {
-        if p.contains(['*', '?', '[', '\\']) || !p.starts_with('/') {
-            return Err(format!("{p}: cannot be extracted by name"));
-        }
+        safe_member(dest, p)?;
     }
     fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut r2c = Command::new("rpm2cpio").arg(rpm).stdout(std::process::Stdio::piped()).spawn().map_err(|e| format!("running rpm2cpio: {e}"))?;
@@ -350,7 +372,10 @@ pub fn rpm_content_differs(a: &Path, b: &Path, scratch: &Path) -> Result<Option<
         extract_files(a, &digest_only, &tmp.join("a"))?;
         extract_files(b, &digest_only, &tmp.join("b"))?;
         for p in &digest_only {
-            let rd = |side: &str| fs::read(tmp.join(side).join(&p[1..])).map_err(|e| format!("{p} ({side}): {e}"));
+            let rd = |side: &str| -> Result<Vec<u8>, String> {
+                let f = safe_member(&tmp.join(side), p)?;
+                fs::read(&f).map_err(|e| format!("{p} ({side}): {e}"))
+            };
             if !pyc_same_code(&rd("a")?, &rd("b")?) {
                 return Ok(Some(format!("{p} carries other bytecode")));
             }
@@ -462,27 +487,33 @@ struct JudgeCtx<'a> {
 
 /// Rule 1's judgement of one ISO RPM whose bytes differ from the stage's file.
 ///
-/// - A kernel the mode ledger records for another canister class, or any
-///   kernel of an equivalent ISO, is judged against the copy a build of the
-///   ISO's class would use now ([`crate::kernelslot::kept_aside_shas`]: the
-///   current key's entry, or the parked copy). With none it cannot be proven
-///   and the ISO is stale. A prebuilt kernel the stage holds for the prebuilt
-///   class is that class's current build and is compared by content.
-/// - Anything else is extracted from the ISO and compared by content.
+/// - A kernel (the mode ledger records it) of an equivalent ISO is stale, as
+///   it always was. Which keyed equivalent build is current is known only
+///   inside a build: the key (`kernelslot::inputs`, via `buildexec::slot_inputs`)
+///   hashes the patched kernel spec directories (`kernel_dirs_checked` of the
+///   build's `Ctx`), the canister NEVR the build's canister plan decides, the
+///   macros derived from it, and the stage's toolchain RPMs after that
+///   build's own purges. None of that exists at cache-check time, so no
+///   kept copy can be proven current.
+/// - A kernel the stage holds for another class than a prebuilt ISO's must be
+///   the copy parked for the ISO's class ([`crate::kernelslot::parked_sha`]),
+///   which a build of that class puts back verified; with none parked it
+///   cannot be proven and the ISO is stale.
+/// - Anything else - a prebuilt kernel the stage holds for prebuilt included -
+///   is extracted from the ISO and compared by content.
 fn judge_rpm(cx: &JudgeCtx, rel: &str, stage_file: &Path, iso_sha: &str) -> Result<Option<String>, String> {
     let JudgeCtx { iso, class, ledger, store_root, scratch } = *cx;
     if let Some((c, _)) = ledger.get(rel) {
-        // A kernel: the stage holds another class's build, or an equivalent
-        // build of another key. Either way the ISO's kernel must be the copy a
-        // build of its own class would use now.
-        if crate::kernelslot::class_of(c) != class || class == crate::kernelslot::EQUIVALENT {
-            let kept = crate::kernelslot::kept_aside_shas(store_root, class, rel);
-            return Ok(if kept.iter().any(|h| h == iso_sha) {
-                None
-            } else if kept.is_empty() {
-                Some(format!("{rel} on the ISO: the stage holds another class's build and no {class} copy is kept aside, so it cannot be proven"))
-            } else {
-                Some(format!("{rel} on the ISO differs from every {class} copy kept aside for it (rebuilt since)"))
+        if class == crate::kernelslot::EQUIVALENT {
+            return Ok(Some(format!(
+                "{rel} on the ISO is an equivalent kernel whose bytes differ from the stage's; which keyed build is current is known only inside a build, so it cannot be proven"
+            )));
+        }
+        if crate::kernelslot::class_of(c) != class {
+            return Ok(match crate::kernelslot::parked_sha(store_root, class, rel) {
+                Some(h) if h == iso_sha => None,
+                Some(_) => Some(format!("{rel} on the ISO differs from the {class} copy parked for it (rebuilt since)")),
+                None => Some(format!("{rel} on the ISO: the stage holds another class's build and no {class} copy is parked, so it cannot be proven")),
             });
         }
     }
@@ -774,70 +805,75 @@ python3 -c 'import py_compile; py_compile.compile(\"%{{buildroot}}/usr/lib/t/m.p
     }
 
     #[test]
-    fn a_kernel_of_another_class_is_judged_against_its_own_class_copy() {
+    fn an_equivalent_kernel_differing_from_the_stage_is_never_proven() {
         let d = crate::safepath::test_base().join(format!("shk-kclass-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let rel = "x86_64/linux-6.12.1-1.ph5.x86_64.rpm";
         let root = d.join("store");
-        let phase = root.join("equivalent/equivalent-b");
-        let k1 = "1".repeat(64);
-        let k2 = "2".repeat(64);
-        let entry = |key: &str, body: &[u8]| {
-            let e = phase.join(key);
+        // kept entries in both phases, one of them byte-equal to the ISO's
+        // kernel: still not proof that it is what the current inputs produce
+        for (phase, key) in [("equivalent-a", "a".repeat(64)), ("equivalent-b", "b".repeat(64))] {
+            let e = root.join("equivalent").join(phase).join(key);
             fs::create_dir_all(e.join("rpms/x86_64")).unwrap();
-            fs::write(e.join("rpms").join(rel), body).unwrap();
-            fs::write(e.join("manifest.tsv"), format!("{rel}\t{}\n", crate::sha256::bytes(body))).unwrap();
-        };
-        let current = |key: &str| fs::write(phase.join(crate::kernelslot::CURRENT), format!("{key}\n")).unwrap();
-        entry(&k1, b"k1-built-from-old-inputs");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        entry(&k2, b"k2-current");
-        let (s1, s2) = (crate::sha256::bytes(b"k1-built-from-old-inputs"), crate::sha256::bytes(b"k2-current"));
+            fs::write(e.join("rpms").join(rel), b"iso-kernel").unwrap();
+            fs::write(e.join("manifest.tsv"), format!("{rel}\t{}\n", crate::sha256::bytes(b"iso-kernel"))).unwrap();
+        }
         let iso = d.join("none.iso");
         let stage_file = d.join("stage.rpm");
-        let j = |class: &str, l: &std::collections::BTreeMap<String, (String, String)>, sha: &str| {
-            let cx = JudgeCtx { iso: &iso, class, ledger: l, store_root: &root, scratch: &d };
+        let sha = crate::sha256::bytes(b"iso-kernel");
+        let j = |class: &str, stage_class: &str| {
+            let mut l = std::collections::BTreeMap::new();
+            l.insert(rel.to_string(), (stage_class.to_string(), "-".to_string()));
+            let cx = JudgeCtx { iso: &iso, class, ledger: &l, store_root: &root, scratch: &d };
+            judge_rpm(&cx, rel, &stage_file, &sha).unwrap()
+        };
+        // inputs moved without a build, a phase-A-only match, a key nobody can
+        // compute here: all the same verdict - stale
+        assert!(j("equivalent", "prebuilt").unwrap().contains("cannot be proven"));
+        assert!(j("equivalent", "equivalent").unwrap().contains("cannot be proven"));
+        // an equivalent kernel byte-equal to the stage is never asked about
+        fs::write(&stage_file, b"iso-kernel").unwrap();
+        let mut ask = |_: &str, _: &Path, _: &str| -> Result<Option<String>, String> { panic!("byte-equal RPMs are not judged") };
+        let sd = d.join("stage");
+        fs::create_dir_all(sd.join("x86_64")).unwrap();
+        fs::write(sd.join(rel), b"iso-kernel").unwrap();
+        assert_eq!(differs_from_stage(&[(rel.to_string(), sha.clone())], &sd, &mut ask).unwrap(), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_prebuilt_kernel_under_another_class_needs_its_parked_copy() {
+        let d = crate::safepath::test_base().join(format!("shk-parked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let rel = "x86_64/linux-6.12.1-1.ph5.x86_64.rpm";
+        let root = d.join("store");
+        let iso = d.join("none.iso");
+        let stage_file = d.join("stage.rpm");
+        let j = |stage_class: &str, sha: &str| {
+            let mut l = std::collections::BTreeMap::new();
+            l.insert(rel.to_string(), (stage_class.to_string(), "-".to_string()));
+            let cx = JudgeCtx { iso: &iso, class: "prebuilt", ledger: &l, store_root: &root, scratch: &d };
             judge_rpm(&cx, rel, &stage_file, sha).unwrap()
         };
-        let mut pb = std::collections::BTreeMap::new();
-        pb.insert(rel.to_string(), ("prebuilt".to_string(), "-".to_string()));
-
-        // the current key is accepted; an older key kept beside it is not
-        current(&k2);
-        assert_eq!(crate::kernelslot::kept_aside_shas(&root, "equivalent", rel), vec![s2.clone()]);
-        assert_eq!(j("equivalent", &pb, &s2), None, "current key");
-        assert!(j("equivalent", &pb, &s1).unwrap().contains("differs from every equivalent copy"), "stale key");
-        assert!(j("equivalent", &pb, &crate::sha256::bytes(b"other")).is_some());
-
-        // same class: the stage holds equivalent k2, the ISO carries k1
-        let mut eq = std::collections::BTreeMap::new();
-        eq.insert(rel.to_string(), ("equivalent".to_string(), k2.clone()));
-        assert!(j("equivalent", &eq, &s1).unwrap().contains("differs from every equivalent copy"), "k2 is current: k1 is stale");
-        current(&k1);
-        assert_eq!(j("equivalent", &eq, &s1), None, "k1 is what a build uses now: accepted, as with another class in between");
-        assert!(j("equivalent", &pb, &s2).is_some(), "k2 is no longer current");
-
-        // the current key has no entry (a miss whose build failed): not provable
-        current(&"3".repeat(64));
-        assert!(j("equivalent", &pb, &s2).unwrap().contains("cannot be proven"));
-        // no record yet: the entry reused or stored last stands in
-        fs::remove_file(phase.join(crate::kernelslot::CURRENT)).unwrap();
-        assert_eq!(crate::kernelslot::kept_aside_shas(&root, "equivalent", rel), vec![s2.clone()]);
-
-        // a prebuilt ISO whose kernel is not kept aside: not provable, stale
-        assert!(crate::kernelslot::kept_aside_shas(&root, "prebuilt", rel).is_empty(), "nothing parked");
-        assert!(j("prebuilt", &eq, "x").unwrap().contains("cannot be proven"));
-        // parked: accepted only when equal
+        assert!(j("equivalent", "x").unwrap().contains("no prebuilt copy is parked"));
         let parked = root.join("parked/prebuilt");
         fs::create_dir_all(parked.join("rpms/x86_64")).unwrap();
         fs::write(parked.join("rpms").join(rel), b"pb").unwrap();
         fs::write(parked.join("manifest.tsv"), format!("{rel}\t{}\n", crate::sha256::bytes(b"pb"))).unwrap();
-        assert_eq!(j("prebuilt", &eq, &crate::sha256::bytes(b"pb")), None);
-        assert!(j("prebuilt", &eq, &crate::sha256::bytes(b"old")).unwrap().contains("every prebuilt copy"));
-        // prebuilt ISO, prebuilt kernel in the stage: compared by content; an
-        // unreadable ISO is stale, never accepted
-        assert!(j("prebuilt", &pb, "x").unwrap().contains("cannot be compared"));
+        assert_eq!(j("equivalent", &crate::sha256::bytes(b"pb")), None);
+        assert!(j("equivalent", &crate::sha256::bytes(b"old")).unwrap().contains("parked for it"));
+        // the stage holds prebuilt: compared by content; an unreadable ISO is stale
+        assert!(j("prebuilt", "x").unwrap().contains("cannot be compared"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_package_path_cannot_leave_the_scratch_directory() {
+        let d = Path::new("/scratch/x");
+        assert_eq!(safe_member(d, "/usr/lib/a.pyc").unwrap(), d.join("usr/lib/a.pyc"));
+        for bad in ["/usr/../../etc/passwd", "/../x", "/usr/./a", "/usr//a", "/usr/a/", "usr/a", "/", "/a*", "/a\\\\b"] {
+            assert!(safe_member(d, bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
