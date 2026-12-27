@@ -179,7 +179,33 @@ const REBUILD_TAGS: &[&str] = &[
     "Payloaddigest", "Payloaddigestalt", "Payloaddigestalgo",
     "Payloadsha256", "Payloadsha256alt", "Payloadsha256algo", "Payloadsha512", "Payloadsha512alt",
     "Payloadsha3_256", "Payloadsha3_256alt", "Headerimmutable", "Headersignatures",
+    // rpm v6: digests over the whole package, and the compressed payload's
+    // size, which moves with any byte of it (a .pyc mtime included)
+    "Packagedigests", "Payloadsize", "Payloadsizealt",
 ];
+
+/// Per-file tags compared index by index: they may differ only for .pyc
+/// files whose code is identical (each is a digest or signature of the
+/// file's bytes).
+const PER_FILE_TAGS: &[&str] = &["Filedigests", "Filesignatures", "Veritysignatures"];
+
+/// None when every digest of `rpm` (header and payload) verifies; else why
+/// not. The header is trusted only after this: `--nodigest` below would
+/// otherwise accept a truncated or corrupt payload under an intact header.
+fn rpm_digests_fail(rpm: &Path) -> Result<Option<String>, String> {
+    let o = Command::new("rpm")
+        .args(["-K", "--nosignature"])
+        .arg(rpm)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("running rpm -K: {e}"))?;
+    let out = String::from_utf8_lossy(&o.stdout);
+    if o.status.success() && out.contains("digests OK") && !out.contains("NOT OK") {
+        return Ok(None);
+    }
+    let detail = format!("{} {}", out.trim(), String::from_utf8_lossy(&o.stderr).trim());
+    Ok(Some(format!("{} fails its digest check ({})", rpm.display(), detail.trim())))
+}
 
 /// The header of `rpm` as tag -> values, from `rpm -qp --xml`.
 fn rpm_header(rpm: &Path) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
@@ -240,7 +266,7 @@ pub fn content_diff(
 ) -> Result<Vec<String>, String> {
     let names: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
     for n in names {
-        if REBUILD_TAGS.contains(&n.as_str()) || n == "Filedigests" {
+        if REBUILD_TAGS.contains(&n.as_str()) || PER_FILE_TAGS.contains(&n.as_str()) {
             continue;
         }
         if a.get(n) != b.get(n) {
@@ -248,19 +274,20 @@ pub fn content_diff(
         }
     }
     let empty = Vec::new();
-    let (da, db) = (a.get("Filedigests").unwrap_or(&empty), b.get("Filedigests").unwrap_or(&empty));
-    if da.len() != db.len() {
-        return Err("the headers differ in Filedigests".into());
-    }
     let strip = |v: &String| v.split_once(':').map(|(_, s)| s.to_string()).unwrap_or_default();
     let base: Vec<String> = a.get("Basenames").unwrap_or(&empty).iter().map(strip).collect();
     let dirs: Vec<String> = a.get("Dirnames").unwrap_or(&empty).iter().map(strip).collect();
     let idx: Vec<String> = a.get("Dirindexes").unwrap_or(&empty).iter().map(strip).collect();
-    let mut digest_only = Vec::new();
-    for (i, (x, y)) in da.iter().zip(db).enumerate() {
-        if x == y {
-            continue;
+    let mut differ = std::collections::BTreeSet::new();
+    for tag in PER_FILE_TAGS {
+        let (da, db) = (a.get(*tag).unwrap_or(&empty), b.get(*tag).unwrap_or(&empty));
+        if da.len() != db.len() {
+            return Err(format!("the headers differ in {tag}"));
         }
+        differ.extend(da.iter().zip(db).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i));
+    }
+    let mut digest_only = Vec::new();
+    for i in differ {
         let path = base
             .get(i)
             .zip(idx.get(i).and_then(|d| d.trim().parse::<usize>().ok()).and_then(|d| dirs.get(d)))
@@ -357,6 +384,11 @@ fn extract_files(rpm: &Path, paths: &[String], dest: &Path) -> Result<(), String
 /// a rebuild from changed sources - the 2026-11-07 systemd amend - changes the
 /// digest of a non-.pyc file and stays stale.
 pub fn rpm_content_differs(a: &Path, b: &Path, scratch: &Path) -> Result<Option<String>, String> {
+    for f in [a, b] {
+        if let Some(why) = rpm_digests_fail(f)? {
+            return Ok(Some(why));
+        }
+    }
     let digest_only = match content_diff(&rpm_header(a)?, &rpm_header(b)?) {
         Ok(v) => v,
         Err(why) => return Ok(Some(why)),
@@ -481,6 +513,9 @@ struct JudgeCtx<'a> {
     class: &'a str,
     /// the stage's mode ledger
     ledger: &'a std::collections::BTreeMap<String, (String, String)>,
+    /// every package the kernel specs build, as the canister swap reads them
+    /// (`kernelslot::kernel_families`); Err when the specs cannot be read
+    families: &'a Result<std::collections::BTreeSet<String>, String>,
     store_root: &'a Path,
     scratch: &'a Path,
 }
@@ -502,13 +537,22 @@ struct JudgeCtx<'a> {
 /// - Anything else - a prebuilt kernel the stage holds for prebuilt included -
 ///   is extracted from the ISO and compared by content.
 fn judge_rpm(cx: &JudgeCtx, rel: &str, stage_file: &Path, iso_sha: &str) -> Result<Option<String>, String> {
-    let JudgeCtx { iso, class, ledger, store_root, scratch } = *cx;
-    if let Some((c, _)) = ledger.get(rel) {
-        if class == crate::kernelslot::EQUIVALENT {
+    let JudgeCtx { iso, class, ledger, families, store_root, scratch } = *cx;
+    if class == crate::kernelslot::EQUIVALENT {
+        // a kernel by the ledger, or by name whatever the ledger says
+        let name = crate::buildexec::parse_rpm_name(rel.rsplit('/').next().unwrap_or(rel)).map(|(n, _, _)| n);
+        let kernel = ledger.contains_key(rel)
+            || match families {
+                Ok(f) => name.as_deref().is_some_and(|n| f.contains(n)),
+                Err(e) => return Ok(Some(format!("{rel} on the ISO differs from the stage's and the kernel specs cannot be read to tell whether it is a kernel ({e})"))),
+            };
+        if kernel {
             return Ok(Some(format!(
                 "{rel} on the ISO is an equivalent kernel whose bytes differ from the stage's; which keyed build is current is known only inside a build, so it cannot be proven"
             )));
         }
+    }
+    if let Some((c, _)) = ledger.get(rel) {
         if crate::kernelslot::class_of(c) != class {
             return Ok(match crate::kernelslot::parked_sha(store_root, class, rel) {
                 Some(h) if h == iso_sha => None,
@@ -534,6 +578,14 @@ fn judge_rpm(cx: &JudgeCtx, rel: &str, stage_file: &Path, iso_sha: &str) -> Resu
     })
 }
 
+/// The kernel store of the release built in `build_root`: the same path the
+/// build resolves (`kernelslot::store_root(base_dir, release)`, where
+/// build.rs hands the build `cfg.build_root` as `base_dir`), also for a port
+/// release of two components such as `experimental/systemd-262.2`.
+fn kernel_store_root(build_root: &Path, release: &str) -> std::path::PathBuf {
+    crate::kernelslot::store_root(build_root, release)
+}
+
 /// The kernel class an ISO of matrix canister value `canister` was built in:
 /// `prebuilt+hyperv` and `fips0-aarch64` are prebuilt builds.
 fn iso_class(canister: &str) -> String {
@@ -552,10 +604,18 @@ pub fn cached_rpms_differ(cfg: &Config, variant_patch: &Path, dir: &Path, canist
         Ok(p) => p,
         Err(e) => return Some(format!("{}: {e}", dir.join("photon.iso").display())),
     };
-    let ledger = crate::kernelslot::parse_ledger(&fs::read_to_string(stage.join(crate::kernelslot::MODE_LEDGER)).unwrap_or_default());
-    let store_root = crate::kernelslot::store_root(cfg.photon_tree.parent().unwrap_or(Path::new("/")), &cfg.release);
+    // absent means no kernel has been recorded yet; unreadable means the
+    // stage's kernels cannot be told apart, and nothing is proven
+    let ledger = match fs::read_to_string(stage.join(crate::kernelslot::MODE_LEDGER)) {
+        Ok(text) => crate::kernelslot::parse_ledger(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Some(format!("the stage's kernel mode ledger cannot be read ({e})")),
+    };
+    let store_root = kernel_store_root(&cfg.build_root, &cfg.release);
     let class = iso_class(canister);
-    let cx = JudgeCtx { iso: &iso, class: &class, ledger: &ledger, store_root: &store_root, scratch: &cfg.work };
+    let sub = crate::specresolve::tree_subrelease(&cfg.photon_tree);
+    let families = crate::specresolve::kernel_dirs(&cfg.photon_tree, sub).map(|d| crate::kernelslot::kernel_families(&d, sub));
+    let cx = JudgeCtx { iso: &iso, class: &class, ledger: &ledger, families: &families, store_root: &store_root, scratch: &cfg.work };
     let mut judge = |rel: &str, s: &Path, sha: &str| judge_rpm(&cx, rel, s, sha);
     match differs_from_stage(&rpms, &stage.join("RPMS"), &mut judge) {
         Ok(Some(why)) => return Some(why),
@@ -779,6 +839,13 @@ python3 -c 'import py_compile; py_compile.compile(\"%{{buildroot}}/usr/lib/t/m.p
         let h = build_rpm_with(&d, "h", "x = 1", 1_000_000, "true", "%filetriggerin -- /usr/lib\ntrue\n").unwrap();
         let why = rpm_content_differs(&a, &h, &d).unwrap().unwrap();
         assert!(why.contains("the headers differ"), "{why}");
+        // a truncated payload under an intact header: stale, never trusted
+        let cut = d.join("cut.rpm");
+        fs::copy(&b, &cut).unwrap();
+        let len = fs::metadata(&cut).unwrap().len();
+        fs::OpenOptions::new().write(true).open(&cut).unwrap().set_len(len - 64).unwrap();
+        let why = rpm_content_differs(&a, &cut, &d).unwrap().unwrap();
+        assert!(why.contains("fails its digest check"), "{why}");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -820,11 +887,12 @@ python3 -c 'import py_compile; py_compile.compile(\"%{{buildroot}}/usr/lib/t/m.p
         }
         let iso = d.join("none.iso");
         let stage_file = d.join("stage.rpm");
+        let fams: Result<std::collections::BTreeSet<String>, String> = Ok(["linux".to_string()].into());
         let sha = crate::sha256::bytes(b"iso-kernel");
         let j = |class: &str, stage_class: &str| {
             let mut l = std::collections::BTreeMap::new();
             l.insert(rel.to_string(), (stage_class.to_string(), "-".to_string()));
-            let cx = JudgeCtx { iso: &iso, class, ledger: &l, store_root: &root, scratch: &d };
+            let cx = JudgeCtx { iso: &iso, class, ledger: &l, families: &fams, store_root: &root, scratch: &d };
             judge_rpm(&cx, rel, &stage_file, &sha).unwrap()
         };
         // inputs moved without a build, a phase-A-only match, a key nobody can
@@ -842,17 +910,60 @@ python3 -c 'import py_compile; py_compile.compile(\"%{{buildroot}}/usr/lib/t/m.p
     }
 
     #[test]
+    fn an_equivalent_isos_kernel_package_is_a_kernel_without_the_ledger() {
+        let d = crate::safepath::test_base().join(format!("shk-kfam-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let rel = "noarch/linux-docs-6.12.1-1.ph5.noarch.rpm";
+        let none = std::collections::BTreeMap::new();
+        let iso = d.join("none.iso");
+        let j = |fams: &Result<std::collections::BTreeSet<String>, String>, class: &str| {
+            let cx = JudgeCtx { iso: &iso, class, ledger: &none, families: fams, store_root: &d, scratch: &d };
+            judge_rpm(&cx, rel, &d.join("stage.rpm"), "x").unwrap().unwrap()
+        };
+        let fams: Result<std::collections::BTreeSet<String>, String> = Ok(["linux".to_string(), "linux-docs".to_string()].into());
+        assert!(j(&fams, "equivalent").contains("equivalent kernel"), "no ledger, a kernel family by name: stale");
+        assert!(j(&Err("no specs".into()), "equivalent").contains("cannot be read"), "unknown families: stale");
+        // a prebuilt ISO's package goes to the content compare (here: unreadable ISO)
+        assert!(j(&fams, "prebuilt").contains("cannot be compared"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_kernel_store_resolves_like_the_build_for_a_port_release() {
+        let b = Path::new("/build-root");
+        for rel in ["5.0", "experimental/systemd-262.2"] {
+            // build.rs hands the build cfg.build_root as BuildSpec::base_dir
+            assert_eq!(kernel_store_root(b, rel), crate::kernelslot::store_root(b, rel));
+        }
+        assert_eq!(kernel_store_root(b, "experimental/systemd-262.2"), b.join(".sharukhan-kernel-store/experimental/systemd-262.2"));
+    }
+
+    #[test]
+    fn file_signatures_may_differ_only_where_digests_may() {
+        let a = hdr(&["d1", "p1"], &["1", "1"], "<rpmTag name=\"Filesignatures\"><string>s1</string><string>s2</string></rpmTag>\n");
+        let b = hdr(&["d1", "p1"], &["1", "1"], "<rpmTag name=\"Filesignatures\"><string>s1</string><string>sX</string></rpmTag>\n");
+        assert_eq!(content_diff(&a, &b).unwrap(), vec!["/usr/lib/t/__pycache__/m.cpython-314.pyc".to_string()]);
+        let c = hdr(&["d1", "p1"], &["1", "1"], "<rpmTag name=\"Filesignatures\"><string>sX</string><string>s2</string></rpmTag>\n");
+        assert_eq!(content_diff(&a, &c).unwrap(), vec!["/usr/lib/t/m.py".to_string()], "a non-.pyc index is returned, and rpm_content_differs refuses it");
+        let p = hdr(&["d1", "p1"], &["1", "1"], "<rpmTag name=\"Packagedigests\"><string>a</string></rpmTag><rpmTag name=\"Payloadsizealt\"><integer>1</integer></rpmTag>\n");
+        let q = hdr(&["d1", "p1"], &["1", "1"], "<rpmTag name=\"Packagedigests\"><string>b</string></rpmTag><rpmTag name=\"Payloadsizealt\"><integer>2</integer></rpmTag>\n");
+        assert_eq!(content_diff(&p, &q).unwrap(), Vec::<String>::new(), "v6 per-rebuild tags");
+    }
+
+    #[test]
     fn a_prebuilt_kernel_under_another_class_needs_its_parked_copy() {
         let d = crate::safepath::test_base().join(format!("shk-parked-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let rel = "x86_64/linux-6.12.1-1.ph5.x86_64.rpm";
         let root = d.join("store");
         let iso = d.join("none.iso");
+        let fams: Result<std::collections::BTreeSet<String>, String> = Ok(["linux".to_string()].into());
         let stage_file = d.join("stage.rpm");
         let j = |stage_class: &str, sha: &str| {
             let mut l = std::collections::BTreeMap::new();
             l.insert(rel.to_string(), (stage_class.to_string(), "-".to_string()));
-            let cx = JudgeCtx { iso: &iso, class: "prebuilt", ledger: &l, store_root: &root, scratch: &d };
+            let cx = JudgeCtx { iso: &iso, class: "prebuilt", ledger: &l, families: &fams, store_root: &root, scratch: &d };
             judge_rpm(&cx, rel, &stage_file, sha).unwrap()
         };
         assert!(j("equivalent", "x").unwrap().contains("no prebuilt copy is parked"));
