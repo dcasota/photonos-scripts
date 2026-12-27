@@ -8,10 +8,14 @@
 //! cover the port's own specs then), and the cached ISOs carried it under an
 //! input record that matched. Two rules close that:
 //!
-//! 1. An RPM on the ISO whose file the stage still holds must be that file,
-//!    byte for byte. One the stage no longer holds is not judged: a later build
-//!    may legitimately have replaced it (phase B of a canister build swaps the
-//!    kernels at another NEVR).
+//! 1. An RPM on the ISO whose file the stage still holds must be that build:
+//!    byte for byte, or proven to carry the same content (see
+//!    [`rpm_content_differs`]). One the stage no longer holds is not judged: a
+//!    later build may legitimately have replaced it (phase B of a canister
+//!    build swaps the kernels at another NEVR). A kernel RPM the stage holds
+//!    for another canister class (the mode ledger says so) is judged against
+//!    the copy kept aside for the ISO's own class, never against the other
+//!    class's build.
 //! 2. On a port build (`--systemd`), every RPM of a spec the port branch
 //!    changes needs a ledger record equal to the hash of that spec directory as
 //!    committed. No record means nothing proves the port's content was built.
@@ -129,7 +133,15 @@ fn manifest(dir: &Path, scratch: &Path) -> Result<Vec<(String, String)>, String>
 }
 
 /// Rule 1: the first ISO RPM that differs from the stage's file of that name.
-pub fn differs_from_stage(rpms: &[(String, String)], stage_rpms: &Path) -> Result<Option<String>, String> {
+///
+/// `judge` is asked about every RPM whose bytes differ from the stage's file:
+/// `(relative path, stage file, sha256 on the ISO)`. It returns None when the
+/// difference is proven harmless, otherwise why the ISO is stale.
+pub fn differs_from_stage(
+    rpms: &[(String, String)],
+    stage_rpms: &Path,
+    judge: &mut dyn FnMut(&str, &Path, &str) -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
     for (rel, sha) in rpms {
         let s = stage_rpms.join(rel);
         if !s.is_file() {
@@ -137,10 +149,182 @@ pub fn differs_from_stage(rpms: &[(String, String)], stage_rpms: &Path) -> Resul
         }
         let now = crate::sha256::file(&s).map_err(|e| format!("{}: {e}", s.display()))?;
         if &now != sha {
-            return Ok(Some(format!("{rel} on the ISO differs from the stage's (rebuilt at the same NEVR since)")));
+            if let Some(why) = judge(rel, &s, sha)? {
+                return Ok(Some(why));
+            }
         }
     }
     Ok(None)
+}
+
+/// The header query that decides whether two builds of one NEVR carry the
+/// same content. Left out on purpose: build time and host, signatures and
+/// header/payload digests, file mtimes - what every rebuild changes.
+const RPM_CONTENT_QUERY: &str = "N %{NAME} %{EPOCH} %{VERSION} %{RELEASE} %{ARCH}\n\
+[R %{REQUIREFLAGS} %{REQUIRENAME} %{REQUIREVERSION}\n]\
+[P %{PROVIDEFLAGS} %{PROVIDENAME} %{PROVIDEVERSION}\n]\
+[C %{CONFLICTFLAGS} %{CONFLICTNAME} %{CONFLICTVERSION}\n]\
+[O %{OBSOLETEFLAGS} %{OBSOLETENAME} %{OBSOLETEVERSION}\n]\
+[W %{RECOMMENDNAME} %{RECOMMENDVERSION}\n][W %{SUGGESTNAME}\n][W %{SUPPLEMENTNAME}\n][W %{ENHANCENAME}\n]\
+S prein %{PREINPROG}\n%{PREIN}\nS postin %{POSTINPROG}\n%{POSTIN}\n\
+S preun %{PREUNPROG}\n%{PREUN}\nS postun %{POSTUNPROG}\n%{POSTUN}\n\
+S pretrans %{PRETRANS}\nS posttrans %{POSTTRANS}\n\
+[T %{TRIGGERFLAGS} %{TRIGGERNAME} %{TRIGGERVERSION}\n][TS %{TRIGGERSCRIPTPROG} %{TRIGGERSCRIPTS}\n]\
+[F %{FILENAMES}\t%{FILEMODES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEFLAGS}\t%{FILESIZES}\t%{FILELINKTOS}\t%{FILECAPS}\t%{FILEDIGESTS}\n]";
+
+fn rpm_content(rpm: &Path) -> Result<String, String> {
+    let o = Command::new("rpm")
+        .args(["-qp", "--nosignature", "--nodigest", "--qf", RPM_CONTENT_QUERY])
+        .arg(rpm)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("running rpm: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("rpm -qp {}: {}", rpm.display(), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// One `F` line of [`RPM_CONTENT_QUERY`]: path, then everything but the
+/// digest, then the digest.
+fn split_file_line(l: &str) -> Option<(&str, &str, &str)> {
+    let body = l.strip_prefix("F ")?;
+    let (path, rest) = body.split_once('\t')?;
+    let (meta, digest) = rest.rsplit_once('\t')?;
+    Some((path, meta, digest))
+}
+
+/// Paths whose digest alone differs, or why the two queries differ otherwise.
+fn content_diff(a: &str, b: &str) -> Result<Vec<String>, String> {
+    let files = |t: &str| -> Vec<String> { t.lines().filter(|l| l.starts_with("F ")).map(str::to_string).collect() };
+    let rest = |t: &str| -> Vec<String> { t.lines().filter(|l| !l.starts_with("F ")).map(str::to_string).collect() };
+    if rest(a) != rest(b) {
+        let first = rest(a).into_iter().zip(rest(b)).find(|(x, y)| x != y).map(|(x, _)| x).unwrap_or_else(|| "header line count".into());
+        return Err(format!("the headers differ ({})", first.chars().take(80).collect::<String>()));
+    }
+    let (fa, fb) = (files(a), files(b));
+    if fa.len() != fb.len() {
+        return Err(format!("the file lists differ ({} vs {} files)", fa.len(), fb.len()));
+    }
+    let mut digest_only = Vec::new();
+    for (x, y) in fa.iter().zip(&fb) {
+        if x == y {
+            continue;
+        }
+        match (split_file_line(x), split_file_line(y)) {
+            (Some((px, mx, _)), Some((py, my, _))) if px == py && mx == my => digest_only.push(px.to_string()),
+            (Some((px, _, _)), _) => return Err(format!("{px} differs in more than its content")),
+            _ => return Err("a file line cannot be read".into()),
+        }
+    }
+    Ok(digest_only)
+}
+
+/// Is `path` a CPython bytecode file? Only those may differ in bytes and
+/// still be the same build: py_compile writes the source's mtime into them.
+fn is_pyc(path: &str) -> bool {
+    path.ends_with(".pyc") && path.contains("/__pycache__/")
+}
+
+/// Two .pyc files that differ only in the timestamp header carry the same
+/// code. PEP 552 header: magic (4), flags (4), then source mtime (4) and
+/// source size (4) when flags is 0. A hash-based pyc (flags != 0) stores the
+/// source hash there instead, which must not differ, so it is compared whole.
+pub fn pyc_same_code(a: &[u8], b: &[u8]) -> bool {
+    if a.len() < 16 || b.len() < 16 || a[..8] != b[..8] {
+        return false;
+    }
+    let flags = u32::from_le_bytes([a[4], a[5], a[6], a[7]]);
+    if flags != 0 {
+        return a == b;
+    }
+    a[12..16] == b[12..16] && a[16..] == b[16..]
+}
+
+/// Extract `paths` from `rpm` into `dest`.
+fn extract_files(rpm: &Path, paths: &[String], dest: &Path) -> Result<(), String> {
+    for p in paths {
+        if p.contains(['*', '?', '[', '\\']) || !p.starts_with('/') {
+            return Err(format!("{p}: cannot be extracted by name"));
+        }
+    }
+    fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let mut r2c = Command::new("rpm2cpio").arg(rpm).stdout(std::process::Stdio::piped()).spawn().map_err(|e| format!("running rpm2cpio: {e}"))?;
+    let Some(pipe) = r2c.stdout.take() else {
+        let _ = r2c.kill();
+        let _ = r2c.wait();
+        return Err("rpm2cpio has no stdout".into());
+    };
+    let o = Command::new("cpio")
+        .args(["-idm", "--quiet", "--no-absolute-filenames"])
+        .args(paths.iter().map(|p| format!(".{p}")))
+        .current_dir(dest)
+        .stdin(pipe)
+        .output();
+    // always reaped, whatever cpio did
+    let r2c_ok = r2c.wait().map(|s| s.success()).unwrap_or(false);
+    let o = o.map_err(|e| format!("running cpio: {e}"))?;
+    if !r2c_ok {
+        return Err(format!("rpm2cpio could not read {}", rpm.display()));
+    }
+    if !o.status.success() {
+        return Err(format!("cpio from {}: {}", rpm.display(), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(())
+}
+
+/// None when two builds of one NEVR carry the same content, otherwise what
+/// differs.
+///
+/// Same content means: every header field a package manager or the ISO acts
+/// on (dependencies, scriptlets, triggers, the file list with modes, owners,
+/// flags, sizes, link targets, capabilities and digests) is identical, except
+/// the digests of .pyc files whose code is identical ([`pyc_same_code`]).
+/// A rebuild of an unchanged pure-Python package (photon-os-installer, purged
+/// and rebuilt before every ISO build) differs from its predecessor only so;
+/// a rebuild from changed sources - the 2026-11-07 systemd amend - changes the
+/// digest of a non-.pyc file and stays stale.
+pub fn rpm_content_differs(a: &Path, b: &Path, scratch: &Path) -> Result<Option<String>, String> {
+    let digest_only = match content_diff(&rpm_content(a)?, &rpm_content(b)?) {
+        Ok(v) => v,
+        Err(why) => return Ok(Some(why)),
+    };
+    if let Some(p) = digest_only.iter().find(|p| !is_pyc(p)) {
+        return Ok(Some(format!("{p} has other content")));
+    }
+    if digest_only.is_empty() {
+        return Ok(None);
+    }
+    let tmp = scratch.join(format!(".rpmcmp.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let r = (|| {
+        extract_files(a, &digest_only, &tmp.join("a"))?;
+        extract_files(b, &digest_only, &tmp.join("b"))?;
+        for p in &digest_only {
+            let rd = |side: &str| fs::read(tmp.join(side).join(&p[1..])).map_err(|e| format!("{p} ({side}): {e}"));
+            if !pyc_same_code(&rd("a")?, &rd("b")?) {
+                return Ok(Some(format!("{p} carries other bytecode")));
+            }
+        }
+        Ok(None)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    r
+}
+
+/// Extract one RPM from an ISO's /RPMS.
+fn extract_iso_rpm(iso: &Path, rel: &str, dest: &Path) -> Result<(), String> {
+    let out = Command::new("xorriso")
+        .args(["-osirrox", "on", "-indev"])
+        .arg(iso)
+        .args(["-extract", &format!("/RPMS/{rel}")])
+        .arg(dest)
+        .output()
+        .map_err(|e| format!("running xorriso: {e}"))?;
+    if !out.status.success() || !dest.is_file() {
+        return Err(format!("xorriso could not read /RPMS/{rel} from {}: {}", iso.display(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -216,14 +400,68 @@ pub fn port_rpm_unrecorded(
     None
 }
 
-/// Both rules for the cached ISO in `dir`. None: it may be reused.
-pub fn cached_rpms_differ(cfg: &Config, variant_patch: &Path, dir: &Path) -> Option<String> {
+/// Rule 1's judgement of one ISO RPM whose bytes differ from the stage's file.
+///
+/// - A kernel the mode ledger records for another canister class is not this
+///   ISO's kernel: it is judged against the copy kept aside for `class`
+///   ([`crate::kernelslot::kept_aside_sha`]); with none kept aside, it is not
+///   judged, as if the stage no longer held it.
+/// - Anything else is extracted from the ISO and compared by content.
+fn judge_rpm(
+    iso: &Path,
+    class: &str,
+    ledger: &std::collections::BTreeMap<String, (String, String)>,
+    store_root: &Path,
+    scratch: &Path,
+    rel: &str,
+    stage_file: &Path,
+    iso_sha: &str,
+) -> Result<Option<String>, String> {
+    if let Some((c, _)) = ledger.get(rel) {
+        if crate::kernelslot::class_of(c) != class {
+            return Ok(match crate::kernelslot::kept_aside_sha(store_root, class, rel) {
+                None => None,
+                Some(h) if h == iso_sha => None,
+                Some(_) => Some(format!("{rel} on the ISO differs from the {class} kernel kept aside for it (rebuilt since)")),
+            });
+        }
+    }
+    let tmp = scratch.join(format!(".isorpm.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let one = tmp.join("iso.rpm");
+    let r = extract_iso_rpm(iso, rel, &one).and_then(|_| {
+        let got = crate::sha256::file(&one).map_err(|e| format!("{}: {e}", one.display()))?;
+        if got != iso_sha {
+            return Err(format!("{rel} read back from the ISO does not match its manifest"));
+        }
+        rpm_content_differs(&one, stage_file, &tmp)
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(match r {
+        Ok(None) => None,
+        Ok(Some(d)) => Some(format!("{rel} on the ISO differs from the stage's (rebuilt at the same NEVR since: {d})")),
+        Err(e) => Some(format!("{rel} on the ISO differs from the stage's and cannot be compared by content ({e})")),
+    })
+}
+
+/// Both rules for the cached ISO in `dir`, built in canister mode `canister`.
+/// None: it may be reused.
+pub fn cached_rpms_differ(cfg: &Config, variant_patch: &Path, dir: &Path, canister: &str) -> Option<String> {
     let rpms = match manifest(dir, &cfg.work) {
         Ok(v) => v,
         Err(e) => return Some(format!("its RPMs cannot be read back ({e})")),
     };
     let stage = cfg.photon_tree.join("stage");
-    match differs_from_stage(&rpms, &stage.join("RPMS")) {
+    let iso = match fs::canonicalize(dir.join("photon.iso")) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("{}: {e}", dir.join("photon.iso").display())),
+    };
+    let ledger = crate::kernelslot::parse_ledger(&fs::read_to_string(stage.join(crate::kernelslot::MODE_LEDGER)).unwrap_or_default());
+    let store_root = crate::kernelslot::store_root(cfg.photon_tree.parent().unwrap_or(Path::new("/")), &cfg.release);
+    let class = crate::kernelslot::class_of(canister).to_string();
+    let mut judge = |rel: &str, s: &Path, sha: &str| judge_rpm(&iso, &class, &ledger, &store_root, &cfg.work, rel, s, sha);
+    match differs_from_stage(&rpms, &stage.join("RPMS"), &mut judge) {
         Ok(Some(why)) => return Some(why),
         Ok(None) => {}
         Err(e) => return Some(format!("the stage cannot be compared ({e})")),
@@ -327,8 +565,123 @@ mod tests {
         let old = crate::sha256::bytes(b"old");
         let new = crate::sha256::bytes(b"new");
         let rpms = |s: &str| vec![("x86_64/systemd-262.2-1.ph5.x86_64.rpm".to_string(), s.to_string()), ("x86_64/linux-6.12.115-2.ph5.x86_64.rpm".to_string(), "k".to_string())];
-        assert!(differs_from_stage(&rpms(&old), &d).unwrap().unwrap().contains("systemd-262.2-1"));
-        assert_eq!(differs_from_stage(&rpms(&new), &d).unwrap(), None, "a kernel the stage replaced is not judged");
+        let mut stale = |rel: &str, _: &Path, _: &str| Ok(Some(format!("{rel} differs")));
+        assert!(differs_from_stage(&rpms(&old), &d, &mut stale).unwrap().unwrap().contains("systemd-262.2-1"));
+        assert_eq!(differs_from_stage(&rpms(&new), &d, &mut stale).unwrap(), None, "a kernel the stage replaced is not judged");
+        let mut same = |_: &str, _: &Path, _: &str| Ok(None);
+        assert_eq!(differs_from_stage(&rpms(&old), &d, &mut same).unwrap(), None, "a difference the judge proves harmless is accepted");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn pyc(flags: u32, mtime: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![0xcb, 0x0d, 0x0d, 0x0a];
+        v.extend(flags.to_le_bytes());
+        v.extend(mtime.to_le_bytes());
+        v.extend(7u32.to_le_bytes());
+        v.extend(body);
+        v
+    }
+
+    #[test]
+    fn a_pyc_differing_only_in_its_source_mtime_carries_the_same_code() {
+        assert!(pyc_same_code(&pyc(0, 1, b"code"), &pyc(0, 2, b"code")));
+        assert!(!pyc_same_code(&pyc(0, 1, b"code"), &pyc(0, 1, b"edoc")), "other bytecode");
+        assert!(!pyc_same_code(&pyc(1, 1, b"code"), &pyc(1, 2, b"code")), "a hash-based pyc's header is its source hash");
+        assert!(!pyc_same_code(&pyc(0, 1, b"code"), &pyc(1, 1, b"code")), "other flags");
+        let mut other_size = pyc(0, 1, b"code");
+        other_size[12] = 9;
+        assert!(!pyc_same_code(&pyc(0, 1, b"code"), &other_size), "other source size");
+        assert!(!pyc_same_code(b"short", b"short"));
+    }
+
+    #[test]
+    fn only_digests_of_otherwise_equal_files_are_returned() {
+        let h = "N a 0 1 1 noarch\nR 0 b \n";
+        let f = |d: &str| format!("{h}F /x.py\t33188\troot\troot\t0\t3\t\t\t{d}\n");
+        assert_eq!(content_diff(&f("aa"), &f("aa")).unwrap(), Vec::<String>::new());
+        assert_eq!(content_diff(&f("aa"), &f("bb")).unwrap(), vec!["/x.py".to_string()]);
+        let other_mode = f("aa").replace("33188", "33261");
+        assert!(content_diff(&f("aa"), &other_mode).unwrap_err().contains("more than its content"));
+        let other_req = f("aa").replace("R 0 b", "R 0 c");
+        assert!(content_diff(&f("aa"), &other_req).unwrap_err().contains("headers differ"));
+        assert!(content_diff(&f("aa"), h).unwrap_err().contains("file lists differ"));
+    }
+
+    /// Builds a noarch RPM shipping `/usr/lib/t/m.py` with `src`, its
+    /// bytecode compiled at `mtime`, and a %post of `post`. None without
+    /// rpmbuild/python3 on the host.
+    fn build_rpm(base: &Path, tag: &str, src: &str, mtime: i64, post: &str) -> Option<std::path::PathBuf> {
+        for tool in ["rpmbuild", "python3", "rpm2cpio", "cpio"] {
+            if Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().ok()?.stdout.is_empty() {
+                return None;
+            }
+        }
+        let top = base.join(tag);
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(top.join("SPECS")).unwrap();
+        let spec = format!(
+            "Name: t\nVersion: 1\nRelease: 1\nSummary: t\nLicense: MIT\nBuildArch: noarch\n\
+%description\nt\n%install\nmkdir -p %{{buildroot}}/usr/lib/t\n\
+printf '%s' '{src}' > %{{buildroot}}/usr/lib/t/m.py\n\
+touch -d @{mtime} %{{buildroot}}/usr/lib/t/m.py\n\
+python3 -c 'import py_compile; py_compile.compile(\"%{{buildroot}}/usr/lib/t/m.py\", dfile=\"/usr/lib/t/m.py\", invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)'\n\
+%post\n{post}\n%files\n/usr/lib/t\n"
+        );
+        fs::write(top.join("SPECS/t.spec"), spec).unwrap();
+        let o = Command::new("rpmbuild")
+            .args(["-bb", "--define", &format!("_topdir {}", top.display()), "--define", "__brp_python_bytecompile %{nil}", "--define", "_build_id_links none"])
+            .arg(top.join("SPECS/t.spec"))
+            .env_remove("SOURCE_DATE_EPOCH")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "rpmbuild: {}", String::from_utf8_lossy(&o.stderr));
+        Some(top.join("RPMS/noarch/t-1-1.noarch.rpm"))
+    }
+
+    #[test]
+    fn a_rebuild_differing_only_in_bytecode_timestamps_is_the_same_content() {
+        let d = crate::safepath::test_base().join(format!("shk-rpmeq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let Some(a) = build_rpm(&d, "a", "x = 1", 1_000_000, "true") else { return };
+        let b = build_rpm(&d, "b", "x = 1", 2_000_000, "true").unwrap();
+        assert_ne!(crate::sha256::file(&a).unwrap(), crate::sha256::file(&b).unwrap(), "the rebuild has other bytes");
+        assert_eq!(rpm_content_differs(&a, &b, &d).unwrap(), None);
+        // the 2026-11-07 case: other source at the same NEVR stays stale
+        let c = build_rpm(&d, "c", "x = 2", 1_000_000, "true").unwrap();
+        let why = rpm_content_differs(&a, &c, &d).unwrap().unwrap();
+        assert!(why.contains("/usr/lib/t/m.py"), "{why}");
+        // a scriptlet is content too
+        let e = build_rpm(&d, "e", "x = 1", 1_000_000, "echo changed").unwrap();
+        assert!(rpm_content_differs(&a, &e, &d).unwrap().unwrap().contains("headers differ"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_kernel_of_another_class_is_judged_against_its_own_class_copy() {
+        let d = crate::safepath::test_base().join(format!("shk-kclass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let rel = "x86_64/linux-6.12.1-1.ph5.x86_64.rpm";
+        let root = d.join("store");
+        let entry = root.join("equivalent/equivalent-b/k1");
+        fs::create_dir_all(entry.join("rpms/x86_64")).unwrap();
+        fs::write(entry.join("rpms").join(rel), "eq").unwrap();
+        fs::write(entry.join("manifest.tsv"), format!("{rel}\t{}\n", crate::sha256::bytes(b"eq"))).unwrap();
+        assert_eq!(crate::kernelslot::kept_aside_sha(&root, "equivalent", rel), Some(crate::sha256::bytes(b"eq")));
+        assert_eq!(crate::kernelslot::kept_aside_sha(&root, "prebuilt", rel), None, "nothing parked");
+        let mut ledger = std::collections::BTreeMap::new();
+        ledger.insert(rel.to_string(), ("prebuilt".to_string(), "-".to_string()));
+        let iso = d.join("none.iso");
+        let stage_file = d.join("stage.rpm");
+        let j = |sha: &str| judge_rpm(&iso, "equivalent", &ledger, &root, &d, rel, &stage_file, sha).unwrap();
+        assert_eq!(j(&crate::sha256::bytes(b"eq")), None, "equals its own class's copy");
+        assert!(j(&crate::sha256::bytes(b"old")).unwrap().contains("kept aside"));
+        // a prebuilt ISO with no parked copy: not judged
+        ledger.insert(rel.to_string(), ("equivalent".to_string(), "k1".to_string()));
+        assert_eq!(judge_rpm(&iso, "prebuilt", &ledger, &root, &d, rel, &stage_file, "x").unwrap(), None);
+        // same class: compared by content; an unreadable ISO is stale, never accepted
+        ledger.insert(rel.to_string(), ("prebuilt".to_string(), "-".to_string()));
+        assert!(judge_rpm(&iso, "prebuilt", &ledger, &root, &d, rel, &stage_file, "x").unwrap().unwrap().contains("cannot be compared"));
         let _ = fs::remove_dir_all(&d);
     }
 

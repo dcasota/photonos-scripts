@@ -209,25 +209,37 @@ pub fn plan(
     force: bool,
     allow_build: bool,
 ) -> Result<Plan, String> {
+    plan_explained(cfg, req, force, allow_build).map(|(p, _)| p)
+}
+
+/// [`plan`], plus why a cached ISO that is present would not be reused.
+pub fn plan_explained(
+    cfg: &Config,
+    req: &IsoRequest,
+    force: bool,
+    allow_build: bool,
+) -> Result<(Plan, Option<String>), String> {
     let pinned = subrelease_cfg(cfg, req)?;
     let cfg = &pinned;
     if let Some(s) = &req.systemd {
         let (sc, _, _) = crate::sdver::context(cfg, s, req.kernel.as_deref())?;
-        return plan_in(&sc, req, force, allow_build, None);
+        return plan_why(&sc, req, force, allow_build, None);
     }
     match kernel_context(cfg, req)? {
-        Some((kc, kb)) => plan_in(&kc, req, force, allow_build, Some(&kb)),
-        None => plan_in(cfg, req, force, allow_build, None),
+        Some((kc, kb)) => plan_why(&kc, req, force, allow_build, Some(&kb)),
+        None => plan_why(cfg, req, force, allow_build, None),
     }
 }
 
-fn plan_in(
+/// What a build of `req` would do in `cfg`, plus why a cached ISO that is
+/// present is not reused.
+fn plan_why(
     cfg: &Config,
     req: &IsoRequest,
     force: bool,
     allow_build: bool,
     kb: Option<&crate::kbuild::KernelBuild>,
-) -> Result<Plan, String> {
+) -> Result<(Plan, Option<String>), String> {
     req.img()?;
     let iso = req.dir(cfg).join("photon.iso");
 
@@ -236,7 +248,7 @@ fn plan_in(
     let mut stale: Option<String> = None;
     if !force && iso.exists() {
         match cached_inputs_differ(cfg, req, kb, iso.parent().unwrap_or(Path::new("/"))) {
-            None => return Ok(Plan::Cached(iso)),
+            None => return Ok((Plan::Cached(iso), None)),
             Some(why) => stale = Some(why),
         }
     }
@@ -271,7 +283,7 @@ fn plan_in(
         ));
     }
     refuse_foreign_common_edits(cfg)?;
-    Ok(Plan::Build(iso))
+    Ok((Plan::Build(iso), stale))
 }
 
 /// Common-tree paths the build writes itself. Everything else that differs
@@ -560,7 +572,7 @@ fn cached_inputs_differ(
         return Some(e);
     }
     // and are its RPMs still what the stage records?
-    crate::cachecheck::cached_rpms_differ(cfg, &cfg.variant_patches.join(format!("poi-{}.patch", req.poi)), dir)
+    crate::cachecheck::cached_rpms_differ(cfg, &cfg.variant_patches.join(format!("poi-{}.patch", req.poi)), dir, &req.canister)
 }
 
 /// The keys whose values differ between two input records.
@@ -627,12 +639,17 @@ fn resolve_in(
         ));
     }
     let dest = req.dir(cfg);
-    let iso = match plan_in(cfg, req, force, allow_build, kb)? {
-        Plan::Cached(iso) => {
+    let iso = match plan_why(cfg, req, force, allow_build, kb)? {
+        (Plan::Cached(iso), _) => {
             log(&format!("cache hit: {} -> {}", req.key(), iso.display()));
             return Ok(iso);
         }
-        Plan::Build(iso) => iso,
+        (Plan::Build(iso), stale) => {
+            if let Some(why) = stale {
+                log(&format!("cached ISO {} is not reused: {why}", req.key()));
+            }
+            iso
+        }
     };
     // Recorded before the build starts: the inputs this ISO is built FROM,
     // even if a patch is regenerated while it runs.

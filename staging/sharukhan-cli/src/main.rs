@@ -1482,12 +1482,13 @@ fn cmd_plan(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
         let row = sel.iter().find(|r| &r.iso_key() == k).ok_or_else(|| format!("ISO key {k}: no row"))?;
         let req = build::IsoRequest::for_row(row, cfg);
         // The same decision `run` takes: present AND built from today's inputs.
-        let stale = match build::plan(cfg, &req, false, true) {
-            Ok(build::Plan::Cached(_)) => None,
-            Ok(build::Plan::Build(iso)) if iso.exists() => {
-                Some("stale (built from other inputs), rebuilt by `run --allow-build`".to_string())
-            }
-            Ok(build::Plan::Build(_)) => None,
+        let stale = match build::plan_explained(cfg, &req, false, true) {
+            Ok((build::Plan::Cached(_), _)) => None,
+            Ok((build::Plan::Build(iso), why)) if iso.exists() => Some(format!(
+                "stale ({}), rebuilt by `run --allow-build`",
+                why.unwrap_or_else(|| "built from other inputs".to_string())
+            )),
+            Ok((build::Plan::Build(_), _)) => None,
             Err(why) => Some(format!("cannot be built here: {why}")),
         };
         // the request's own directory: a pinned subrelease's ISO is another
