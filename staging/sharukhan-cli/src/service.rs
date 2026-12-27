@@ -802,6 +802,9 @@ mod tests {
             "XDG_CACHE_HOME",
             "SHK_CONSOLE_VMX",
             "SHK_ISO",
+            // the opt-in real_rpm_pair test in cachecheck
+            "SHK_RPM_A",
+            "SHK_RPM_B",
             "MC_TEST_ISO_MOUNT",
             "MC_TEST_KERNEL_IMAGE",
             "SHARUKHAN_LIVE_BUILD_ROOT",

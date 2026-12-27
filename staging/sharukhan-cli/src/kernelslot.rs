@@ -634,26 +634,28 @@ fn entries(root: &Path, mode: &str) -> Vec<PathBuf> {
     v.into_iter().map(|(_, d)| d).collect()
 }
 
-/// The sha256 of the copy of `rel` kept aside for `class`, if any: for the
-/// equivalent class the newest keyed entry (any phase) that holds it, for
-/// another class its parked copy. Only a copy whose file is present counts.
-pub fn kept_aside_sha(root: &Path, class: &str, rel: &str) -> Option<String> {
+/// The sha256 of every copy of `rel` kept aside for `class`: for the
+/// equivalent class one per keyed entry (any phase, any key) that holds it,
+/// for another class its parked copy. Only a copy whose file is present
+/// counts.
+pub fn kept_aside_shas(root: &Path, class: &str, rel: &str) -> Vec<String> {
     let lookup = |dir: &Path| -> Option<String> {
         let man = parse_manifest(&fs::read_to_string(dir.join("manifest.tsv")).ok()?);
         let (_, h) = man.into_iter().find(|(r, _)| r == rel)?;
         dir.join("rpms").join(rel).is_file().then_some(h)
     };
     if class != EQUIVALENT {
-        return lookup(&parked_dir(root, class));
+        return lookup(&parked_dir(root, class)).into_iter().collect();
     }
-    let mut all: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(root.join(EQUIVALENT))
-        .ok()?
+    let Ok(modes) = fs::read_dir(root.join(EQUIVALENT)) else { return Vec::new() };
+    let mut v: Vec<String> = modes
         .flatten()
         .flat_map(|m| entries(root, &m.file_name().to_string_lossy()))
-        .filter_map(|d| Some((d.join("manifest.tsv").metadata().ok()?.modified().ok()?, d)))
+        .filter_map(|d| lookup(&d))
         .collect();
-    all.sort_by(|a, b| b.0.cmp(&a.0));
-    all.into_iter().find_map(|(_, d)| lookup(&d))
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// The outcome of a restore.
