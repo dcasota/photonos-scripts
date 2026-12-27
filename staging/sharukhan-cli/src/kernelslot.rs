@@ -634,6 +634,19 @@ fn entries(root: &Path, mode: &str) -> Vec<PathBuf> {
     v.into_iter().map(|(_, d)| d).collect()
 }
 
+/// The sha256 of the copy of `rel` parked for `class` (a non-equivalent
+/// class), if its file is present. A build of that class puts it back,
+/// verified against this hash.
+pub fn parked_sha(root: &Path, class: &str, rel: &str) -> Option<String> {
+    if class == EQUIVALENT {
+        return None;
+    }
+    let dir = parked_dir(root, class);
+    let man = parse_manifest(&fs::read_to_string(dir.join("manifest.tsv")).ok()?);
+    let (_, h) = man.into_iter().find(|(r, _)| r == rel)?;
+    dir.join("rpms").join(rel).is_file().then_some(h)
+}
+
 /// The outcome of a restore.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Restore {

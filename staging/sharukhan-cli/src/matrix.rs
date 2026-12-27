@@ -145,13 +145,7 @@ impl Permutation {
     /// The canister part alone, which is what `CanisterMode::parse` accepts.
     #[cfg(test)]
     pub fn canister_mode(&self) -> &str {
-        // `fips0-aarch64` names an ARCH as well as a mode; the arch half is
-        // consumed by `arch()` and the remainder is a plain prebuilt build.
-        let head = self.canister.split('+').next().unwrap_or("prebuilt");
-        match head {
-            "fips0-aarch64" => "prebuilt",
-            other => other,
-        }
+        canister_mode_of(&self.canister)
     }
 
     /// The architecture this row's ISO is for.
@@ -651,5 +645,16 @@ mod tests {
         assert!(with.contains("could run an emulated build"), "{with}");
         assert!(without.contains("no qemu-aarch64 binfmt handler"), "{without}");
         assert!(r.is_build_only());
+    }
+}
+
+/// The canister mode of a matrix canister value: `prebuilt+hyperv` ->
+/// `prebuilt`. `fips0-aarch64` names an ARCH as well as a mode; the arch half
+/// is consumed by `arch()` and the remainder is a plain prebuilt build.
+pub fn canister_mode_of(canister: &str) -> &str {
+    let head = canister.split('+').next().unwrap_or("prebuilt");
+    match head {
+        "fips0-aarch64" => "prebuilt",
+        other => other,
     }
 }
