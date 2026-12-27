@@ -199,12 +199,17 @@ fn rpm_digests_fail(rpm: &Path) -> Result<Option<String>, String> {
         .env("LC_ALL", "C")
         .output()
         .map_err(|e| format!("running rpm -K: {e}"))?;
-    let out = String::from_utf8_lossy(&o.stdout);
-    if o.status.success() && out.contains("digests OK") && !out.contains("NOT OK") {
-        return Ok(None);
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    Ok(digest_check_failed(o.status.success(), &out, &err).map(|d| format!("{} fails its digest check ({d})", rpm.display())))
+}
+
+/// `rpm -K` failed when it exited non-zero or printed NOT OK anywhere
+/// (wording of the OK line differs between rpm versions).
+fn digest_check_failed(success: bool, out: &str, err: &str) -> Option<String> {
+    if success && !out.contains("NOT OK") && !err.contains("NOT OK") {
+        return None;
     }
-    let detail = format!("{} {}", out.trim(), String::from_utf8_lossy(&o.stderr).trim());
-    Ok(Some(format!("{} fails its digest check ({})", rpm.display(), detail.trim())))
+    Some(format!("{} {}", out.trim(), err.trim()).trim().to_string())
 }
 
 /// The header of `rpm` as tag -> values, from `rpm -qp --xml`.
@@ -541,10 +546,12 @@ fn judge_rpm(cx: &JudgeCtx, rel: &str, stage_file: &Path, iso_sha: &str) -> Resu
     if class == crate::kernelslot::EQUIVALENT {
         // a kernel by the ledger, or by name whatever the ledger says
         let name = crate::buildexec::parse_rpm_name(rel.rsplit('/').next().unwrap_or(rel)).map(|(n, _, _)| n);
+        // without readable kernel specs, a `linux*` name may be a kernel and
+        // is not proven; any other name goes to the content compare
         let kernel = ledger.contains_key(rel)
             || match families {
                 Ok(f) => name.as_deref().is_some_and(|n| f.contains(n)),
-                Err(e) => return Ok(Some(format!("{rel} on the ISO differs from the stage's and the kernel specs cannot be read to tell whether it is a kernel ({e})"))),
+                Err(_) => name.as_deref().is_none_or(|n| n.starts_with("linux")),
             };
         if kernel {
             return Ok(Some(format!(
@@ -586,6 +593,15 @@ fn kernel_store_root(build_root: &Path, release: &str) -> std::path::PathBuf {
     crate::kernelslot::store_root(build_root, release)
 }
 
+/// Every package the kernel specs build at the subrelease this build is for:
+/// the pin, else the tree's own (`Config::build_subrelease`). PREPARE resets
+/// a pinned sr<n>-root tree to mainline, so the tree's build-config can name
+/// another subrelease than the one built there.
+fn iso_kernel_families(cfg: &Config) -> Result<std::collections::BTreeSet<String>, String> {
+    let sub = cfg.build_subrelease();
+    crate::specresolve::kernel_dirs(&cfg.photon_tree, sub).map(|d| crate::kernelslot::kernel_families(&d, sub))
+}
+
 /// The kernel class an ISO of matrix canister value `canister` was built in:
 /// `prebuilt+hyperv` and `fips0-aarch64` are prebuilt builds.
 fn iso_class(canister: &str) -> String {
@@ -613,8 +629,7 @@ pub fn cached_rpms_differ(cfg: &Config, variant_patch: &Path, dir: &Path, canist
     };
     let store_root = kernel_store_root(&cfg.build_root, &cfg.release);
     let class = iso_class(canister);
-    let sub = crate::specresolve::tree_subrelease(&cfg.photon_tree);
-    let families = crate::specresolve::kernel_dirs(&cfg.photon_tree, sub).map(|d| crate::kernelslot::kernel_families(&d, sub));
+    let families = iso_kernel_families(cfg);
     let cx = JudgeCtx { iso: &iso, class: &class, ledger: &ledger, families: &families, store_root: &store_root, scratch: &cfg.work };
     let mut judge = |rel: &str, s: &Path, sha: &str| judge_rpm(&cx, rel, s, sha);
     match differs_from_stage(&rpms, &stage.join("RPMS"), &mut judge) {
@@ -923,10 +938,59 @@ python3 -c 'import py_compile; py_compile.compile(\"%{{buildroot}}/usr/lib/t/m.p
         };
         let fams: Result<std::collections::BTreeSet<String>, String> = Ok(["linux".to_string(), "linux-docs".to_string()].into());
         assert!(j(&fams, "equivalent").contains("equivalent kernel"), "no ledger, a kernel family by name: stale");
-        assert!(j(&Err("no specs".into()), "equivalent").contains("cannot be read"), "unknown families: stale");
+        assert!(j(&Err("no specs".into()), "equivalent").contains("equivalent kernel"), "unknown families, a linux name: stale");
         // a prebuilt ISO's package goes to the content compare (here: unreadable ISO)
         assert!(j(&fams, "prebuilt").contains("cannot be compared"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_kernel_specs_only_linux_names_count_as_kernels() {
+        let d = crate::safepath::test_base().join(format!("shk-kfam2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let none = std::collections::BTreeMap::new();
+        let iso = d.join("none.iso");
+        let fams: Result<std::collections::BTreeSet<String>, String> = Err("no specs".into());
+        let j = |rel: &str| {
+            let cx = JudgeCtx { iso: &iso, class: "equivalent", ledger: &none, families: &fams, store_root: &d, scratch: &d };
+            judge_rpm(&cx, rel, &d.join("stage.rpm"), "x").unwrap().unwrap()
+        };
+        assert!(j("x86_64/linux-esx-6.12.1-1.ph5.x86_64.rpm").contains("equivalent kernel"));
+        assert!(j("x86_64/photon-os-installer-2.8-3.ph5.x86_64.rpm").contains("cannot be compared"), "compared by content, not refused by name");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_kernel_families_follow_the_pinned_subrelease() {
+        let d = crate::safepath::test_base().join(format!("shk-kpin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let put = |rel: &str, text: &str| {
+            let f = d.join(rel);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, text).unwrap();
+        };
+        // PREPARE reset the tree to mainline: its build-config says 92
+        put("build-config.json", r#"{"photon-build-param": {"photon-subrelease": "92"}}"#);
+        put("SPECS/90/linux/linux.spec", "%global build_if %{photon_subrelease} <= 90\nName: linux\nVersion: 6.1.196\nRelease: 1%{?dist}\n%package sr90only\nSummary: s\n%description sr90only\ns\n");
+        put("SPECS/92/linux/linux.spec", "%global build_if %{photon_subrelease} >= 92\nName: linux\nVersion: 6.12.1\nRelease: 1%{?dist}\n%package sr92only\nSummary: s\n%description sr92only\ns\n");
+        let mut cfg = Config::for_test(&d);
+        cfg.subrelease = Some(90);
+        let f = iso_kernel_families(&cfg).unwrap();
+        assert!(f.contains("linux-sr90only") && !f.contains("linux-sr92only"), "{f:?}");
+        cfg.subrelease = None;
+        let f = iso_kernel_families(&cfg).unwrap();
+        assert!(f.contains("linux-sr92only") && !f.contains("linux-sr90only"), "the tree's own without a pin: {f:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_digest_check_fails_on_exit_status_or_not_ok_in_any_wording() {
+        assert_eq!(digest_check_failed(true, "/x.rpm: digests OK\n", ""), None);
+        assert_eq!(digest_check_failed(true, "/x.rpm: sha256 md5 OK\n", ""), None, "another rpm's OK wording");
+        assert!(digest_check_failed(true, "/x.rpm: DIGESTS NOT OK\n", "").is_some());
+        assert!(digest_check_failed(true, "/x.rpm: sha256 MD5 NOT OK\n", "").is_some());
+        assert!(digest_check_failed(false, "/x.rpm: digests OK\n", "").is_some(), "a non-zero exit is a failure whatever it printed");
     }
 
     #[test]
