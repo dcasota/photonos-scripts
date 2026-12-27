@@ -3418,6 +3418,22 @@ index a5db86670..64dbefd95 100644
  	char name[14];
  };
  
+diff --git a/include/crypto/internal/geniv.h b/include/crypto/internal/geniv.h
+index d54724057..3bb30d3c2 100644
+--- a/include/crypto/internal/geniv.h
++++ b/include/crypto/internal/geniv.h
+@@ -13,7 +13,11 @@
+ #include <linux/types.h>
+ 
+ struct aead_geniv_ctx {
++#ifdef FIPS_CANISTER
++	void *lock;
++#else
+ 	void *reserved;
++#endif
+ 	struct crypto_aead *child;
+ 	struct crypto_sync_skcipher *sknull;
+ 	u8 salt[] __attribute__ ((aligned(__alignof__(u32))));
 diff --git a/include/crypto/internal/skcipher.h b/include/crypto/internal/skcipher.h
 index a2339f80a..1ac4e198b 100644
 --- a/include/crypto/internal/skcipher.h

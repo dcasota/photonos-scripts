@@ -395,6 +395,18 @@ pub fn insert_changelog(text: &str, entry: &str) -> Result<String, String> {
 /// refreshed text). A tree whose file is neither stops the regeneration:
 /// refresh it again. The refreshes apply to the kernel REFRESHED_61_KERNEL
 /// names, proven by `rpmbuild -bp` with canister_build on.
+///
+/// Phase A keeps fips on, so the kernel side's 0001-canister-Change-spinlock_t-
+/// lock-to-void-reserved (Patch511) has already turned aead_geniv_ctx's
+/// `spinlock_t lock` into `void *reserved` when 0008 applies. 0008's geniv.h
+/// hunk keeps its own shape on top of that: `void *lock` under FIPS_CANISTER
+/// (the field 0008's geniv.c sets with fcw_spin_lock_init(), as in the
+/// published canister), `void *reserved` for the rest of the kernel, the same
+/// pointer at offset 0 either way.
+///
+/// The 6.1 wrapper declares `int fcw_warn_on(int cond)` (6.12's takes a
+/// bool), so 0005 hands pkcs1pad_verify's `req->dst` over as `!!req->dst`:
+/// a pointer is -Werror=int-conversion with CONFIG_WERROR=y.
 pub const REFRESHED_61: &[(&str, &str, &str)] = &[
     (
         "0002-FIPS-canister-creation.patch",
@@ -1044,6 +1056,30 @@ mod tests {
         assert!(text.contains(hunk));
         // the encrypt check of 6.1.191 and older is gone; the decrypt one keeps `if (err)`
         assert!(!text.contains("crypto_akcipher_encrypt(req), &wait);\n \tif (err) {"));
+    }
+
+    #[test]
+    fn the_refreshed_0008_gives_the_canister_the_geniv_lock_its_geniv_c_sets() {
+        let (_, _, text) = REFRESHED_61.iter().find(|(n, _, _)| *n == "0008-Move-kernel-structures-usage.patch").unwrap();
+        // geniv.c inside the canister sets ctx->lock ...
+        assert!(text.contains("-\tspin_lock_init(&ctx->lock);\n+\tctx->lock = fcw_spin_lock_init();\n"));
+        // ... so geniv.h, as Patch511 leaves it (`void *reserved`), gets the
+        // canister's `void *lock` beside it, the same pointer at offset 0
+        let hunk = "--- a/include/crypto/internal/geniv.h\n+++ b/include/crypto/internal/geniv.h\n@@ -13,7 +13,11 @@\n #include <linux/types.h>\n \n struct aead_geniv_ctx {\n+#ifdef FIPS_CANISTER\n+\tvoid *lock;\n+#else\n \tvoid *reserved;\n+#endif\n \tstruct crypto_aead *child;\n";
+        assert!(text.contains(hunk));
+        // negative control: the original hunk's context (`spinlock_t lock`,
+        // gone once Patch511 applied) is not what it expects
+        assert!(!text.contains(" \tspinlock_t lock;\n"));
+    }
+
+    #[test]
+    fn the_refreshed_0005_hands_fcw_warn_on_an_int_not_a_pointer() {
+        let (_, _, text) = REFRESHED_61.iter().find(|(n, _, _)| *n == "0005-Move-__bug_table-section-to-fips_canister_wrapper.patch").unwrap();
+        // the 6.1 wrapper declares `int fcw_warn_on(int cond)`; a pointer
+        // argument is -Werror=int-conversion under CONFIG_WERROR=y. WARN_ON's
+        // own `!!(condition)`, written out
+        assert!(text.contains("-\tif (WARN_ON(req->dst) || !digest_size ||\n+\tif (fcw_warn_on(!!req->dst) || !digest_size ||\n"));
+        assert!(!text.contains("fcw_warn_on(req->dst)"));
     }
 
     #[test]

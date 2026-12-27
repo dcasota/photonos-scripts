@@ -893,7 +893,7 @@ index e3a77b398..f8983636f 100644
  	int err;
  
 -	if (WARN_ON(req->dst) || !digest_size ||
-+	if (fcw_warn_on(req->dst) || !digest_size ||
++	if (fcw_warn_on(!!req->dst) || !digest_size ||
  	    !ctx->key_size || sig_size != ctx->key_size)
  		return -EINVAL;
  

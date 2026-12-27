@@ -52,7 +52,7 @@
 --	if (WARN_ON(req->dst) || WARN_ON(!digest_size) ||
 -+	if (fcw_warn_on(req->dst) || fcw_warn_on(!digest_size) ||
 +-	if (WARN_ON(req->dst) || !digest_size ||
-++	if (fcw_warn_on(req->dst) || !digest_size ||
+++	if (fcw_warn_on(!!req->dst) || !digest_size ||
   	    !ctx->key_size || sig_size != ctx->key_size)
   		return -EINVAL;
   
@@ -96,29 +96,24 @@
   		goto free_all;
   	}
   	if (!vecs->siggen_sigver_test && c) {
-@@ -3413,22 +3418,6 @@ index a5db86670..64dbefd95 100644
-  	char name[14];
+@@ -3414,7 +3419,7 @@ index a5db86670..64dbefd95 100644
   };
   
--diff --git a/include/crypto/internal/geniv.h b/include/crypto/internal/geniv.h
+ diff --git a/include/crypto/internal/geniv.h b/include/crypto/internal/geniv.h
 -index 7fd7126f5..c7ba4d8b7 100644
----- a/include/crypto/internal/geniv.h
--+++ b/include/crypto/internal/geniv.h
--@@ -13,7 +13,11 @@
-- #include <linux/types.h>
-- 
-- struct aead_geniv_ctx {
--+#ifdef FIPS_CANISTER
--+	void *lock;
--+#else
++index d54724057..3bb30d3c2 100644
+ --- a/include/crypto/internal/geniv.h
+ +++ b/include/crypto/internal/geniv.h
+ @@ -13,7 +13,11 @@
+@@ -3424,7 +3429,7 @@ index 7fd7126f5..c7ba4d8b7 100644
+ +#ifdef FIPS_CANISTER
+ +	void *lock;
+ +#else
 - 	spinlock_t lock;
--+#endif
-- 	struct crypto_aead *child;
-- 	struct crypto_sync_skcipher *sknull;
-- 	u8 salt[] __attribute__ ((aligned(__alignof__(u32))));
- diff --git a/include/crypto/internal/skcipher.h b/include/crypto/internal/skcipher.h
- index a2339f80a..1ac4e198b 100644
- --- a/include/crypto/internal/skcipher.h
++ 	void *reserved;
+ +#endif
+  	struct crypto_aead *child;
+  	struct crypto_sync_skcipher *sknull;
 --- a/SPECS/92/linux/linux-6.1-changelog.inc
 +++ b/SPECS/92/linux/linux-6.1-changelog.inc
 @@ -1,4 +1,11 @@
