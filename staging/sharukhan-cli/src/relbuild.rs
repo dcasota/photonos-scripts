@@ -87,7 +87,7 @@ pub const MANIFEST: &str = ".sharukhan-published";
 /// cache only with the index's sha256. A cached file is hard-linked into the
 /// stage (copied across filesystems). So a cache holds published content alone.
 pub const DRIVER: &str = r#"
-import gzip, hashlib, os, shutil, sys
+import gzip, hashlib, os, shutil, sys, time
 import xml.etree.ElementTree as ET
 tree, rpm_cache, src_cache = (os.path.abspath(a) for a in sys.argv[1:4])
 sys.argv = ["build.py"] + sys.argv[4:]
@@ -101,26 +101,43 @@ stage_rpms = os.path.join(tree, "stage", "RPMS") + os.sep
 # does not hold; the index answers those without a request each, and gives
 # the sha256 a fetched RPM must have
 indexes = {}
+# the HTTP answers that say `base` is no repository; any other failure is
+# retried, and one that persists stops the build (a repository that could
+# not be read is not a repository without the file: remembering it as such
+# would build hundreds of published packages from source)
+NOT_A_REPOSITORY = (403, 404, 410)
+def http_status(e):
+    r = getattr(e, "response", None)
+    return getattr(r, "status_code", None)
 def index(base):
     """The repository's index (href -> sha256), or None when `base` is not
-    a repository (no index there); remembered either way."""
+    a repository (its server answers 403/404/410 for the index); remembered
+    either way."""
     if base not in indexes:
         ns = {"r": "http://linux.duke.edu/metadata/repo", "c": "http://linux.duke.edu/metadata/common"}
         tmp = os.path.join(rpm_cache, ".index")
         os.makedirs(tmp, exist_ok=True)
-        try:
-            repomd = orig(base + "/repodata/repomd.xml", os.path.join(tmp, "repomd.xml"))
-            href = next(d.find("r:location", ns).get("href") for d in ET.parse(repomd).getroot().findall("r:data", ns) if d.get("type") == "primary")
-            primary = orig(base + "/" + href, os.path.join(tmp, "primary.xml.gz"))
-            with gzip.open(primary) as f:
-                root = ET.parse(f).getroot()
-        except Exception:
-            indexes[base] = None
-            return None
-        finally:
-            for x in ("repomd.xml", "primary.xml.gz"):
-                if os.path.exists(os.path.join(tmp, x)):
-                    os.remove(os.path.join(tmp, x))
+        root = None
+        for attempt in range(1, 4):
+            try:
+                repomd = orig(base + "/repodata/repomd.xml", os.path.join(tmp, "repomd.xml"))
+                href = next(d.find("r:location", ns).get("href") for d in ET.parse(repomd).getroot().findall("r:data", ns) if d.get("type") == "primary")
+                primary = orig(base + "/" + href, os.path.join(tmp, "primary.xml.gz"))
+                with gzip.open(primary) as f:
+                    root = ET.parse(f).getroot()
+                break
+            except Exception as e:
+                if http_status(e) in NOT_A_REPOSITORY:
+                    indexes[base] = None
+                    return None
+                if attempt == 3:
+                    raise SystemExit("sharukhan-cache: the index of %s cannot be read (%s)" % (base, e))
+                print("sharukhan-cache: index of %s, attempt %d: %s; retrying" % (base, attempt, e))
+                time.sleep(5 * attempt)
+            finally:
+                for x in ("repomd.xml", "primary.xml.gz"):
+                    if os.path.exists(os.path.join(tmp, x)):
+                        os.remove(os.path.join(tmp, x))
         idx = {}
         for pkg in root.findall("c:package", ns):
             ck = pkg.find("c:checksum", ns)
@@ -777,6 +794,13 @@ pub fn poi_mismatch(poi: &str, installer: &str) -> Option<String> {
     }
 }
 
+/// The installer RPM on the media (`photon-os-installer-2.7-1.ph4.x86_64.rpm`)
+/// is exactly `expected` (`photon-os-installer-<v>-<r>`, no dist tag): the
+/// file name continues with the dist tag's dot, so release 10 is not 1.
+pub fn installer_matches(on_media: &str, expected: &str) -> bool {
+    on_media.strip_prefix(expected).is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// The media carry each changed spec's packages at the spec's own
 /// version-release, wherever the image carries them at all.
 pub fn media_mismatches(on_iso: &[crate::isocontent::IsoRpm], want: &[(String, String)]) -> (Vec<String>, Vec<String>) {
@@ -821,7 +845,7 @@ pub fn gate(iso: &Path) -> Result<crate::media::Gate, String> {
     let expected = recorded_installer(dir)
         .ok_or_else(|| format!("{}: no recorded installer; the ISO was not built by this path", dir.join(INPUTS_FILE).display()))?;
     let actual = crate::media::installer_on_media(iso)?;
-    Ok(crate::media::Gate { ok: actual.starts_with(&expected), expected, actual })
+    Ok(crate::media::Gate { ok: installer_matches(&actual, &expected), expected, actual })
 }
 
 /// Run build.py of the tree in the builder under [`DRIVER`], its output
@@ -1005,7 +1029,7 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
         log(&format!("  not on this image (by its package list): {}", absent.join(", ")));
     }
     let shipped = crate::media::installer_on_media(&iso)?;
-    if !shipped.starts_with(&installer) {
+    if !installer_matches(&shipped, &installer) {
         return Err(format!("the ISO carries {shipped}, the tree's spec builds {installer}"));
     }
     log(&format!("  media: {} PR package(s) at the PRs' version-release, installer {shipped}", want.len() - absent.len()));
@@ -1095,11 +1119,23 @@ mod tests {
 import hashlib, os, shutil, sys, types
 calls = []
 served = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "served")
+class HTTPError(Exception):
+    # as requests' raise_for_status: the answer rides on the exception
+    def __init__(self, code):
+        Exception.__init__(self, "HTTP %d" % code)
+        self.response = types.SimpleNamespace(status_code=code)
+# the repository's index fails once (a dropped connection), then answers
+flaky = {"https://repo/RPMS/repodata/repomd.xml": 1}
 def downloadFile(url, dst):
     calls.append(url)
+    if flaky.get(url, 0) > 0:
+        flaky[url] -= 1
+        raise ConnectionError("connection reset by peer")
     p = os.path.join(served, url[len("https://repo/"):])
     if url.startswith("https://repo/") and os.path.isfile(p):
         shutil.copy(p, dst)
+    elif "/repodata/" in url:
+        raise HTTPError(404)
     else:
         open(dst, "w").write(url)
     return dst
@@ -1160,7 +1196,8 @@ def main():
         assert_eq!(fs::read_to_string(sc.join("sha512").join(sha("other-release-bytes")).join("a-1.tar.gz")).unwrap(), "other-release-bytes", "another checksum's file of the same name is left alone");
         assert_eq!(fs::read_to_string(sc.join("sha512").join(sha("https://src/a-1.tar.gz")).join("a-1.tar.gz")).unwrap(), "https://src/a-1.tar.gz");
         assert_eq!(fs::read_to_string(tree.join("stage/SOURCES/good-1.tar.gz")).unwrap(), "https://src/good-1.tar.gz");
-        assert!(calls.contains("https://repo/RPMS/repodata/repomd.xml"), "the index is read: {calls}");
+        assert_eq!(calls.matches("https://repo/RPMS/repodata/repomd.xml").count(), 2, "a failed index read is retried, not taken for no repository: {calls}");
+        assert_eq!(calls.matches("https://repo/RPMS/x86_64/repodata/repomd.xml").count(), 1, "a 404 is no repository, remembered: {calls}");
         assert!(!calls.contains("https://repo/RPMS/x86_64/absent") && calls.contains("refused RPMS/x86_64/absent-1-1"), "an RPM the index lacks is refused without a request: {calls}");
         assert_eq!(fs::read_to_string(rc.join("x86_64/new-1-1.ph4.x86_64.rpm")).unwrap(), "new-rpm");
         assert!(!rc.join(".index/repomd.xml").exists());
@@ -1447,6 +1484,9 @@ def main():
 
     #[test]
     fn a_request_for_another_installer_than_the_trees_is_refused() {
+        assert!(installer_matches("photon-os-installer-2.7-4.ph4.x86_64.rpm", "photon-os-installer-2.7-4"));
+        assert!(!installer_matches("photon-os-installer-2.7-40.ph4.x86_64.rpm", "photon-os-installer-2.7-4"), "release 40 is not 4");
+        assert!(!installer_matches("photon-os-installer-2.7-4", "photon-os-installer-2.7-4"), "no file name");
         assert_eq!(poi_mismatch("2.7", "photon-os-installer-2.7-4"), None);
         let e = poi_mismatch("2.8", "photon-os-installer-2.7-4").unwrap();
         assert!(e.contains("poi=2.8") && e.contains("2.7"), "{e}");
