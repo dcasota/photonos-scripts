@@ -1653,12 +1653,18 @@ fn cmd_findings(cfg: &config::Config, severity: Option<&str>) -> Result<(), Stri
 fn cmd_report(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
     let all = matrix::rows(cfg)?;
     let sel = matrix::select(&all, only)?;
-    // the exclusions `run` applies; a problem with one is a warning here,
-    // never a reason to withhold the table
-    let exclusions = exclusion::load_for_report(cfg, &all, &sel, &mut |m| eprintln!("{m}"));
-    let out = report::render(&sel, &|id| report::read(&cfg.results_dir, id), &|p| {
-        exclusion::in_force(&exclusions, &p.iso_key()).map(|d| d.label())
-    });
+    // the exclusions `run` applies; a problem with one (other than a file
+    // that does not parse) is a warning, listed under the table
+    let (exclusions, warnings) = exclusion::load_for_report(cfg, &all, &sel)?;
+    for w in &warnings {
+        eprintln!("sharukhan: {w}");
+    }
+    let out = report::render(
+        &sel,
+        &|id| report::read(&cfg.results_dir, id),
+        &|p| exclusion::in_force(&exclusions, &p.iso_key()).map(|d| d.label()),
+        &warnings,
+    );
     print!("{out}");
 
     // Timestamped, so a report never overwrites the one it should be compared

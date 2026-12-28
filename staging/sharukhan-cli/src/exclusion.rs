@@ -155,13 +155,13 @@ pub fn for_run(r: Resolved, label: &str, say: &mut dyn FnMut(&str)) -> Result<Ve
 }
 
 /// What `report` makes of them: every problem is a warning, never a stop.
-pub fn for_report(r: Resolved, label: &str, warn: &mut dyn FnMut(&str)) -> Vec<Decision> {
-    for p in &r.problems {
-        warn(&format!("warning: {label}: [excluded groups]: {p}; the line is ignored in this report"));
-    }
+/// The warnings are returned to be listed in the report itself.
+pub fn for_report(r: Resolved, label: &str) -> (Vec<Decision>, Vec<String>) {
+    let mut warnings: Vec<String> =
+        r.problems.iter().map(|p| format!("warning: {label}: [excluded groups]: {p}; the line is ignored in this report")).collect();
     for d in &r.decisions {
         if let State::Undecided(why) = &d.state {
-            warn(&format!(
+            warnings.push(format!(
                 "warning: {label}: line {}: until={} of excluded group {} cannot be decided ({why}); shown as in force",
                 d.excl.line,
                 until_text(&d.excl),
@@ -169,7 +169,7 @@ pub fn for_report(r: Resolved, label: &str, warn: &mut dyn FnMut(&str)) -> Vec<D
             ));
         }
     }
-    r.decisions
+    (r.decisions, warnings)
 }
 
 /// The exclusion that excludes group `key`, if any.
@@ -193,9 +193,23 @@ pub fn row_kernel_nevr(cfg: &Config, p: &Permutation) -> Result<String, String> 
     }
 }
 
+/// The configuration checks of `run`, before any selection: the variants
+/// file parses, and no exclusion names an unknown group or a future date.
+pub fn check_config(cfg: &Config, all: &[Permutation]) -> Result<(), String> {
+    let vs = crate::variants::load_file(&cfg.variants_file)?;
+    let today: String = crate::job::now().chars().take(10).collect();
+    let r = resolve(&vs.excluded_groups, all, &today, &|_| false, &mut |_| Err("not decided".into()));
+    if r.problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: [excluded groups]: {}", cfg.variants_file.label(), r.problems.join("; ")))
+    }
+}
+
 /// The exclusions of `cfg`'s variants file for `run`: checked against `all`
 /// (the whole matrix: an exclusion of a group outside `--only` is not
-/// stale), with `until` decided for the groups of `selected` only.
+/// stale), with `until` decided for the groups of `selected` only - the
+/// rows the run would drive, after the host's own refusals.
 pub fn load_for_run(cfg: &Config, all: &[Permutation], selected: &[Permutation], say: &mut dyn FnMut(&str)) -> Result<Vec<Decision>, String> {
     let vs = crate::variants::load_file(&cfg.variants_file)?;
     let today: String = crate::job::now().chars().take(10).collect();
@@ -204,20 +218,15 @@ pub fn load_for_run(cfg: &Config, all: &[Permutation], selected: &[Permutation],
     for_run(r, &cfg.variants_file.label(), say)
 }
 
-/// The exclusions for `report`: as for `run`, but nothing stops it - a
-/// variants file that does not parse leaves no exclusion, with a warning.
-pub fn load_for_report(cfg: &Config, all: &[Permutation], selected: &[Permutation], warn: &mut dyn FnMut(&str)) -> Vec<Decision> {
-    let vs = match crate::variants::load_file(&cfg.variants_file) {
-        Ok(v) => v,
-        Err(e) => {
-            warn(&format!("warning: {e}; this report applies no group exclusion"));
-            return Vec::new();
-        }
-    };
+/// The exclusions for `report`, with its warnings. A variants file that
+/// does not parse stops it, as every command that reads the file; any other
+/// problem is a warning.
+pub fn load_for_report(cfg: &Config, all: &[Permutation], selected: &[Permutation]) -> Result<(Vec<Decision>, Vec<String>), String> {
+    let vs = crate::variants::load_file(&cfg.variants_file)?;
     let today: String = crate::job::now().chars().take(10).collect();
     let keys: Vec<String> = selected.iter().map(Permutation::iso_key).collect();
     let r = resolve(&vs.excluded_groups, all, &today, &|k| keys.iter().any(|x| x == k), &mut |p| row_kernel_nevr(cfg, p));
-    for_report(r, &cfg.variants_file.label(), warn)
+    Ok(for_report(r, &cfg.variants_file.label()))
 }
 
 #[cfg(test)]
@@ -330,8 +339,7 @@ mod tests {
             &all,
             &mut |_| Err("no tree".into()),
         );
-        let mut warned = Vec::new();
-        let d = for_report(r, "v", &mut |m| warned.push(m.to_string()));
+        let (d, warned) = for_report(r, "v");
         let x = in_force(&d, K).expect("in force");
         assert!(x.label().starts_with("excluded by decision (2026-12-27): FIPS checks [until=kernel:6.1.196-3.ph5 undecidable"), "{}", x.label());
         assert!(warned.iter().any(|w| w.contains("sr89") && w.contains("ignored")), "{warned:?}");
