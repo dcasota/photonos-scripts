@@ -11,9 +11,15 @@
 //! - an excluded group is not built and its rows are not run;
 //! - the run counts them as neither passed nor failed, and names them, with
 //!   the date and reason, wherever a refused group is named;
-//! - an exclusion that names no group of the matrix, is malformed or has a
-//!   decision date in the future stops `run` and `report` before anything
-//!   starts: a stale exclusion must not hide something silently;
+//! - a malformed line, a missing reason or date, a decision date in the
+//!   future or a key no group of the matrix has is a configuration error:
+//!   it stops every `run` before anything starts, so a stale exclusion
+//!   cannot hide something silently;
+//! - `until` is decided only for groups among the selected rows, since it
+//!   needs the group's tree and patch; a run whose selection has an
+//!   undecidable one stops, any other run carries on;
+//! - `report` never stops on an exclusion: it warns, shows an undecidable
+//!   exclusion as in force with a flag, and renders the table;
 //! - an exclusion whose `until` condition no longer holds has ended, and the
 //!   group is built and run again, with a notice;
 //! - an excluded group whose ISO is cached and current stays excluded, with
@@ -23,12 +29,17 @@ use crate::config::Config;
 use crate::matrix::Permutation;
 use crate::variants::{GroupExclusion, Until};
 
-/// Whether a group exclusion applies to this run.
+/// Whether a group exclusion applies.
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
     InForce,
     /// Its `until` condition no longer holds: the group runs again.
     Expired(String),
+    /// Its `until` could not be decided (why); a run that selects the group
+    /// stops, a report shows it in force with a flag.
+    Undecided(String),
+    /// The group is outside the selection, so its `until` was not decided.
+    Unchecked,
 }
 
 #[derive(Debug, Clone)]
@@ -37,24 +48,52 @@ pub struct Decision {
     pub state: State,
 }
 
-/// Check every exclusion against the matrix and decide its `until`.
+impl Decision {
+    /// Excluded: in force, or not decided either way (never silently lifted).
+    pub fn excludes(&self) -> bool {
+        !matches!(self.state, State::Expired(_))
+    }
+
+    /// How the excluded group reads: the decision, flagged when its `until`
+    /// is undecided.
+    pub fn label(&self) -> String {
+        match &self.state {
+            State::Undecided(why) => format!("{} [until={} undecidable, treated as in force: {why}]", self.excl.describe(), until_text(&self.excl)),
+            _ => self.excl.describe(),
+        }
+    }
+}
+
+fn until_text(e: &GroupExclusion) -> String {
+    e.until.as_ref().map(|u| u.to_string()).unwrap_or_default()
+}
+
+/// The exclusions with their states, and the configuration errors among
+/// them (one message each, every one collected).
+#[derive(Debug, Default)]
+pub struct Resolved {
+    pub decisions: Vec<Decision>,
+    pub problems: Vec<String>,
+}
+
+/// Check every exclusion against the matrix, and decide the `until` of
+/// those whose group `evaluate` names (the selection).
 ///
 /// `kernel_of` answers the kernel NEVR a row's ISO builds to (`until=kernel:`).
-/// Every problem is collected, so one run names them all.
 pub fn resolve(
     list: &[GroupExclusion],
     rows: &[Permutation],
     today: &str,
+    evaluate: &dyn Fn(&str) -> bool,
     kernel_of: &mut dyn FnMut(&Permutation) -> Result<String, String>,
-) -> Result<Vec<Decision>, String> {
+) -> Resolved {
     let mut keys: Vec<String> = rows.iter().map(Permutation::iso_key).collect();
     keys.sort();
     keys.dedup();
-    let mut problems = Vec::new();
-    let mut out = Vec::new();
+    let mut out = Resolved::default();
     for e in list {
         let Some(row) = rows.iter().find(|p| p.iso_key() == e.key) else {
-            problems.push(format!(
+            out.problems.push(format!(
                 "line {}: excluded group {} is no ISO group of the matrix (its groups: {}); correct or remove the line",
                 e.line,
                 e.key,
@@ -63,35 +102,79 @@ pub fn resolve(
             continue;
         };
         if today.len() == 10 && e.decided.as_str() > today {
-            problems.push(format!("line {}: excluded group {} was decided={}, after today ({today})", e.line, e.key, e.decided));
+            out.problems.push(format!("line {}: excluded group {} was decided={}, after today ({today})", e.line, e.key, e.decided));
             continue;
         }
         let state = match &e.until {
             None => State::InForce,
+            Some(_) if !evaluate(&e.key) => State::Unchecked,
             Some(Until::Kernel(want)) => match kernel_of(row) {
                 Ok(k) if k == *want => State::InForce,
                 Ok(k) => State::Expired(format!("its kernel builds to {k} now, not {want} (until=kernel:{want})")),
-                Err(why) => {
-                    problems.push(format!(
-                        "line {}: excluded group {}: until=kernel:{want} cannot be decided: {why}",
-                        e.line, e.key
-                    ));
-                    continue;
-                }
+                Err(why) => State::Undecided(why),
             },
         };
-        out.push(Decision { excl: e.clone(), state });
+        out.decisions.push(Decision { excl: e.clone(), state });
     }
-    if problems.is_empty() {
-        Ok(out)
-    } else {
-        Err(format!("[excluded groups]: {}", problems.join("; ")))
-    }
+    out
 }
 
-/// The exclusion in force for group `key`, if any.
-pub fn in_force<'a>(decisions: &'a [Decision], key: &str) -> Option<&'a GroupExclusion> {
-    decisions.iter().find(|d| d.excl.key == key && d.state == State::InForce).map(|d| &d.excl)
+/// What `run` makes of the exclusions: a configuration error, or an
+/// undecidable `until` of a selected group, stops it; the rest is printed.
+pub fn for_run(r: Resolved, label: &str, say: &mut dyn FnMut(&str)) -> Result<Vec<Decision>, String> {
+    let mut problems = r.problems;
+    for d in &r.decisions {
+        if let State::Undecided(why) = &d.state {
+            problems.push(format!(
+                "line {}: excluded group {} is selected and its until={} cannot be decided: {why}",
+                d.excl.line,
+                d.excl.key,
+                until_text(&d.excl)
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        return Err(format!("{label}: [excluded groups]: {}", problems.join("; ")));
+    }
+    for x in &r.decisions {
+        match &x.state {
+            State::InForce => say(&format!("  excluded {:<24} {}", x.excl.key, x.excl.describe())),
+            State::Expired(why) => say(&format!(
+                "  notice   {:<24} exclusion of line {} has ended: {why}; the group is built and run again - remove the line",
+                x.excl.key, x.excl.line
+            )),
+            State::Unchecked => say(&format!(
+                "  notice   {:<24} not selected: its until={} was not decided",
+                x.excl.key,
+                until_text(&x.excl)
+            )),
+            State::Undecided(_) => {}
+        }
+    }
+    Ok(r.decisions)
+}
+
+/// What `report` makes of them: every problem is a warning, never a stop.
+pub fn for_report(r: Resolved, label: &str, warn: &mut dyn FnMut(&str)) -> Vec<Decision> {
+    for p in &r.problems {
+        warn(&format!("warning: {label}: [excluded groups]: {p}; the line is ignored in this report"));
+    }
+    for d in &r.decisions {
+        if let State::Undecided(why) = &d.state {
+            warn(&format!(
+                "warning: {label}: line {}: until={} of excluded group {} cannot be decided ({why}); shown as in force",
+                d.excl.line,
+                until_text(&d.excl),
+                d.excl.key
+            ));
+        }
+    }
+    r.decisions
+}
+
+/// The exclusion that excludes group `key`, if any.
+pub fn in_force<'a>(decisions: &'a [Decision], key: &str) -> Option<&'a Decision> {
+    decisions.iter().find(|d| d.excl.key == key && d.excludes())
 }
 
 /// The kernel NEVR the ISO of row `p` builds to: a kernel profile's own, or
@@ -110,24 +193,31 @@ pub fn row_kernel_nevr(cfg: &Config, p: &Permutation) -> Result<String, String> 
     }
 }
 
-/// The exclusions of `cfg`'s variants file, checked against `rows` (the whole
-/// matrix, not a selection: an exclusion of a group outside `--only` is not
-/// stale), with each one's state printed.
-pub fn load(cfg: &Config, rows: &[Permutation], say: &mut dyn FnMut(&str)) -> Result<Vec<Decision>, String> {
+/// The exclusions of `cfg`'s variants file for `run`: checked against `all`
+/// (the whole matrix: an exclusion of a group outside `--only` is not
+/// stale), with `until` decided for the groups of `selected` only.
+pub fn load_for_run(cfg: &Config, all: &[Permutation], selected: &[Permutation], say: &mut dyn FnMut(&str)) -> Result<Vec<Decision>, String> {
     let vs = crate::variants::load_file(&cfg.variants_file)?;
     let today: String = crate::job::now().chars().take(10).collect();
-    let d = resolve(&vs.excluded_groups, rows, &today, &mut |p| row_kernel_nevr(cfg, p))
-        .map_err(|e| format!("{}: {e}", cfg.variants_file.label()))?;
-    for x in &d {
-        match &x.state {
-            State::InForce => say(&format!("  excluded {:<24} {}", x.excl.key, x.excl.describe())),
-            State::Expired(why) => say(&format!(
-                "  notice   {:<24} exclusion of line {} has ended: {why}; the group is built and run again - remove the line",
-                x.excl.key, x.excl.line
-            )),
+    let keys: Vec<String> = selected.iter().map(Permutation::iso_key).collect();
+    let r = resolve(&vs.excluded_groups, all, &today, &|k| keys.iter().any(|x| x == k), &mut |p| row_kernel_nevr(cfg, p));
+    for_run(r, &cfg.variants_file.label(), say)
+}
+
+/// The exclusions for `report`: as for `run`, but nothing stops it - a
+/// variants file that does not parse leaves no exclusion, with a warning.
+pub fn load_for_report(cfg: &Config, all: &[Permutation], selected: &[Permutation], warn: &mut dyn FnMut(&str)) -> Vec<Decision> {
+    let vs = match crate::variants::load_file(&cfg.variants_file) {
+        Ok(v) => v,
+        Err(e) => {
+            warn(&format!("warning: {e}; this report applies no group exclusion"));
+            return Vec::new();
         }
-    }
-    Ok(d)
+    };
+    let today: String = crate::job::now().chars().take(10).collect();
+    let keys: Vec<String> = selected.iter().map(Permutation::iso_key).collect();
+    let r = resolve(&vs.excluded_groups, all, &today, &|k| keys.iter().any(|x| x == k), &mut |p| row_kernel_nevr(cfg, p));
+    for_report(r, &cfg.variants_file.label(), warn)
 }
 
 #[cfg(test)]
@@ -152,62 +242,106 @@ mod tests {
         }
     }
 
+    const K: &str = "minimal/2.8/equivalent/sr90";
+    fn all(_: &str) -> bool {
+        true
+    }
+
     #[test]
     fn an_exclusion_of_a_real_group_is_in_force() {
         let r = rows();
-        let key = r[0].iso_key();
-        assert_eq!(key, "minimal/2.8/equivalent/sr90");
-        let d = resolve(&[excl(&key, None)], &r, "2026-12-28", &mut |_| panic!("no until: no kernel asked")).unwrap();
+        assert_eq!(r[0].iso_key(), K);
+        let d = for_run(resolve(&[excl(K, None)], &r, "2026-12-28", &all, &mut |_| panic!("no until: no kernel asked")), "v", &mut |_| {}).unwrap();
         assert_eq!(d[0].state, State::InForce);
-        assert_eq!(in_force(&d, &key).unwrap().describe(), "excluded by decision (2026-12-27): FIPS checks");
+        assert_eq!(in_force(&d, K).unwrap().label(), "excluded by decision (2026-12-27): FIPS checks");
         assert!(in_force(&d, "minimal/2.8/prebuilt/sr90").is_none());
     }
 
     /// A stale line must stop the run, not hide nothing quietly.
     #[test]
-    fn an_exclusion_of_no_group_is_an_error() {
-        let e = resolve(&[excl("minimal/2.8/equivalent/sr89", None)], &rows(), "2026-12-28", &mut |_| Ok(String::new())).unwrap_err();
-        assert!(e.contains("line 7") && e.contains("sr89") && e.contains("no ISO group") && e.contains("minimal/2.8/equivalent/sr90"), "{e}");
+    fn an_exclusion_of_no_group_stops_every_run() {
+        let r = resolve(&[excl("minimal/2.8/equivalent/sr89", None)], &rows(), "2026-12-28", &|_| false, &mut |_| Ok(String::new()));
+        let e = for_run(r, "v", &mut |_| {}).unwrap_err();
+        assert!(e.contains("line 7") && e.contains("sr89") && e.contains("no ISO group") && e.contains(K), "{e}");
     }
 
     #[test]
-    fn a_decision_in_the_future_is_an_error() {
-        let e = resolve(&[excl("minimal/2.8/equivalent/sr90", None)], &rows(), "2026-12-26", &mut |_| Ok(String::new())).unwrap_err();
-        assert!(e.contains("after today"), "{e}");
+    fn a_decision_in_the_future_stops_every_run() {
+        let r = resolve(&[excl(K, None)], &rows(), "2026-12-26", &|_| false, &mut |_| Ok(String::new()));
+        assert!(for_run(r, "v", &mut |_| {}).unwrap_err().contains("after today"));
     }
 
     #[test]
     fn until_kernel_holds_while_the_kernel_stays_and_ends_when_it_moves() {
         let r = rows();
-        let k = "minimal/2.8/equivalent/sr90";
         let mut asked = Vec::new();
-        let d = resolve(&[excl(k, Some("6.1.196-3.ph5"))], &r, "2026-12-28", &mut |p| {
+        let d = resolve(&[excl(K, Some("6.1.196-3.ph5"))], &r, "2026-12-28", &all, &mut |p| {
             asked.push(p.id.clone());
             Ok("6.1.196-3.ph5".into())
-        })
-        .unwrap();
-        assert_eq!(d[0].state, State::InForce);
+        });
+        assert_eq!(d.decisions[0].state, State::InForce);
         assert_eq!(asked, vec!["m01"], "the kernel of the group's own row");
-        let d = resolve(&[excl(k, Some("6.1.196-3.ph5"))], &r, "2026-12-28", &mut |_| Ok("6.1.197-1.ph5".into())).unwrap();
+        let d = for_run(resolve(&[excl(K, Some("6.1.196-3.ph5"))], &r, "2026-12-28", &all, &mut |_| Ok("6.1.197-1.ph5".into())), "v", &mut |_| {}).unwrap();
         match &d[0].state {
             State::Expired(why) => assert!(why.contains("6.1.197-1.ph5") && why.contains("until=kernel:6.1.196-3.ph5"), "{why}"),
             s => panic!("{s:?}"),
         }
-        assert!(in_force(&d, k).is_none(), "an ended exclusion excludes nothing");
-        // undecidable is an error, never a guess either way
-        let e = resolve(&[excl(k, Some("6.1.196-3.ph5"))], &r, "2026-12-28", &mut |_| Err("no tree".into())).unwrap_err();
-        assert!(e.contains("cannot be decided: no tree"), "{e}");
+        assert!(in_force(&d, K).is_none(), "an ended exclusion excludes nothing");
+    }
+
+    /// A selected group whose until cannot be decided stops the run: never a
+    /// guess either way.
+    #[test]
+    fn an_undecidable_until_of_a_selected_group_stops_the_run() {
+        let r = resolve(&[excl(K, Some("6.1.196-3.ph5"))], &rows(), "2026-12-28", &all, &mut |_| Err("no tree".into()));
+        let e = for_run(r, "v", &mut |_| {}).unwrap_err();
+        assert!(e.contains("is selected") && e.contains("cannot be decided: no tree"), "{e}");
+    }
+
+    /// `run --only k16`: the sr90 group is not selected, so its until is not
+    /// decided at all - even where it could not be - and the run goes on.
+    #[test]
+    fn a_run_that_does_not_select_the_group_never_decides_its_until() {
+        let mut asked = 0;
+        let selected = |k: &str| k == "full/latest/prebuilt";
+        let r = resolve(&[excl(K, Some("6.1.196-3.ph5"))], &rows(), "2026-12-28", &selected, &mut |_| {
+            asked += 1;
+            Err("no tree".into())
+        });
+        let mut said = Vec::new();
+        let d = for_run(r, "v", &mut |m| said.push(m.to_string())).unwrap();
+        assert_eq!(asked, 0, "no tree or patch is read for it");
+        assert_eq!(d[0].state, State::Unchecked);
+        assert!(in_force(&d, K).is_some(), "still excluded, never silently lifted");
+        assert!(said.iter().any(|m| m.contains("not selected") && m.contains("until=kernel:6.1.196-3.ph5")), "{said:?}");
+        // a configuration error still stops that run
+        let r = resolve(&[excl("full/9.9/prebuilt", None)], &rows(), "2026-12-28", &selected, &mut |_| Ok(String::new()));
+        assert!(for_run(r, "v", &mut |_| {}).is_err());
+    }
+
+    /// `report` warns and goes on: an undecidable until reads as in force,
+    /// flagged; a stale line is ignored with a warning.
+    #[test]
+    fn a_report_warns_and_never_stops() {
+        let r = resolve(
+            &[excl(K, Some("6.1.196-3.ph5")), excl("minimal/2.8/equivalent/sr89", None)],
+            &rows(),
+            "2026-12-28",
+            &all,
+            &mut |_| Err("no tree".into()),
+        );
+        let mut warned = Vec::new();
+        let d = for_report(r, "v", &mut |m| warned.push(m.to_string()));
+        let x = in_force(&d, K).expect("in force");
+        assert!(x.label().starts_with("excluded by decision (2026-12-27): FIPS checks [until=kernel:6.1.196-3.ph5 undecidable"), "{}", x.label());
+        assert!(warned.iter().any(|w| w.contains("sr89") && w.contains("ignored")), "{warned:?}");
+        assert!(warned.iter().any(|w| w.contains("cannot be decided (no tree)")), "{warned:?}");
     }
 
     #[test]
     fn every_problem_is_named_at_once() {
-        let e = resolve(
-            &[excl("minimal/2.8/equivalent/sr89", None), excl("full/2.8/prebuilt", None)],
-            &rows(),
-            "2026-12-28",
-            &mut |_| Ok(String::new()),
-        )
-        .unwrap_err();
+        let r = resolve(&[excl("minimal/2.8/equivalent/sr89", None), excl("full/2.8/prebuilt", None)], &rows(), "2026-12-28", &all, &mut |_| Ok(String::new()));
+        let e = for_run(r, "v", &mut |_| {}).unwrap_err();
         assert!(e.contains("sr89") && e.contains("full/2.8/prebuilt"), "{e}");
     }
 }

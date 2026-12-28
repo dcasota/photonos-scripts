@@ -81,8 +81,9 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     }
     let all_rows = matrix::rows(cfg)?;
     let sel = matrix::select(&all_rows, o.only.as_deref())?;
-    // Before anything else: a malformed or stale exclusion stops the run here.
-    let exclusions = crate::exclusion::load(cfg, &all_rows, &mut |m| println!("{m}"))?;
+    // Before anything else: a malformed or stale exclusion stops the run
+    // here, and so does an undecidable `until` of a group it selects.
+    let exclusions = crate::exclusion::load_for_run(cfg, &all_rows, &sel, &mut |m| println!("{m}"))?;
 
     // --- what this host and this harness can actually drive ----------------
     let mut runnable: Vec<Permutation> = Vec::new();
@@ -569,8 +570,9 @@ fn prepare_media(
         // WOULD do (plan, as a dry run asks), so a group that has become
         // runnable is pointed out - and still left out: lifting a decision
         // is the owner's, not the cache's.
-        if let Some(x) = crate::exclusion::in_force(exclusions, &g.key) {
-            println!("  EXCLUDED {:<23} {}; {} row(s) not run", g.key, x.describe(), g.rows.len());
+        if let Some(d) = crate::exclusion::in_force(exclusions, &g.key) {
+            let x = &d.excl;
+            println!("  EXCLUDED {:<23} {}; {} row(s) not run", g.key, d.label(), g.rows.len());
             let req = build::IsoRequest::for_row(&g.rows[0], cfg);
             if let Ok(build::Plan::Cached(iso)) = build::plan(cfg, &req, false, o.allow_build) {
                 println!(

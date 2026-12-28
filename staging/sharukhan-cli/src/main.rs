@@ -1653,10 +1653,11 @@ fn cmd_findings(cfg: &config::Config, severity: Option<&str>) -> Result<(), Stri
 fn cmd_report(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
     let all = matrix::rows(cfg)?;
     let sel = matrix::select(&all, only)?;
-    // the same exclusions `run` applies, checked the same way
-    let exclusions = exclusion::load(cfg, &all, &mut |m| eprintln!("{m}"))?;
+    // the exclusions `run` applies; a problem with one is a warning here,
+    // never a reason to withhold the table
+    let exclusions = exclusion::load_for_report(cfg, &all, &sel, &mut |m| eprintln!("{m}"));
     let out = report::render(&sel, &|id| report::read(&cfg.results_dir, id), &|p| {
-        exclusion::in_force(&exclusions, &p.iso_key()).map(|x| x.describe())
+        exclusion::in_force(&exclusions, &p.iso_key()).map(|d| d.label())
     });
     print!("{out}");
 
