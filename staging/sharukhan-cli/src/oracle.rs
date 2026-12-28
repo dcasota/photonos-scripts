@@ -551,6 +551,10 @@ fn initrd_module_dirs(initrd: &Path) -> Result<(Vec<String>, usize), String> {
 
 // ---- B. install phase, from the serial log ------------------------------
 
+/// The check that marks a row inconclusive; its actual value is the cause
+/// (`interop`), which `report` shows.
+pub const INCONCLUSIVE_CHECK: &str = "install.inconclusive";
+
 /// `install_result` is what the install phase OBSERVED, not a re-derivation.
 /// Passing it in is the fix for a false k01 FAIL(2): the installed system is
 /// serial-silent unless the kickstart's grub edit takes, so `root=PARTUUID=`
@@ -619,12 +623,31 @@ pub fn install(serial_path: &Path, install_result: Option<&str>, c: &mut Checks)
     } else {
         "no"
     };
-    c.expect(
-        "install.booted_from_disk",
-        "yes",
-        booted,
-        "root=PARTUUID= in serial, or the guest answered as a booted machine",
-    );
+    if booted == "no" && install_result == Some(crate::install::TIMEOUT_INTEROP) {
+        // The wait ended because WSL interop to Windows stayed down: whether
+        // the guest booted is unknown, which is no FAIL of the install.
+        c.check(
+            "install.booted_from_disk",
+            Status::Info,
+            "yes",
+            "unknown",
+            "not observed: WSL interop to Windows was down when the boot wait ended",
+        );
+        c.check(
+            INCONCLUSIVE_CHECK,
+            Status::Info,
+            "",
+            "interop",
+            "the row is inconclusive, neither passed nor failed (install timeout-interop)",
+        );
+    } else {
+        c.expect(
+            "install.booted_from_disk",
+            "yes",
+            booted,
+            "root=PARTUUID= in serial, or the guest answered as a booted machine",
+        );
+    }
 
     let ansfail = serial::count(&text, "AssertionError");
     c.expect(
@@ -1653,6 +1676,15 @@ mod tests {
         let mut c = checks(&d);
         install(&serial, None, &mut c);
         assert_eq!(status_of(&c, "install.booted_from_disk"), "fail");
+
+        // interop down when the wait ended: unknown, not FAIL, and marked
+        let mut c = checks(&d);
+        install(&serial, Some("timeout-interop"), &mut c);
+        assert_eq!(status_of(&c, "install.booted_from_disk"), "info");
+        assert_eq!(status_of(&c, INCONCLUSIVE_CHECK), "info");
+        let mut c = checks(&d);
+        install(&serial, Some("timeout"), &mut c);
+        assert_eq!(status_of(&c, "install.booted_from_disk"), "fail", "a plain timeout still fails");
 
         // The serial marker alone is sufficient too - either proof will do.
         std::fs::write(&serial, "linux root=PARTUUID=abc console=ttyS0\n").unwrap();

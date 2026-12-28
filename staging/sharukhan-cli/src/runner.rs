@@ -82,31 +82,19 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     let all_rows = matrix::rows(cfg)?;
     let sel = matrix::select(&all_rows, o.only.as_deref())?;
     // Before anything else: a malformed or stale exclusion stops the run
-    // here, and so does an undecidable `until` of a group it selects.
-    let exclusions = crate::exclusion::load_for_run(cfg, &all_rows, &sel, &mut |m| println!("{m}"))?;
+    // here, checked against the whole matrix.
+    crate::exclusion::check_config(cfg, &all_rows)?;
 
     // --- what this host and this harness can actually drive ----------------
-    let mut runnable: Vec<Permutation> = Vec::new();
     println!("selection: {} row(s)", sel.len());
-    for p in &sel {
-        if let Some(why) = p.unrunnable_reason() {
-            // The REASON, not just the refusal: a row absent from a run is
-            // only recoverable a year later if the run said why.
-            println!("  refused {:<5} {why}", p.id);
-        } else if p.needs_operator() {
-            println!(
-                "  refused {:<5} mode=ui needs a human at the console: \
-                 `sharukhan card --id {}`, then `install --id {} --mode interactive`, \
-                 then `verify --id {}`",
-                p.id, p.id, p.id, p.id
-            );
-        } else {
-            runnable.push(p.clone());
-        }
-    }
+    let runnable = host_runnable(&sel, &mut |m| println!("{m}"));
     if runnable.is_empty() {
         return Err("nothing in the selection can be run autonomously on this host".into());
     }
+    // `until` is decided for the groups of rows that would run, and an
+    // undecidable one among them stops the run; a row this host refuses
+    // anyway reads no tree for it.
+    let exclusions = crate::exclusion::load_for_run(cfg, &all_rows, &runnable, &mut |m| println!("{m}"))?;
     println!("  {} row(s) can run autonomously", runnable.len());
 
     // --- serialisation -----------------------------------------------------
@@ -277,6 +265,7 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     let mut attempted = 0usize;
     let mut halted: Option<String> = None;
     let mut failed: Vec<String> = Vec::new();
+    let mut inconclusive: Vec<String> = Vec::new();
     let refused: Vec<String> = groups.iter().filter_map(|g| g.refused.as_ref().map(|w| format!("{} ({w})", g.key))).collect();
     let excluded: Vec<String> = excluded_groups(&groups).into_iter().map(|(k, rows, why)| format!("{k} [{rows}] ({why})")).collect();
     'outer: for g in &groups {
@@ -306,11 +295,14 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
             say(&mut logf, &format!("--- {} ---", p.id));
             println!("  running {} ({})", p.id, g.key);
             let line = match run_row(cfg, p, &g.iso, o.keep, o.lifecycle.as_ref(), &mut logf) {
-                Ok((v, passed)) => {
-                    if !passed {
-                        failed.push(format!("{} ({v})", p.id));
-                    }
+                Ok((v, RowVerdict::Passed)) => format!("{}: {v}", p.id),
+                Ok((v, RowVerdict::Failed)) => {
+                    failed.push(format!("{} ({v})", p.id));
                     format!("{}: {v}", p.id)
+                }
+                Ok((v, RowVerdict::Inconclusive(why))) => {
+                    inconclusive.push(format!("{} inconclusive: {why}", p.id));
+                    format!("{}: inconclusive ({why}), neither passed nor failed: {v}", p.id)
                 }
                 Err(e) => {
                     failed.push(format!("{} ({e})", p.id));
@@ -322,7 +314,7 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
         }
     }
 
-    let outcome = run_outcome(&failed, &refused, &excluded, halted.as_deref());
+    let outcome = run_outcome(&failed, &inconclusive, &refused, &excluded, halted.as_deref());
     let state = if outcome.is_err() { job::FAILED } else { job::DONE };
     say(
         &mut logf,
@@ -374,6 +366,29 @@ fn excluded_groups(groups: &[Group]) -> Vec<(String, String, String)> {
             Some((g.key.clone(), ids.join(","), x.describe()))
         })
         .collect()
+}
+
+/// The rows of `sel` this host and harness can drive on their own; every
+/// other one is named with the reason.
+fn host_runnable(sel: &[Permutation], say: &mut dyn FnMut(&str)) -> Vec<Permutation> {
+    let mut runnable = Vec::new();
+    for p in sel {
+        if let Some(why) = p.unrunnable_reason() {
+            // The REASON, not just the refusal: a row absent from a run is
+            // only recoverable a year later if the run said why.
+            say(&format!("  refused {:<5} {why}", p.id));
+        } else if p.needs_operator() {
+            say(&format!(
+                "  refused {:<5} mode=ui needs a human at the console: \
+                 `sharukhan card --id {}`, then `install --id {} --mode interactive`, \
+                 then `verify --id {}`",
+                p.id, p.id, p.id, p.id
+            ));
+        } else {
+            runnable.push(p.clone());
+        }
+    }
+    runnable
 }
 
 /// Group rows by the ISO that serves them, keeping matrix order so the cheap
@@ -445,7 +460,7 @@ fn run_row(
     keep: bool,
     lifecycle: Option<&crate::pkglife::Opts>,
     logf: &mut File,
-) -> Result<(String, bool), String> {
+) -> Result<(String, RowVerdict), String> {
     let mut log = |m: &str| {
         say(logf, m);
         println!("    {m}");
@@ -497,8 +512,7 @@ fn run_row(
         v.checks.fail,
         facts.install_result
     );
-    // a row passes when nothing failed and the install completed
-    let passed = v.checks.fail == 0 && facts.install_result == install::INSTALLED;
+    let passed = row_verdict(&facts, v.checks.fail);
 
     if keep && facts.install_result == install::INSTALLED {
         log("--keep: leaving the VM up");
@@ -520,13 +534,39 @@ fn run_row(
     Ok((verdict, passed))
 }
 
+/// What a row comes to. It passes when nothing failed and the install
+/// completed. It is inconclusive - neither passed nor failed - when the
+/// boot wait ended because WSL interop to Windows stayed down
+/// (install::TIMEOUT_INTEROP): nothing about the guest was learnt, so its
+/// failed checks are no verdict on the media.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowVerdict {
+    Passed,
+    Failed,
+    Inconclusive(String),
+}
+
+fn row_verdict(facts: &install::Facts, failed_checks: usize) -> RowVerdict {
+    if facts.install_result == install::TIMEOUT_INTEROP {
+        return RowVerdict::Inconclusive(format!("WSL interop down {}s", facts.interop_down));
+    }
+    if failed_checks == 0 && facts.install_result == install::INSTALLED {
+        RowVerdict::Passed
+    } else {
+        RowVerdict::Failed
+    }
+}
+
 /// What a run comes to. A run with a failed row, or an admissible row whose
 /// ISO could not be had, did not pass - whatever else went well - and says
 /// which; a caller such as a sync's GATE stage reads only this.
 ///
 /// A group excluded by owner decision is neither: it does not fail the run,
 /// and the summary of a passed run names it as not run, never as passed.
-pub fn run_outcome(failed: &[String], refused: &[String], excluded: &[String], halted: Option<&str>) -> Result<String, String> {
+///
+/// An inconclusive row (RowVerdict::Inconclusive) is like a halt with a
+/// named reason: the run did not pass, but the row is not listed as failed.
+pub fn run_outcome(failed: &[String], inconclusive: &[String], refused: &[String], excluded: &[String], halted: Option<&str>) -> Result<String, String> {
     let not_run = (!excluded.is_empty()).then(|| {
         format!(
             "{} ISO group(s) excluded by decision, their rows not run and neither passed nor failed: {}",
@@ -540,6 +580,9 @@ pub fn run_outcome(failed: &[String], refused: &[String], excluded: &[String], h
     }
     if !failed.is_empty() {
         why.push(format!("{} row(s) failed: {}", failed.len(), failed.join(", ")));
+    }
+    if !inconclusive.is_empty() {
+        why.push(format!("{} row(s) neither passed nor failed: {}", inconclusive.len(), inconclusive.join(", ")));
     }
     if !refused.is_empty() {
         why.push(format!("{} ISO group(s) refused, their rows not run: {}", refused.len(), refused.join("; ")));
@@ -1065,12 +1108,12 @@ mod tests {
 
     #[test]
     fn a_run_passes_only_when_every_row_passed_and_every_iso_was_had() {
-        assert_eq!(run_outcome(&[], &[], &[], None).unwrap(), "every admissible row passed");
-        let e = run_outcome(&["n05 (19 checks, 8 pass, 1 fail (install installed))".into()], &[], &[], None).unwrap_err();
+        assert_eq!(run_outcome(&[], &[], &[], &[], None).unwrap(), "every admissible row passed");
+        let e = run_outcome(&["n05 (19 checks, 8 pass, 1 fail (install installed))".into()], &[], &[], &[], None).unwrap_err();
         assert!(e.starts_with("1 row(s) failed: n05"), "{e}");
-        let e = run_outcome(&[], &["full/2.8/equivalent (build failed)".into()], &[], None).unwrap_err();
+        let e = run_outcome(&[], &[], &["full/2.8/equivalent (build failed)".into()], &[], None).unwrap_err();
         assert!(e.contains("1 ISO group(s) refused") && e.contains("full/2.8/equivalent"), "{e}");
-        let e = run_outcome(&["k03 (boom)".into()], &[], &[], Some("stopped before k04: disk")).unwrap_err();
+        let e = run_outcome(&["k03 (boom)".into()], &[], &[], &[], Some("stopped before k04: disk")).unwrap_err();
         assert!(e.starts_with("stopped before k04") && e.contains("k03"), "{e}");
     }
 
@@ -1080,15 +1123,61 @@ mod tests {
     #[test]
     fn an_excluded_group_neither_passes_nor_fails_the_run() {
         let ex = vec!["minimal/2.8/equivalent/sr90 [e01,e02] (excluded by decision (2026-12-27): FIPS checks)".to_string()];
-        let ok = run_outcome(&[], &[], &ex, None).unwrap();
+        let ok = run_outcome(&[], &[], &[], &ex, None).unwrap();
         assert!(ok.starts_with("every admissible row passed; 1 ISO group(s) excluded by decision"), "{ok}");
         assert!(ok.contains("not run and neither passed nor failed") && ok.contains("e01,e02") && ok.contains("2026-12-27"), "{ok}");
-        let e = run_outcome(&["k16 (install timeout)".into()], &[], &ex, None).unwrap_err();
+        let e = run_outcome(&["k16 (install timeout)".into()], &[], &[], &ex, None).unwrap_err();
         assert!(e.starts_with("1 row(s) failed: k16") && e.contains("excluded by decision"), "{e}");
-        let e = run_outcome(&[], &["full/2.8/prebuilt/sr93 (build failed)".into()], &ex, None).unwrap_err();
+        let e = run_outcome(&[], &[], &["full/2.8/prebuilt/sr93 (build failed)".into()], &ex, None).unwrap_err();
         assert!(e.contains("1 ISO group(s) refused") && e.contains("sr93"), "{e}");
-        let e = run_outcome(&[], &[], &ex, Some("stopped before k04: disk")).unwrap_err();
+        let e = run_outcome(&[], &[], &[], &ex, Some("stopped before k04: disk")).unwrap_err();
         assert!(e.starts_with("stopped before k04"), "{e}");
+    }
+
+    /// An inconclusive row fails the run with its reason named, and is not
+    /// listed as a failed row.
+    #[test]
+    fn an_inconclusive_row_is_named_but_not_failed() {
+        let e = run_outcome(&[], &["k16 inconclusive: WSL interop down 87600s".into()], &[], &[], None).unwrap_err();
+        assert_eq!(e, "1 row(s) neither passed nor failed: k16 inconclusive: WSL interop down 87600s");
+        assert!(!e.contains("row(s) failed"), "not listed as failed: {e}");
+        let f = |r: &str, down: u64| install::Facts { install_result: r.into(), interop_down: down, ..Default::default() };
+        assert_eq!(row_verdict(&f(install::TIMEOUT_INTEROP, 87600), 5), RowVerdict::Inconclusive("WSL interop down 87600s".into()));
+        assert_eq!(row_verdict(&f(install::INSTALLED, 0), 0), RowVerdict::Passed);
+        assert_eq!(row_verdict(&f(install::INSTALLED, 0), 1), RowVerdict::Failed);
+        assert_eq!(row_verdict(&f(install::TIMEOUT, 2410), 1), RowVerdict::Failed, "a plain timeout still fails");
+    }
+
+    /// A selected group the host refuses anyway (here mode=ui) is no
+    /// selection for `until`: an undecidable one does not stop the run.
+    #[test]
+    fn an_unrunnable_selected_group_does_not_decide_its_until() {
+        let sel = crate::matrix::parse(
+            "u01 minimal 2.8 no ext4 ui none pass pass equivalent v4-dhcp-untag efi 90\n\
+             k16 full latest yes btrfs ks none pass pass prebuilt v4-dhcp-untag efi\n",
+            "test",
+        )
+        .unwrap();
+        let mut said = Vec::new();
+        let runnable = host_runnable(&sel, &mut |m| said.push(m.to_string()));
+        assert_eq!(runnable.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["k16"]);
+        assert!(said.iter().any(|m| m.contains("refused u01") && m.contains("mode=ui")), "{said:?}");
+        let excl = crate::variants::GroupExclusion {
+            key: sel[0].iso_key(),
+            decided: "2026-12-27".into(),
+            until: Some(crate::variants::Until::Kernel("6.1.196-3.ph5".into())),
+            reason: "FIPS checks".into(),
+            line: 3,
+        };
+        let keys: Vec<String> = runnable.iter().map(Permutation::iso_key).collect();
+        let mut asked = 0;
+        let r = crate::exclusion::resolve(&[excl], &sel, "2026-12-28", &|k| keys.iter().any(|x| x == k), &mut |_| {
+            asked += 1;
+            Err("no tree".into())
+        });
+        let d = crate::exclusion::for_run(r, "v", &mut |_| {}).unwrap();
+        assert_eq!(asked, 0);
+        assert_eq!(d[0].state, crate::exclusion::State::Unchecked);
     }
 
     /// The excluded groups a run reports: key, its rows, the decision.

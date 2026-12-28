@@ -265,6 +265,9 @@ thread_local! {
     /// How long this thread has waited for WSL interop to come back, in
     /// total (see [`interop_outage`]).
     static INTEROP_OUTAGE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// Whether the latest Windows call of this thread gave up with interop
+    /// still down (see [`interop_down`]).
+    static INTEROP_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests only: a short [`interop_pause`].
     #[cfg(test)]
     static TEST_PAUSE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
@@ -278,6 +281,18 @@ thread_local! {
 /// gate 57: two 1200s retries spent the whole 2400s boot wait).
 pub fn interop_outage() -> std::time::Duration {
     INTEROP_OUTAGE.with(|o| o.get())
+}
+
+/// Whether WSL interop was down at the end of this thread's latest call to a
+/// Windows tool: it gave up without the tool running. False once one ran.
+pub fn interop_down() -> bool {
+    INTEROP_DOWN.with(|d| d.get())
+}
+
+/// Record whether the latest Windows call ran (false) or gave up on
+/// interop (true).
+pub fn set_interop_down(down: bool) {
+    INTEROP_DOWN.with(|d| d.set(down));
 }
 
 /// Count `d` as time spent waiting for WSL interop.

@@ -13,6 +13,8 @@ pub struct Outcome {
     pub info: usize,
     pub stamp: String,
     pub failed_checks: Vec<String>,
+    /// Neither passed nor failed, with the cause (oracle::INCONCLUSIVE_CHECK).
+    pub inconclusive: Option<String>,
 }
 
 /// Minimal field extraction. The result files are one JSON object per line with
@@ -71,6 +73,9 @@ pub fn read(results_dir: &Path, id: &str) -> Option<Outcome> {
         let name = field(line, "check")
             .or_else(|| field(line, "name"))
             .unwrap_or_default();
+        if name == crate::oracle::INCONCLUSIVE_CHECK {
+            o.inconclusive = Some(field(line, "actual").unwrap_or_default());
+        }
         match status.as_str() {
             "pass" => o.pass += 1,
             "fail" => {
@@ -89,10 +94,15 @@ pub fn read(results_dir: &Path, id: &str) -> Option<Outcome> {
 /// `excluded` with the decision in place of its checks, whatever result it
 /// has on disk: a result from before the decision is not this run's verdict,
 /// and an excluded row is neither passed nor failed, so it counts in neither.
+/// An inconclusive row (the boot wait ended with WSL interop down) reads
+/// `inconclusive (<cause>)` and is not counted as failing. `notes` - the
+/// exclusion problems `report` warns about - are listed under the table, so
+/// the saved report carries them too.
 pub fn render(
     rows: &[crate::matrix::Permutation],
     outcome: &dyn Fn(&str) -> Option<Outcome>,
     excluded: &dyn Fn(&crate::matrix::Permutation) -> Option<String>,
+    notes: &[String],
 ) -> String {
     let mut out = String::new();
     let mut line = |cols: [&str; 9]| {
@@ -102,7 +112,7 @@ pub fn render(
         ));
     };
     line(["ID", "ISO", "POI", "STIG", "FS", "DOC", "RESULT", "EVIDENCE", "FAILED CHECKS"]);
-    let (mut run, mut failing, mut left_out) = (0, 0, 0);
+    let (mut run, mut failing, mut left_out, mut unsure) = (0, 0, 0, 0);
     for p in rows {
         let o = outcome(&p.id);
         let stamp = o.as_ref().map(|o| o.stamp.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into());
@@ -112,7 +122,10 @@ pub fn render(
             ("excluded".to_string(), why)
         } else if let Some(o) = &o {
             run += 1;
-            if o.fail > 0 {
+            if let Some(cause) = &o.inconclusive {
+                unsure += 1;
+                (format!("inconclusive ({cause})"), o.failed_checks.join(", "))
+            } else if o.fail > 0 {
                 failing += 1;
                 (format!("{} FAIL", o.fail), o.failed_checks.join(", "))
             } else {
@@ -124,10 +137,16 @@ pub fn render(
         line([head[0], head[1], head[2], head[3], head[4], head[5], &verdict, &stamp, &detail]);
     }
     out.push_str(&format!("\n{run} of {} permutation(s) have results; {failing} with failing checks", rows.len()));
+    if unsure > 0 {
+        out.push_str(&format!("; {unsure} inconclusive, neither passed nor failed"));
+    }
     if left_out > 0 {
         out.push_str(&format!("; {left_out} excluded by decision, neither passed nor failed"));
     }
     out.push('\n');
+    for n in notes {
+        out.push_str(&format!("  ! {n}\n"));
+    }
     out
 }
 
@@ -159,9 +178,12 @@ mod tests {
     #[test]
     fn an_excluded_row_reads_excluded_with_its_decision_and_counts_nowhere() {
         let r = rows();
-        let text = render(&r, &outcomes, &|p| {
-            (p.iso_key() == "minimal/2.8/equivalent/sr90").then(|| "excluded by decision (2026-12-27): FIPS checks".to_string())
-        });
+        let text = render(
+            &r,
+            &outcomes,
+            &|p| (p.iso_key() == "minimal/2.8/equivalent/sr90").then(|| "excluded by decision (2026-12-27): FIPS checks".to_string()),
+            &["exclusion line 9: group full/9.9/x is no ISO group of the matrix; the line is ignored in this report".to_string()],
+        );
         let line = |id: &str| text.lines().find(|l| l.split_whitespace().next() == Some(id)).unwrap().to_string();
         let e = line("e01");
         assert!(e.contains(" excluded ") && e.ends_with("excluded by decision (2026-12-27): FIPS checks"), "{e}");
@@ -175,11 +197,52 @@ mod tests {
             text.contains("2 of 4 permutation(s) have results; 1 with failing checks; 1 excluded by decision, neither passed nor failed"),
             "{text}"
         );
+        assert!(
+            text.ends_with("  ! exclusion line 9: group full/9.9/x is no ISO group of the matrix; the line is ignored in this report\n"),
+            "the warning is in the table, not only on stderr: {text}"
+        );
+    }
+
+    /// The boot wait ended with WSL interop down: inconclusive, not FAIL.
+    #[test]
+    fn an_inconclusive_row_reads_inconclusive_and_is_not_failing() {
+        let r = rows();
+        let text = render(
+            &r,
+            &|id| match id {
+                "k03" => Some(Outcome {
+                    pass: 3,
+                    fail: 9,
+                    stamp: "checks-y.jsonl".into(),
+                    failed_checks: vec!["guest.ssh".into()],
+                    inconclusive: Some("interop".into()),
+                    ..Default::default()
+                }),
+                other => outcomes(other),
+            },
+            &|_| None,
+            &[],
+        );
+        let k03 = text.lines().find(|l| l.split_whitespace().next() == Some("k03")).unwrap();
+        assert!(k03.contains("inconclusive (interop)") && !k03.contains("FAIL"), "{k03}");
+        assert!(text.contains("4 of 4 permutation(s) have results; 1 with failing checks; 1 inconclusive, neither passed nor failed"), "{text}");
+        // read from a checks file as verify writes it
+        let d = crate::safepath::test_base().join(format!("shk-report-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("k16")).unwrap();
+        fs::write(
+            d.join("k16/checks-latest.jsonl"),
+            "{\"perm\":\"k16\",\"check\":\"install.booted_from_disk\",\"pr\":\"-\",\"status\":\"info\",\"expected\":\"yes\",\"actual\":\"unknown\",\"detail\":\"x\"}\n\
+             {\"perm\":\"k16\",\"check\":\"install.inconclusive\",\"pr\":\"-\",\"status\":\"info\",\"expected\":\"\",\"actual\":\"interop\",\"detail\":\"y\"}\n",
+        )
+        .unwrap();
+        assert_eq!(read(&d, "k16").unwrap().inconclusive.as_deref(), Some("interop"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn without_exclusions_the_report_is_as_before() {
-        let text = render(&rows(), &outcomes, &|_| None);
+        let text = render(&rows(), &outcomes, &|_| None, &[]);
         assert!(text.contains("3 of 4 permutation(s) have results; 1 with failing checks\n"), "{text}");
         assert!(!text.contains("excluded"), "{text}");
     }

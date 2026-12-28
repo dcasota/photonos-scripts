@@ -23,10 +23,12 @@ pub fn win_output(program: &Path, args: &[&str]) -> std::io::Result<Output> {
             if attempt > 1 {
                 crate::vm::add_interop_outage(at.duration_since(t0));
             }
+            crate::vm::set_interop_down(false);
             return Ok(out);
         }
         if attempt >= crate::vm::INTEROP_ATTEMPTS {
             crate::vm::add_interop_outage(t0.elapsed());
+            crate::vm::set_interop_down(true);
             return Ok(out);
         }
         eprintln!(
@@ -339,6 +341,7 @@ mod stop_tests {
         let before = crate::vm::interop_outage();
         let out = win_output(&script, &["-T", "ws", "list"]).unwrap();
         assert!(out.status.success());
+        assert!(!crate::vm::interop_down(), "the call ran: interop is up");
         let outage = crate::vm::interop_outage() - before;
         assert!(outage >= std::time::Duration::from_millis(600), "two pauses: {outage:?}");
         assert!(outage < std::time::Duration::from_secs(10), "{outage:?}");
