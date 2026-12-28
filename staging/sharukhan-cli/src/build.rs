@@ -1096,6 +1096,11 @@ pub fn kernel_nevr(cfg: &Config, patch: &Path) -> Result<String, String> {
 /// compare the wrong version against the published list, and phase A would
 /// build a canister stamped for a kernel that never gets built - which the
 /// guest-side assertion would then correctly fail.
+///
+/// The `linux` read is the one the canister is built from
+/// (`specresolve::canister_kernel_dir`): from 5.0 subrelease 93 on the 6.12
+/// spec in SPECS/92/linux, whose canister linux-esx links, not the 7.3.9 one
+/// in SPECS/93/linux, which links none.
 pub fn equivalent_kernel_nevr(cfg: &Config, patch: &Path) -> Result<String, String> {
     kernel_nevr_layered(cfg, patch, true)
 }
@@ -1112,7 +1117,13 @@ fn kernel_nevr_layered(cfg: &Config, patch: &Path, with_embedded: bool) -> Resul
     if cfg.photon_tree.join(".git").exists() {
         return kernel_nevr_from_index(cfg, patch, with_embedded, sub, &dist);
     }
-    let kdir = crate::specresolve::kernel_dir(&cfg.photon_tree, sub)?;
+    // an equivalent build is about the kernel its canister is built from,
+    // which from 5.0 subrelease 93 on is not the highest linux (`canister_kernel_dir`)
+    let kdir = if with_embedded {
+        crate::specresolve::canister_kernel_dir(&cfg.photon_tree, sub)?
+    } else {
+        crate::specresolve::kernel_dir(&cfg.photon_tree, sub)?
+    };
     let kspec = format!("{kdir}/linux.spec");
 
     let mut version: Option<String> = None;
@@ -1208,8 +1219,13 @@ fn kernel_nevr_from_index(
             run(&["apply", "--cached", &embedded.to_string_lossy()])?;
         }
         // the kernel directory of the PATCHED index: a variant may move the
-        // kernel (#36 builds subrelease 90 from SPECS/92/linux)
-        let kdir = crate::specresolve::kernel_dir_in_index(&cfg.photon_tree, &index, sub)?;
+        // kernel (#36 builds subrelease 90 from SPECS/92/linux); an equivalent
+        // build's is the canister kernel's (6.12 from subrelease 93 on)
+        let kdir = if with_embedded {
+            crate::specresolve::canister_kernel_dir_in_index(&cfg.photon_tree, &index, sub)?
+        } else {
+            crate::specresolve::kernel_dir_in_index(&cfg.photon_tree, &index, sub)?
+        };
         let read = crate::specresolve::git_reader(&cfg.photon_tree, "", &kdir, Some(&index));
         let text = crate::specresolve::resolve(&read, "linux.spec", sub)
             .ok_or_else(|| format!("no {kdir}/linux.spec in the patched tree"))?;
@@ -2204,6 +2220,27 @@ mod tests {
         let cfg = Config::for_test(&tmp);
         assert_eq!(kernel_nevr(&cfg, &patch).unwrap(), "6.12.103-14.ph5");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// From 5.0 subrelease 93 on two directories build linux: SPECS/92/linux
+    /// (6.12, pins the canister) and SPECS/93/linux (7.3.9, links none). The
+    /// media's linux is the highest, 7.3.9; an equivalent canister is built
+    /// from and stamped with the 6.12 linux, so the equivalent NEVR is that
+    /// one. At 92 both answers are the one 6.12 kernel.
+    #[test]
+    fn the_equivalent_kernel_at_93_is_the_canister_kernel_not_the_highest_linux() {
+        for single in [false, true] {
+            let tmp = crate::specresolve::test_sr93_tree(if single { "eqnevr-single" } else { "eqnevr-split" }, single, 93);
+            let patch = tmp.join("no-such.patch");
+            let cfg = Config::for_test(&tmp);
+            assert_eq!(kernel_nevr(&cfg, &patch).unwrap(), "7.3.9-1.ph5", "single={single}");
+            assert_eq!(equivalent_kernel_nevr(&cfg, &patch).unwrap(), "6.12.123-6.ph5", "single={single}");
+            let mut c92 = cfg.clone();
+            c92.subrelease = Some(92);
+            assert_eq!(kernel_nevr(&c92, &patch).unwrap(), "6.12.123-6.ph5");
+            assert_eq!(equivalent_kernel_nevr(&c92, &patch).unwrap(), "6.12.123-6.ph5");
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 
     /// A patch that does not touch linux.spec must not silently yield a wrong
