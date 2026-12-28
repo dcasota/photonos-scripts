@@ -261,6 +261,45 @@ fn create_disk(cfg: &Config, dir_win: &str, name: &str) -> Result<(), String> {
 pub const INTEROP_ATTEMPTS: u32 = 73;
 pub const INTEROP_PAUSE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
+thread_local! {
+    /// How long this thread has waited for WSL interop to come back, in
+    /// total (see [`interop_outage`]).
+    static INTEROP_OUTAGE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// Tests only: a short [`interop_pause`].
+    #[cfg(test)]
+    static TEST_PAUSE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// How long this thread has spent, in total, in calls to a Windows tool that
+/// WSL interop did not let run: from the first failed attempt to the start of
+/// the attempt that ran. Only ever grows. A wait on the guest takes the
+/// difference across its polls and does not count it against its own
+/// timeout: the guest went on booting while the host could not ask (k16,
+/// gate 57: two 1200s retries spent the whole 2400s boot wait).
+pub fn interop_outage() -> std::time::Duration {
+    INTEROP_OUTAGE.with(|o| o.get())
+}
+
+/// Count `d` as time spent waiting for WSL interop.
+pub fn add_interop_outage(d: std::time::Duration) {
+    INTEROP_OUTAGE.with(|o| o.set(o.get() + d));
+}
+
+/// The pause between two attempts while WSL interop does not answer.
+pub fn interop_pause() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_PAUSE.with(|p| p.get()) {
+        return d;
+    }
+    INTEROP_PAUSE
+}
+
+/// Tests only: pause `d` between interop retries on this thread.
+#[cfg(test)]
+pub fn set_test_interop_pause(d: Option<std::time::Duration>) {
+    TEST_PAUSE.with(|p| p.set(d));
+}
+
 /// Whether a Windows tool never ran because WSL interop did not answer:
 /// WSL's own error line, not anything the tool printed.
 pub fn interop_unavailable(stderr: &[u8]) -> bool {

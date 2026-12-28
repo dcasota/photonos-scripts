@@ -58,9 +58,41 @@ pub fn count(text: &str, needle: &str) -> usize {
     text.lines().filter(|l| l.contains(needle)).count()
 }
 
+/// Whether the console shows the getty login prompt of host `host`
+/// (`mc-k16 login:`): the installed system, named by its kickstart, has
+/// booted to multi-user. The installer live environment's own prompt names
+/// `photon-installer`, and the log is truncated at power-on, so this cannot
+/// fire on the installer or on an earlier run. It needs no Windows tool, so
+/// it reads while WSL interop is down; and it fires on a target whose kernel
+/// line is quiet, where `root=PARTUUID=` never reaches the console.
+pub fn login_prompt(text: &str, host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let want = format!("{host} login:");
+    let part_of_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
+    text.lines().any(|l| {
+        l.match_indices(&want).any(|(i, _)| !l[..i].chars().next_back().is_some_and(part_of_name))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The k16 console of gate 57, and what must not count.
+    #[test]
+    fn only_the_installed_hosts_login_prompt_counts() {
+        let installed = clean(b"Welcome to Photon 5.0 (x86_64) - Kernel 6.12.123-7.ph5-esx (ttyS0)\r\n\r\nmc-k16 login: ");
+        assert!(login_prompt(&installed, "mc-k16"));
+        assert!(!login_prompt(&installed, "mc-k1"), "another row's name is no prefix match");
+        assert!(!login_prompt(&installed, "k16"), "nor a suffix of the name");
+        assert!(!login_prompt(&installed, ""));
+        let installer = clean(b"Kernel 6.12.103-11.ph5 on an x86_64 (ttyS0)\r\n\r\nphoton-installer login: root (automatic login)\r\n");
+        assert!(!login_prompt(&installer, "mc-k16"));
+        let escaped = clean(b"\x1b[!p\x1b]104\x07\x1b[?7h\rmc-k16 login: ");
+        assert!(login_prompt(&escaped, "mc-k16"), "terminal noise before the prompt");
+    }
 
     #[test]
     fn nul_bytes_do_not_hide_matches() {

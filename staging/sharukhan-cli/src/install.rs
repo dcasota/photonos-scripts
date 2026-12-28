@@ -151,6 +151,68 @@ fn is_ssh_banner(b: &[u8]) -> bool {
     b.starts_with(b"SSH-")
 }
 
+/// What one look at an installing guest found.
+#[derive(Debug, Clone, PartialEq)]
+enum Seen {
+    /// The installed system is up; its address when the signal named one.
+    Installed(String),
+    Error1011,
+    Nothing,
+}
+
+/// One look at the guest, logging what it found.
+type Look<'a> = dyn FnMut(&mut dyn FnMut(&str)) -> Seen + 'a;
+
+/// How often the boot-from-disk wait looks.
+const POLL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The boot-from-disk wait: `look` every `poll` until it sees an outcome or
+/// `budget` is spent. Returns what it saw and the interop outage it did not
+/// count.
+///
+/// Time WSL interop to Windows was down (`outage`: this thread's running
+/// total, crate::vm::interop_outage) does not count against `budget`. The
+/// guest goes on booting while the host cannot ask it, and on 2026-12-27 k16
+/// installed in 3 minutes and booted off disk, while two vmrun retries of
+/// 1200s each inside ONE look spent the whole 2400s: the wait ended without
+/// looking again and recorded an install timeout. For the same reason a
+/// spent budget is looked at once more before it is called a timeout - the
+/// last look may have sat through an outage and ended past it.
+fn wait_for_boot(
+    budget: std::time::Duration,
+    poll: std::time::Duration,
+    elapsed: &dyn Fn() -> std::time::Duration,
+    outage: &dyn Fn() -> std::time::Duration,
+    sleep: &mut dyn FnMut(std::time::Duration),
+    look: &mut Look,
+    log: &mut dyn FnMut(&str),
+) -> (Seen, std::time::Duration) {
+    let out0 = outage();
+    let mut reported = std::time::Duration::ZERO;
+    loop {
+        let down = outage().saturating_sub(out0);
+        if down > reported {
+            log(&format!(
+                "WSL interop was down for {}s so far; the boot wait does not count it ({}s of {}s spent)",
+                down.as_secs(),
+                elapsed().saturating_sub(down).as_secs(),
+                budget.as_secs()
+            ));
+            reported = down;
+        }
+        if elapsed().saturating_sub(down) >= budget {
+            break;
+        }
+        sleep(poll);
+        match look(log) {
+            Seen::Nothing => {}
+            seen => return (seen, outage().saturating_sub(out0)),
+        }
+    }
+    let seen = look(log);
+    (seen, outage().saturating_sub(out0))
+}
+
 pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Facts, String> {
     if !vmrow.vmx.is_file() {
         return Err(format!(
@@ -241,7 +303,6 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         "waiting up to {}s for the guest to boot off disk",
         o.timeout_sec
     ));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(o.timeout_sec);
     // Bound for the lease signal. Taken BEFORE the guest can lease anything,
     // so a lease left in the file by a previous run of this row - same MAC,
     // same hostname - can never be read as this install finishing.
@@ -253,8 +314,7 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         guest_ip: String::new(),
         boot_menu,
     };
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_secs(15));
+    let mut look = |log: &mut dyn FnMut(&str)| -> Seen {
         let size = fs::metadata(&vmrow.serial).map(|m| m.len()).unwrap_or(0);
         if size == last_size {
             stalled += 1;
@@ -264,13 +324,9 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         last_size = size;
 
         let text = serial::read_clean(&vmrow.serial);
-        // Two independent completion signals, because either alone is fragile:
-        //  (a) the boot source moves from the installer live env to the disk.
-        //      Only visible if the INSTALLED system also has a serial console,
-        //      which the kickstart arranges - a stock target is silent here.
-        //  (b) the guest answers as a booted machine. open-vm-tools is in the
-        //      minimal package set, so a reachable IP means the install
-        //      finished and the target came up on its own.
+        // Independent completion signals, because each alone is fragile. The
+        // ones that need no Windows tool come first: they still read while
+        // WSL interop is down, and vmrun then answers nothing for minutes.
         //  (c) the host's DHCP server hands this row's MAC a lease under the
         //      VM's own hostname. The live installer leases under
         //      `photon-installer`, so the two boot sources are distinguishable,
@@ -285,9 +341,7 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
                     "{} leased {ip} under its own hostname: the installed system is up",
                     vmrow.name
                 ));
-                facts.guest_ip = ip;
-                facts.install_result = INSTALLED.into();
-                break;
+                return Seen::Installed(ip);
             }
         }
         //  (d) the row's reserved address answers SSH. Static rows take no
@@ -299,23 +353,30 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
                 "{} answers SSH at its reserved address {}: the installed system is up",
                 vmrow.name, vmrow.reserved_ip
             ));
-            facts.guest_ip = vmrow.reserved_ip.clone();
-            facts.install_result = INSTALLED.into();
-            break;
+            return Seen::Installed(vmrow.reserved_ip.clone());
         }
+        //  (a) the boot source moves from the installer live env to the disk.
+        //      Only visible if the INSTALLED system also has a serial console,
+        //      which the kickstart arranges - a stock target is silent here.
         if serial::count(&text, "root=PARTUUID=") > 0 {
-            facts.install_result = INSTALLED.into();
-            break;
+            return Seen::Installed(String::new());
         }
+        //  (e) the installed system's own login prompt on the console: its
+        //      hostname, not the installer's. A quiet kernel line keeps (a)
+        //      off the console; the getty still prints (k16, gate 57).
+        if serial::login_prompt(&text, &vmrow.name) {
+            log(&format!("{} shows its own login prompt on the serial console: the installed system is up", vmrow.name));
+            return Seen::Installed(String::new());
+        }
+        //  (b) the guest answers as a booted machine. open-vm-tools is in the
+        //      minimal package set, so a reachable IP means the install
+        //      finished and the target came up on its own.
         if let Some(ip) = vmware::guest_ip(&cfg.vmrun, &vmx_win, false) {
             log(&format!("guest reachable at {ip}"));
-            facts.guest_ip = ip;
-            facts.install_result = INSTALLED.into();
-            break;
+            return Seen::Installed(ip);
         }
         if serial::count(&text, "Error(1011)") > 0 {
-            facts.install_result = ERROR_1011.into();
-            break;
+            return Seen::Error1011;
         }
         // A long quiet stretch is not proof of a stall - no growth is not by
         // itself a hang - so this only reports, never aborts.
@@ -348,6 +409,25 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
                 },
             ));
         }
+        Seen::Nothing
+    };
+    let base = std::time::Instant::now();
+    let (seen, outage) = wait_for_boot(
+        std::time::Duration::from_secs(o.timeout_sec),
+        POLL,
+        &|| base.elapsed(),
+        &vm::interop_outage,
+        &mut |d| std::thread::sleep(d),
+        &mut look,
+        log,
+    );
+    match seen {
+        Seen::Installed(ip) => {
+            facts.install_result = INSTALLED.into();
+            facts.guest_ip = ip;
+        }
+        Seen::Error1011 => facts.install_result = ERROR_1011.into(),
+        Seen::Nothing => {}
     }
 
     match facts.install_result.as_str() {
@@ -355,9 +435,14 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         ERROR_1011 => log(
             "install FAILED with Error(1011) - a package the installer requested is not on the media",
         ),
-        _ => log(&format!(
+        _ if outage.is_zero() => log(&format!(
             "timed out after {}s with no boot-from-disk transition",
             o.timeout_sec
+        )),
+        _ => log(&format!(
+            "timed out after {}s with no boot-from-disk transition (and {}s more while WSL interop was down, not counted)",
+            o.timeout_sec,
+            outage.as_secs()
         )),
     }
 
@@ -371,6 +456,123 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake clock: `sleep` and an interop outage inside a look move it.
+    struct Clock {
+        now: std::cell::Cell<std::time::Duration>,
+        outage: std::cell::Cell<std::time::Duration>,
+    }
+
+    impl Clock {
+        fn new() -> Clock {
+            Clock { now: Default::default(), outage: Default::default() }
+        }
+        fn pass(&self, d: std::time::Duration, down: bool) {
+            self.now.set(self.now.get() + d);
+            if down {
+                self.outage.set(self.outage.get() + d);
+            }
+        }
+    }
+
+    const S: fn(u64) -> std::time::Duration = std::time::Duration::from_secs;
+
+    /// k16, gate 57: installed and booted 3 minutes in, while the first look
+    /// that asks vmrun sat through two 1200s interop retries. The outage
+    /// does not count, so the wait goes on looking and sees the guest.
+    #[test]
+    fn an_interop_outage_does_not_spend_the_boot_wait() {
+        let c = Clock::new();
+        let mut looks = 0;
+        let mut lines = Vec::new();
+        let (seen, outage) = wait_for_boot(
+            S(2400),
+            S(15),
+            &|| c.now.get(),
+            &|| c.outage.get(),
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                if looks == 1 {
+                    // vmrun getGuestIPAddress: interop down, 2 x 1200s
+                    c.pass(S(2410), true);
+                    return Seen::Nothing;
+                }
+                // the guest booted at 3 minutes; the lease is in the file
+                if c.now.get() >= S(180) {
+                    Seen::Installed("192.168.225.72".into())
+                } else {
+                    Seen::Nothing
+                }
+            },
+            &mut |m| lines.push(m.to_string()),
+        );
+        assert_eq!(seen, Seen::Installed("192.168.225.72".into()));
+        assert_eq!(outage, S(2410));
+        assert_eq!(looks, 2, "it looked again right after interop came back");
+        assert!(lines.iter().any(|l| l.contains("WSL interop was down for 2410s") && l.contains("does not count it")), "{lines:?}");
+    }
+
+    /// The negative control: without an outage the budget still ends the
+    /// wait, after one last look, and a guest that never boots times out.
+    #[test]
+    fn without_an_outage_the_budget_holds_and_is_looked_at_once_more() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, outage) = wait_for_boot(
+            S(60),
+            S(15),
+            &|| c.now.get(),
+            &|| c.outage.get(),
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                Seen::Nothing
+            },
+            &mut |_| {},
+        );
+        assert_eq!((seen, outage), (Seen::Nothing, S(0)));
+        assert_eq!(looks, 5, "four polls in 60s, then the last look");
+        assert_eq!(c.now.get(), S(60), "no time beyond the budget was waited");
+    }
+
+    /// The budget is spent during a look that also sat through an outage,
+    /// and the guest booted meanwhile: the last look sees it.
+    #[test]
+    fn a_budget_spent_is_looked_at_once_more() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, _) = wait_for_boot(
+            S(30),
+            S(15),
+            &|| c.now.get(),
+            &|| c.outage.get(),
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                match looks {
+                    // spends the budget for real (a slow look, not an outage)
+                    1 => {
+                        c.pass(S(40), false);
+                        Seen::Nothing
+                    }
+                    _ => Seen::Installed(String::new()),
+                }
+            },
+            &mut |_| {},
+        );
+        assert_eq!(seen, Seen::Installed(String::new()));
+        assert_eq!(looks, 2);
+    }
+
+    /// An outcome ends the wait at once, and Error(1011) is an outcome.
+    #[test]
+    fn an_error_1011_ends_the_wait() {
+        let c = Clock::new();
+        let (seen, _) = wait_for_boot(S(2400), S(15), &|| c.now.get(), &|| c.outage.get(), &mut |d| c.pass(d, false), &mut |_| Seen::Error1011, &mut |_| {});
+        assert_eq!(seen, Seen::Error1011);
+        assert_eq!(c.now.get(), S(15));
+    }
 
     /// A bare TCP handshake is not proof of a booted guest. Accepting one
     /// would let any listener on port 22 - a forwarder, a scanner, a stale
