@@ -180,7 +180,19 @@ pub fn in_force<'a>(decisions: &'a [Decision], key: &str) -> Option<&'a Decision
 /// The kernel NEVR the ISO of row `p` builds to: a kernel profile's own, or
 /// the release tree's of the row's subrelease with the row's variant patch
 /// (and, for an equivalent row, the embedded canister patch) applied.
+///
+/// Another release's row (4.0) builds its kernel from that release's own
+/// tree with its `[release <r>]` branches (crate::relbuild), which neither
+/// the configured tree nor a variant patch describes: its `until` is
+/// undecidable, so a run that selects the group stops rather than read the
+/// configured release's kernel for it.
 pub fn row_kernel_nevr(cfg: &Config, p: &Permutation) -> Result<String, String> {
+    if let Some(r) = p.release.as_deref().filter(|r| *r != cfg.release) {
+        return Err(format!(
+            "the group is release {r}'s, whose kernel comes from its own tree (relbuild); until=kernel: is decided for release {}'s groups only",
+            cfg.release
+        ));
+    }
     let c = cfg.for_subrelease(p.subrelease);
     if let Some(k) = &c.kernel {
         return Ok(k.nevr.clone());
@@ -254,6 +266,25 @@ mod tests {
     const K: &str = "minimal/2.8/equivalent/sr90";
     fn all(_: &str) -> bool {
         true
+    }
+
+    /// A 4.0 group's kernel is its own tree's (relbuild): `until=kernel:` is
+    /// undecidable for it, so a run that selects it stops; the configured
+    /// release's tree is never read in its place. Negative control: the same
+    /// group without `until` is in force, no kernel asked.
+    #[test]
+    fn until_kernel_of_another_release_group_is_undecidable() {
+        let r = crate::matrix::parse("x01 minimal 2.7 no ext4 ks none - pass prebuilt - - - 4.0", "t").unwrap();
+        let key = "minimal/2.7/prebuilt/rel4.0";
+        let d = crate::safepath::test_base().join(format!("shk-excl40-{}", std::process::id()));
+        let cfg = crate::config::Config::for_test(&d);
+        let e = row_kernel_nevr(&cfg, &r[0]).unwrap_err();
+        assert!(e.contains("release 4.0") && e.contains("relbuild"), "{e}");
+        let res = resolve(&[excl(key, Some("5.10.240-1.ph4"))], &r, "2026-12-28", &all, &mut |p| row_kernel_nevr(&cfg, p));
+        assert!(matches!(&res.decisions[0].state, State::Undecided(w) if w.contains("release 4.0")));
+        assert!(for_run(res, "v", &mut |_| {}).unwrap_err().contains("cannot be decided"));
+        let d = for_run(resolve(&[excl(key, None)], &r, "2026-12-28", &all, &mut |_| panic!("no until: no kernel asked")), "v", &mut |_| {}).unwrap();
+        assert_eq!(d[0].state, State::InForce);
     }
 
     #[test]

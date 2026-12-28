@@ -489,6 +489,15 @@ pub fn repos(r: &str, arch: &str) -> Result<Vec<String>, String> {
 
 /// The cache decision: present AND built from the inputs a build would use
 /// now. Reads the refs as they are; `resolve` fetches before deciding.
+///
+/// The 5.0 cascade's content check of a cached ISO against its stage
+/// (crate::cachecheck::cached_rpms_differ) does not apply here: this stage
+/// keeps only published RPMs between builds (stage hygiene) and every build
+/// compiles the changed specs again, so no local RPM outlives the inputs it
+/// was built from. Those inputs name each PR branch by commit (an amend at
+/// the same NEVR moves them) and the tree, whose linux spec pins the
+/// prebuilt canister; what the ISO links to is still checked against its
+/// record (iso_matches_record).
 pub fn plan(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool) -> Result<Plan, String> {
     let r = other_release(cfg, req).ok_or("not another release's request")?;
     check_request(cfg, req, r)?;
