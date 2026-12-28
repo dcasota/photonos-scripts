@@ -5655,6 +5655,67 @@
           ]
         }
       ]
+    },
+    {
+      "pr": 99,
+      "title": "package-builder, spec-generator: follow the shipping kernel per flavour",
+      "defects": [
+        {
+          "id": "macros-first-active-kernel",
+          "summary": "SpecData.initialize() takes KERNEL_VERSION/KERNEL_RELEASE/kernelsubrelease from the first active linux.spec in directory order, not the highest; at 93 SPECS/92/linux (6.12.123) wins over SPECS/93/linux (7.3.9), the kernel that ships",
+          "probes": [
+            {
+              "kind": "tree-file",
+              "path": "support/package-builder/SpecData.py",
+              "applies_if": [
+                {
+                  "contains": "glob.glob(f\"{specDir}/*/linux\")"
+                }
+              ],
+              "present_if_all": [
+                {
+                  "contains": "defPkg = spec.packages.get(\"default\")"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "deps-every-active-kernel",
+          "summary": "create-kernel-deps-specs-from-template.py renders dependents against every active kernel of a flavour, not only the shipping one; at 93 falco, sysdig, ice, i40e and iavf require linux = 6.12.123 and pull it in place of 7.3.9",
+          "probes": [
+            {
+              "kind": "tree-file",
+              "path": "support/spec-generator/create-kernel-deps-specs-from-template.py",
+              "applies_if": [
+                {
+                  "contains": "def __extract_kernel_data"
+                }
+              ],
+              "present_if_none": [
+                {
+                  "contains": "__keep_shipping_kernels"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "kernelsubrelease-three-part-only",
+          "summary": "SpecData.initialize() unpacks the kernel Version into exactly three parts for kernelsubrelease; a two-part Version (e.g. 7.3) raises",
+          "probes": [
+            {
+              "kind": "tree-file",
+              "path": "support/package-builder/SpecData.py",
+              "present_if_all": [
+                {
+                  "contains": "a, b, c = kernelversion.split(\".\")"
+                }
+              ]
+            }
+          ]
+        }
+      ]
     }
   ]
 }
