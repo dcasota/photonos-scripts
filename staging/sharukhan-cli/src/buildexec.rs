@@ -2798,6 +2798,10 @@ fn is_stale_version(name: &str, fams: &SpecFamilies) -> bool {
 /// the set at risk: a stale RPM can only shadow a package whose Release the
 /// build changes, and every such package is, by definition, one the injections
 /// touch.
+///
+/// An RPM at exactly the NEVR another copy of the spec builds at this
+/// subrelease is that copy's output, not a leftover ([`other_copy_building`]):
+/// it is kept.
 fn purge_shadowing_rpms(c: &mut Ctx, stage: &Path) {
     let release_tree = c.spec.tree(Tree::Release);
     let sub = build_subrelease(c, &release_tree);
@@ -2853,7 +2857,23 @@ fn purge_shadowing_rpms(c: &mut Ctx, stage: &Path) {
                     got.parse::<u32>().map(|g| g > want).unwrap_or(false)
                 }
             };
-            if newer && fs::remove_file(&p).is_ok() {
+            if !newer {
+                continue;
+            }
+            // Higher than the patched spec, and exactly what ANOTHER copy of
+            // it builds at this subrelease: that copy's own output, which the
+            // ISO carries beside the patched one (subrelease 93 builds linux
+            // 6.12 from SPECS/92/linux and 7.3 from SPECS/93/linux). Purging
+            // it deleted a current kernel and rebuilt it for an hour in every
+            // gate, after which the cached ISO no longer matched (gate 57).
+            if let Some(other) = other_copy_building(&release_tree, Path::new(&spec), sub, &pkg, &ver, &got_rel) {
+                c.say(&format!(
+                    "  kept {name}: {other} builds {ver}-{got_rel} at subrelease {}; it is that spec's output, not a stale copy",
+                    sub.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+                ));
+                continue;
+            }
+            if fs::remove_file(&p).is_ok() {
                 c.say(&format!(
                     "  removed stale {name}: {ver}-{got_rel} shadows the patched \
 {}-{want}",
@@ -2862,6 +2882,42 @@ fn purge_shadowing_rpms(c: &mut Ctx, stage: &Path) {
             }
         }
     }
+}
+
+/// Another copy of `spec` (the same directory and file name, under `SPECS/`
+/// or `SPECS/<NN>/`) that builds at `sub` and produces package `pkg` at
+/// exactly `ver`-`rel` (`rel` with the dist, as in the file name): the path
+/// of its spec, relative to the tree. None when no copy does, when the
+/// subrelease or the dist is unknown, or when a copy cannot be read without
+/// rpm (a Release behind a macro): nothing is kept on a guess.
+fn other_copy_building(release_tree: &Path, spec: &Path, sub: Option<u32>, pkg: &str, ver: &str, rel: &str) -> Option<String> {
+    sub?;
+    let dist = dist_tag(release_tree)?;
+    let rel = rel.strip_suffix(dist.as_str())?;
+    let file = spec.file_name()?.to_str()?;
+    let dir = spec.parent()?.file_name()?.to_str()?;
+    let own = release_tree.join(spec.parent()?);
+    for d in spec_dirs(release_tree, dir) {
+        if d == own || !d.join(file).is_file() {
+            continue;
+        }
+        let Some(text) = crate::specresolve::resolve(&crate::specresolve::dir_reader(&d), file, sub) else { continue };
+        if !builds_at(&text, sub) {
+            continue;
+        }
+        let Some(fams) = spec_families_text(&text) else { continue };
+        let their_rel = text
+            .lines()
+            .find(|l| l.starts_with("Release:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .map(|v| v.split('%').next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        let plain = !their_rel.is_empty() && their_rel.chars().all(|x| x.is_ascii_digit() || x == '.');
+        if plain && fams.version == ver && their_rel == rel && fams.families.iter().any(|x| x == pkg) {
+            return Some(d.join(file).strip_prefix(release_tree).ok()?.display().to_string());
+        }
+    }
+    None
 }
 
 /// False only when the spec's `%global build_if` decides it is not built at
@@ -5962,6 +6018,102 @@ mod tests {
         assert!(builds_at("%global build_if %{photon_subrelease} == 91\n", None), "an unknown subrelease decides nothing");
         assert!(builds_at("%global build_if %{with_x}\n", Some(92)), "an unreadable condition decides nothing");
         assert!(!builds_at("%global build_if %{photon_subrelease} <= 90\n", Some(92)));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Gate 57: at subrelease 93 two linux specs build - SPECS/92/linux
+    /// (6.12.123-6, patched, build_if >= 91) and SPECS/93/linux (7.3.9-1,
+    /// build_if >= 93) - and both kernels are on the ISO. The purge took
+    /// 7.3.9-1 for a stale copy shadowing the patched 6.12 kernel, deleted it
+    /// and rebuilt it for an hour in every ISO build. The other copy's exact
+    /// output is kept; anything above it, or a 7.3 at a subrelease where
+    /// SPECS/93/linux does not build, is still purged.
+    #[test]
+    fn what_another_active_copy_of_the_spec_builds_is_kept() {
+        for sub in [93u32, 92] {
+            let tmp = crate::safepath::test_base().join(format!("shk-shadow-two-{sub}-{}", std::process::id()));
+            let tree = tmp.join("release/5.0");
+            let rpms = tree.join("stage/RPMS/x86_64");
+            let _ = fs::remove_dir_all(&tmp);
+            crate::specresolve::test_release_config(&tree, sub);
+            fs::create_dir_all(&rpms).unwrap();
+            for (dir, cond, ver, rel) in [("SPECS/92/linux", ">= 91", "6.12.123", "6"), ("SPECS/93/linux", ">= 93", "7.3.9", "1")] {
+                let d = tree.join(dir);
+                fs::create_dir_all(&d).unwrap();
+                fs::write(
+                    d.join("linux.spec"),
+                    format!(
+                        "%global build_if %{{photon_subrelease}} {cond}\nName:           linux\nVersion:        {ver}\nRelease:        {rel}%{{?dist}}\n%package devel\n%package tools\n"
+                    ),
+                )
+                .unwrap();
+            }
+            let current = ["linux-7.3.9-1.ph5.x86_64.rpm", "linux-devel-7.3.9-1.ph5.x86_64.rpm", "linux-tools-7.3.9-1.ph5.x86_64.rpm"];
+            let doomed = [
+                "linux-7.3.9-2.ph5.x86_64.rpm",       // above what SPECS/93 builds
+                "linux-devel-7.4.1-1.ph5.x86_64.rpm", // a version no copy builds
+                "linux-6.12.123-7.ph5.x86_64.rpm",    // above the patched spec
+            ];
+            let spared = ["linux-6.12.123-6.ph5.x86_64.rpm"];
+            for f in current.iter().chain(doomed.iter()).chain(spared.iter()) {
+                fs::write(rpms.join(f), b"x").unwrap();
+            }
+            // the variant patch touches the 6.12 spec only, as #36 does
+            let patch = tmp.join("variant.patch");
+            fs::write(&patch, "+++ b/SPECS/92/linux/linux.spec\n").unwrap();
+            let mut sp = BuildSpec::from_args(&tmp.join("release").to_string_lossy(), "common", "5.0", "/out", "minimal-iso", "prebuilt", None).unwrap();
+            sp.subrelease = Subrelease::Mainline;
+            sp.injections.push(Injection::TreePatch { tree: Tree::Release, patch });
+            let mut said = Vec::new();
+            {
+                let mut c = Ctx { spec: &sp, dry: false, log: &mut |m: &str| said.push(m.to_string()) };
+                purge_shadowing_rpms(&mut c, &tree.join("stage"));
+            }
+            for f in doomed {
+                assert!(!rpms.join(f).exists(), "sr{sub}: {f} shadows and must go");
+            }
+            for f in spared {
+                assert!(rpms.join(f).exists(), "sr{sub}: {f} is the patched build and must survive");
+            }
+            for f in current {
+                if sub == 93 {
+                    assert!(rpms.join(f).exists(), "sr93: {f} is what SPECS/93/linux builds and must survive");
+                    assert!(
+                        said.iter().any(|m| m.contains(&format!("kept {f}: SPECS/93/linux/linux.spec builds")) && m.contains("subrelease 93")),
+                        "{said:?}"
+                    );
+                } else {
+                    assert!(!rpms.join(f).exists(), "sr92: SPECS/93/linux does not build here, so {f} shadows the patched kernel");
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    /// The other copy must be readable to keep anything: a Release behind a
+    /// macro, an unknown dist or no subrelease decides nothing.
+    #[test]
+    fn another_copy_keeps_nothing_on_a_guess() {
+        let tmp = crate::safepath::test_base().join(format!("shk-othercopy-{}", std::process::id()));
+        let tree = tmp.join("5.0");
+        let _ = fs::remove_dir_all(&tmp);
+        crate::specresolve::test_release_config(&tree, 93);
+        let own = Path::new("SPECS/92/linux/linux.spec");
+        let d = tree.join("SPECS/93/linux");
+        fs::create_dir_all(&d).unwrap();
+        fs::create_dir_all(tree.join("SPECS/92/linux")).unwrap();
+        fs::write(tree.join(own), "Name: linux\nVersion: 6.12.123\nRelease: 6%{?dist}\n").unwrap();
+        let write = |rel: &str| fs::write(d.join("linux.spec"), format!("%global build_if %{{photon_subrelease}} >= 93\nName:           linux\nVersion:        7.3.9\nRelease:        {rel}\n")).unwrap();
+        write("1%{?dist}");
+        assert_eq!(other_copy_building(&tree, own, Some(93), "linux", "7.3.9", "1.ph5").as_deref(), Some("SPECS/93/linux/linux.spec"));
+        assert_eq!(other_copy_building(&tree, own, None, "linux", "7.3.9", "1.ph5"), None, "no subrelease");
+        assert_eq!(other_copy_building(&tree, own, Some(93), "linux", "7.3.9", "1.ph6"), None, "another dist");
+        assert_eq!(other_copy_building(&tree, own, Some(93), "linux-esx", "7.3.9", "1.ph5"), None, "not its package");
+        assert_eq!(other_copy_building(&tree, own, Some(93), "linux", "7.3.9", "2.ph5"), None, "not its release");
+        // the patched spec itself is no "other" copy
+        assert_eq!(other_copy_building(&tree, own, Some(93), "linux", "6.12.123", "6.ph5"), None);
+        write("%{kernel_release}%{?dist}");
+        assert_eq!(other_copy_building(&tree, own, Some(93), "linux", "7.3.9", "1.ph5"), None, "a Release behind a macro");
         let _ = fs::remove_dir_all(&tmp);
     }
 
