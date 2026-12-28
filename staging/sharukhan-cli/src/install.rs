@@ -38,11 +38,17 @@ pub struct Facts {
     /// console because the menu boots on its own, else
     /// [`crate::console::Outcome::fact`].
     pub boot_menu: String,
+    /// Seconds the boot wait spent with WSL interop down (written only when
+    /// non-zero): the cause a `timeout-interop` result names.
+    pub interop_down: u64,
 }
 
 pub const INSTALLED: &str = "installed";
 pub const ERROR_1011: &str = "error1011";
 pub const TIMEOUT: &str = "timeout";
+/// The wait reached its wall-clock ceiling while WSL interop to Windows was
+/// down: nothing about the guest is known, which is not a failed install.
+pub const TIMEOUT_INTEROP: &str = "timeout-interop";
 
 pub fn facts_path(dir: &Path) -> PathBuf {
     dir.join("mc-facts.env")
@@ -52,10 +58,11 @@ pub fn facts_path(dir: &Path) -> PathBuf {
 /// contract between two phases, and an operator reads it with `cat`.
 pub fn write_facts(dir: &Path, f: &Facts) -> Result<(), String> {
     let p = facts_path(dir);
+    let down = if f.interop_down > 0 { format!("MC_INTEROP_DOWN={}\n", f.interop_down) } else { String::new() };
     fs::write(
         &p,
         format!(
-            "MC_INSTALL_RESULT={}\nMC_GUEST_IP={}\nMC_BOOT_MENU={}\n",
+            "MC_INSTALL_RESULT={}\nMC_GUEST_IP={}\nMC_BOOT_MENU={}\n{down}",
             f.install_result, f.guest_ip, f.boot_menu
         ),
     )
@@ -70,6 +77,7 @@ pub fn read_facts(dir: &Path) -> Option<Facts> {
             Some(("MC_INSTALL_RESULT", v)) => f.install_result = v.trim().to_string(),
             Some(("MC_GUEST_IP", v)) => f.guest_ip = v.trim().to_string(),
             Some(("MC_BOOT_MENU", v)) => f.boot_menu = v.trim().to_string(),
+            Some(("MC_INTEROP_DOWN", v)) => f.interop_down = v.trim().parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -151,6 +159,143 @@ fn is_ssh_banner(b: &[u8]) -> bool {
     b.starts_with(b"SSH-")
 }
 
+/// What one look at an installing guest found.
+#[derive(Debug, Clone, PartialEq)]
+enum Seen {
+    /// The installed system is up; its address when the signal named one.
+    Installed(String),
+    Error1011,
+    Nothing,
+    /// The wall-clock ceiling passed: WSL interop was down for so long that
+    /// discounting it any further would wait without end.
+    InteropCeiling,
+}
+
+/// The wall-clock ceiling of a boot wait of `budget`: the budget plus the
+/// longest one Windows call already waits for interop before it gives up
+/// (crate::vm::INTEROP_ATTEMPTS pauses of crate::vm::interop_pause, 24 h).
+/// An outage the harness would sit out within a single call is discounted
+/// in full; one that outlasts even that has made every Windows call give up
+/// already, and waiting longer cannot learn anything.
+fn interop_ceiling(budget: std::time::Duration) -> std::time::Duration {
+    budget + crate::vm::interop_pause() * crate::vm::INTEROP_ATTEMPTS
+}
+
+/// What the boot wait reads about WSL interop: this thread's running total
+/// of outage (crate::vm::interop_outage), and whether its latest Windows
+/// call gave up with interop down (crate::vm::interop_down).
+struct Interop<'a> {
+    outage: &'a dyn Fn() -> std::time::Duration,
+    down: &'a dyn Fn() -> bool,
+}
+
+/// One look at the guest, logging what it found.
+type Look<'a> = dyn FnMut(&mut dyn FnMut(&str)) -> Seen + 'a;
+
+/// How often the boot-from-disk wait looks.
+const POLL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The boot-from-disk wait: `look` every `poll` until it sees an outcome or
+/// `budget` is spent. Returns what it saw and the interop outage it did not
+/// count.
+///
+/// Time WSL interop to Windows was down (`outage`: this thread's running
+/// total, crate::vm::interop_outage) does not count against `budget`. The
+/// guest goes on booting while the host cannot ask it, and on 2026-12-27 k16
+/// installed in 3 minutes and booted off disk, while two vmrun retries of
+/// 1200s each inside ONE look spent the whole 2400s: the wait ended without
+/// looking again and recorded an install timeout. For the same reason a
+/// spent budget is looked at once more before it is called a timeout - the
+/// last look may have sat through an outage and ended past it.
+///
+/// The discount is bounded by `ceiling`, a wall-clock limit: an outage that
+/// never ends would otherwise book every look as outage and wait forever.
+/// Past it the wait looks once more only if interop is back (`down` false:
+/// the latest Windows call ran), so that look cannot block for another
+/// outage, and returns what it sees. While interop is still down it ends
+/// without a look and reports [`Seen::InteropCeiling`].
+// The clock, the outage total, the sleep and the look are separate seams on
+// purpose: each is what a test replaces.
+#[allow(clippy::too_many_arguments)]
+fn wait_for_boot(
+    budget: std::time::Duration,
+    ceiling: std::time::Duration,
+    poll: std::time::Duration,
+    elapsed: &dyn Fn() -> std::time::Duration,
+    interop: &Interop,
+    sleep: &mut dyn FnMut(std::time::Duration),
+    look: &mut Look,
+    log: &mut dyn FnMut(&str),
+) -> (Seen, std::time::Duration) {
+    let outage = interop.outage;
+    let out0 = outage();
+    let mut reported = std::time::Duration::ZERO;
+    // Budget spent and the latest look ended with interop still down: that
+    // look learnt nothing, and another would only sit through the outage.
+    let gave_up = |log: &mut dyn FnMut(&str), total: std::time::Duration| {
+        log(&format!(
+            "stopped waiting after {}s: the {}s budget is spent ({}s of WSL interop outage not counted) and interop is still down",
+            elapsed().as_secs(),
+            budget.as_secs(),
+            total.as_secs()
+        ));
+        (Seen::InteropCeiling, total)
+    };
+    loop {
+        let down = outage().saturating_sub(out0);
+        if down > reported {
+            log(&format!(
+                "WSL interop was down for {}s so far; the boot wait does not count it ({}s of {}s spent)",
+                down.as_secs(),
+                elapsed().saturating_sub(down).as_secs(),
+                budget.as_secs()
+            ));
+            reported = down;
+        }
+        if elapsed().saturating_sub(down) >= budget {
+            if (interop.down)() {
+                return gave_up(log, down);
+            }
+            // one look more: the last one may have sat through an outage
+            let seen = look(log);
+            let total = outage().saturating_sub(out0);
+            return match seen {
+                Seen::Nothing if (interop.down)() => gave_up(log, total),
+                seen => (seen, total),
+            };
+        }
+        if elapsed() >= ceiling {
+            if (interop.down)() {
+                log(&format!(
+                    "stopped waiting after {}s: WSL interop was down for {}s of them and still is, past the ceiling of {}s",
+                    elapsed().as_secs(),
+                    down.as_secs(),
+                    ceiling.as_secs()
+                ));
+                return (Seen::InteropCeiling, down);
+            }
+            // interop came back during the latest look: one last look
+            // cannot block on it, and says what the guest really did
+            log(&format!(
+                "past the ceiling of {}s after {}s of WSL interop outage; interop answers again, looking once more",
+                ceiling.as_secs(),
+                down.as_secs()
+            ));
+            let seen = look(log);
+            let total = outage().saturating_sub(out0);
+            return match seen {
+                Seen::Nothing if (interop.down)() => (Seen::InteropCeiling, total),
+                seen => (seen, total),
+            };
+        }
+        sleep(poll);
+        match look(log) {
+            Seen::Nothing => {}
+            seen => return (seen, outage().saturating_sub(out0)),
+        }
+    }
+}
+
 pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Facts, String> {
     if !vmrow.vmx.is_file() {
         return Err(format!(
@@ -230,6 +375,7 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
             install_result: "waiting".into(),
             guest_ip: String::new(),
             boot_menu,
+            interop_down: 0,
         });
     }
 
@@ -241,7 +387,6 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         "waiting up to {}s for the guest to boot off disk",
         o.timeout_sec
     ));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(o.timeout_sec);
     // Bound for the lease signal. Taken BEFORE the guest can lease anything,
     // so a lease left in the file by a previous run of this row - same MAC,
     // same hostname - can never be read as this install finishing.
@@ -252,9 +397,9 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         install_result: TIMEOUT.into(),
         guest_ip: String::new(),
         boot_menu,
+        interop_down: 0,
     };
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_secs(15));
+    let mut look = |log: &mut dyn FnMut(&str)| -> Seen {
         let size = fs::metadata(&vmrow.serial).map(|m| m.len()).unwrap_or(0);
         if size == last_size {
             stalled += 1;
@@ -264,13 +409,9 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         last_size = size;
 
         let text = serial::read_clean(&vmrow.serial);
-        // Two independent completion signals, because either alone is fragile:
-        //  (a) the boot source moves from the installer live env to the disk.
-        //      Only visible if the INSTALLED system also has a serial console,
-        //      which the kickstart arranges - a stock target is silent here.
-        //  (b) the guest answers as a booted machine. open-vm-tools is in the
-        //      minimal package set, so a reachable IP means the install
-        //      finished and the target came up on its own.
+        // Independent completion signals, because each alone is fragile. The
+        // ones that need no Windows tool come first: they still read while
+        // WSL interop is down, and vmrun then answers nothing for minutes.
         //  (c) the host's DHCP server hands this row's MAC a lease under the
         //      VM's own hostname. The live installer leases under
         //      `photon-installer`, so the two boot sources are distinguishable,
@@ -285,9 +426,7 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
                     "{} leased {ip} under its own hostname: the installed system is up",
                     vmrow.name
                 ));
-                facts.guest_ip = ip;
-                facts.install_result = INSTALLED.into();
-                break;
+                return Seen::Installed(ip);
             }
         }
         //  (d) the row's reserved address answers SSH. Static rows take no
@@ -299,23 +438,30 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
                 "{} answers SSH at its reserved address {}: the installed system is up",
                 vmrow.name, vmrow.reserved_ip
             ));
-            facts.guest_ip = vmrow.reserved_ip.clone();
-            facts.install_result = INSTALLED.into();
-            break;
+            return Seen::Installed(vmrow.reserved_ip.clone());
         }
+        //  (a) the boot source moves from the installer live env to the disk.
+        //      Only visible if the INSTALLED system also has a serial console,
+        //      which the kickstart arranges - a stock target is silent here.
         if serial::count(&text, "root=PARTUUID=") > 0 {
-            facts.install_result = INSTALLED.into();
-            break;
+            return Seen::Installed(String::new());
         }
+        //  (e) the installed system's own login prompt on the console: its
+        //      hostname, not the installer's. A quiet kernel line keeps (a)
+        //      off the console; the getty still prints (k16, gate 57).
+        if serial::login_prompt(&text, &vmrow.name) {
+            log(&format!("{} shows its own login prompt on the serial console: the installed system is up", vmrow.name));
+            return Seen::Installed(String::new());
+        }
+        //  (b) the guest answers as a booted machine. open-vm-tools is in the
+        //      minimal package set, so a reachable IP means the install
+        //      finished and the target came up on its own.
         if let Some(ip) = vmware::guest_ip(&cfg.vmrun, &vmx_win, false) {
             log(&format!("guest reachable at {ip}"));
-            facts.guest_ip = ip;
-            facts.install_result = INSTALLED.into();
-            break;
+            return Seen::Installed(ip);
         }
         if serial::count(&text, "Error(1011)") > 0 {
-            facts.install_result = ERROR_1011.into();
-            break;
+            return Seen::Error1011;
         }
         // A long quiet stretch is not proof of a stall - no growth is not by
         // itself a hang - so this only reports, never aborts.
@@ -348,16 +494,50 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
                 },
             ));
         }
+        Seen::Nothing
+    };
+    let base = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(o.timeout_sec);
+    let (seen, outage) = wait_for_boot(
+        budget,
+        interop_ceiling(budget),
+        POLL,
+        &|| base.elapsed(),
+        &Interop { outage: &vm::interop_outage, down: &vm::interop_down },
+        &mut |d| std::thread::sleep(d),
+        &mut look,
+        log,
+    );
+    match seen {
+        Seen::Installed(ip) => {
+            facts.install_result = INSTALLED.into();
+            facts.guest_ip = ip;
+        }
+        Seen::Error1011 => facts.install_result = ERROR_1011.into(),
+        Seen::InteropCeiling => facts.install_result = TIMEOUT_INTEROP.into(),
+        Seen::Nothing => {}
     }
+    facts.interop_down = outage.as_secs();
 
     match facts.install_result.as_str() {
         INSTALLED => log("install completed: guest is booting from disk"),
         ERROR_1011 => log(
             "install FAILED with Error(1011) - a package the installer requested is not on the media",
         ),
-        _ => log(&format!(
+        TIMEOUT_INTEROP => log(&format!(
+            "timed out because WSL interop to Windows was down: {}s of outage against a {}s wait; \
+             the guest's state is unknown, this is no verdict on the install",
+            outage.as_secs(),
+            o.timeout_sec
+        )),
+        _ if outage.is_zero() => log(&format!(
             "timed out after {}s with no boot-from-disk transition",
             o.timeout_sec
+        )),
+        _ => log(&format!(
+            "timed out after {}s with no boot-from-disk transition (and {}s more while WSL interop was down, not counted)",
+            o.timeout_sec,
+            outage.as_secs()
         )),
     }
 
@@ -371,6 +551,283 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake clock: `sleep` and an interop outage inside a look move it.
+    struct Clock {
+        now: std::cell::Cell<std::time::Duration>,
+        outage: std::cell::Cell<std::time::Duration>,
+        /// the latest Windows call gave up on interop
+        down: std::cell::Cell<bool>,
+    }
+
+    impl Clock {
+        fn new() -> Clock {
+            Clock { now: Default::default(), outage: Default::default(), down: Default::default() }
+        }
+        /// `d` passes; `down`: as interop outage, after which the call ran.
+        fn pass(&self, d: std::time::Duration, down: bool) {
+            self.now.set(self.now.get() + d);
+            if down {
+                self.outage.set(self.outage.get() + d);
+            }
+        }
+        /// An outage of `d` that the call gave up on: interop still down.
+        fn give_up(&self, d: std::time::Duration) {
+            self.pass(d, true);
+            self.down.set(true);
+        }
+    }
+
+    const S: fn(u64) -> std::time::Duration = std::time::Duration::from_secs;
+
+    /// k16, gate 57: installed and booted 3 minutes in, while the first look
+    /// that asks vmrun sat through two 1200s interop retries. The outage
+    /// does not count, so the wait goes on looking and sees the guest.
+    #[test]
+    fn an_interop_outage_does_not_spend_the_boot_wait() {
+        let c = Clock::new();
+        let mut looks = 0;
+        let mut lines = Vec::new();
+        let (seen, outage) = wait_for_boot(
+            S(2400),
+            S(2400 + 73 * 1200),
+            S(15),
+            &|| c.now.get(),
+            &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() },
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                if looks == 1 {
+                    // vmrun getGuestIPAddress: interop down, 2 x 1200s
+                    c.pass(S(2410), true);
+                    return Seen::Nothing;
+                }
+                // the guest booted at 3 minutes; the lease is in the file
+                if c.now.get() >= S(180) {
+                    Seen::Installed("192.168.225.72".into())
+                } else {
+                    Seen::Nothing
+                }
+            },
+            &mut |m| lines.push(m.to_string()),
+        );
+        assert_eq!(seen, Seen::Installed("192.168.225.72".into()));
+        assert_eq!(outage, S(2410));
+        assert_eq!(looks, 2, "it looked again right after interop came back");
+        assert!(lines.iter().any(|l| l.contains("WSL interop was down for 2410s") && l.contains("does not count it")), "{lines:?}");
+    }
+
+    /// The negative control: without an outage the budget still ends the
+    /// wait, after one last look, and a guest that never boots times out.
+    #[test]
+    fn without_an_outage_the_budget_holds_and_is_looked_at_once_more() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, outage) = wait_for_boot(
+            S(60),
+            S(60 + 73 * 1200),
+            S(15),
+            &|| c.now.get(),
+            &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() },
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                Seen::Nothing
+            },
+            &mut |_| {},
+        );
+        assert_eq!((seen, outage), (Seen::Nothing, S(0)));
+        assert_eq!(looks, 5, "four polls in 60s, then the last look");
+        assert_eq!(c.now.get(), S(60), "no time beyond the budget was waited");
+    }
+
+    /// The budget is spent during a look that also sat through an outage,
+    /// and the guest booted meanwhile: the last look sees it.
+    #[test]
+    fn a_budget_spent_is_looked_at_once_more() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, _) = wait_for_boot(
+            S(30),
+            S(30 + 73 * 1200),
+            S(15),
+            &|| c.now.get(),
+            &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() },
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                match looks {
+                    // spends the budget for real (a slow look, not an outage)
+                    1 => {
+                        c.pass(S(40), false);
+                        Seen::Nothing
+                    }
+                    _ => Seen::Installed(String::new()),
+                }
+            },
+            &mut |_| {},
+        );
+        assert_eq!(seen, Seen::Installed(String::new()));
+        assert_eq!(looks, 2);
+    }
+
+    /// Interop never comes back: every look books its 24 h of retries as
+    /// outage, so the discounted budget never runs out. The ceiling ends the
+    /// wait, without another look, and names the outage as the cause.
+    #[test]
+    fn a_permanent_outage_ends_at_the_ceiling_with_that_reason() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let mut lines = Vec::new();
+        let ceiling = S(2400 + 73 * 1200);
+        let (seen, outage) = wait_for_boot(
+            S(2400),
+            ceiling,
+            S(15),
+            &|| c.now.get(),
+            &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() },
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                // one Windows call that gives up after 73 x 1200s
+                c.give_up(S(73 * 1200));
+                Seen::Nothing
+            },
+            &mut |m| lines.push(m.to_string()),
+        );
+        assert_eq!(seen, Seen::InteropCeiling);
+        assert!(c.now.get() >= ceiling && c.now.get() < ceiling + S(73 * 1200 + 15), "{:?}", c.now.get());
+        assert!(outage >= S(73 * 1200), "{outage:?}");
+        assert_eq!(looks, 2, "no final look while interop is still down");
+        assert!(lines.iter().any(|l| l.contains("WSL interop was down") && l.contains("past the ceiling")), "{lines:?}");
+        // the ceiling is the budget plus one full interop give-up
+        assert_eq!(interop_ceiling(S(2400)), S(2400) + crate::vm::INTEROP_PAUSE * crate::vm::INTEROP_ATTEMPTS);
+    }
+
+    /// The outage lasted past the ceiling, but interop came back at the end
+    /// of the latest look (the call ran): exactly one final look, and its
+    /// real state is returned.
+    #[test]
+    fn interop_back_at_the_ceiling_gets_one_final_look() {
+        for booted in [true, false] {
+            let c = Clock::new();
+            let mut looks = 0u32;
+            let (seen, outage) = wait_for_boot(
+                S(2400),
+                S(100),
+                S(15),
+                &|| c.now.get(),
+                &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() },
+                &mut |d| c.pass(d, false),
+                &mut |_| {
+                    looks += 1;
+                    if looks == 1 {
+                        // retried through 110s of outage, then the call ran
+                        c.pass(S(110), true);
+                        return Seen::Nothing;
+                    }
+                    if booted {
+                        Seen::Installed("192.168.225.72".into())
+                    } else {
+                        Seen::Nothing
+                    }
+                },
+                &mut |_| {},
+            );
+            assert_eq!(looks, 2, "booted={booted}: one look, then exactly one final one");
+            assert_eq!(outage, S(110));
+            if booted {
+                assert_eq!(seen, Seen::Installed("192.168.225.72".into()));
+            } else {
+                assert_eq!(seen, Seen::Nothing, "interop is up: a plain timeout, not an interop one");
+            }
+        }
+    }
+
+    /// Interop still down at the ceiling: no final look; down again during
+    /// the final look: the outage is the cause after all.
+    #[test]
+    fn interop_still_or_again_down_at_the_ceiling_is_the_interop_ceiling() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, _) = wait_for_boot(S(2400), S(100), S(15), &|| c.now.get(), &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() }, &mut |d| c.pass(d, false), &mut |_| {
+            looks += 1;
+            c.give_up(S(110));
+            Seen::Nothing
+        }, &mut |_| {});
+        assert_eq!((seen, looks), (Seen::InteropCeiling, 1), "still down: no look that could block");
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, _) = wait_for_boot(S(2400), S(100), S(15), &|| c.now.get(), &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() }, &mut |d| c.pass(d, false), &mut |_| {
+            looks += 1;
+            match looks {
+                1 => c.pass(S(110), true),
+                _ => c.give_up(S(1200)),
+            }
+            Seen::Nothing
+        }, &mut |_| {});
+        assert_eq!((seen, looks), (Seen::InteropCeiling, 2));
+    }
+
+    /// The budget is spent by a look that ended with interop still down
+    /// (the call gave up): that look learnt nothing, so the wait ends as an
+    /// interop outcome without another look - never as a plain timeout.
+    #[test]
+    fn a_spent_budget_with_interop_down_is_an_interop_outcome() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let mut lines = Vec::new();
+        let (seen, outage) = wait_for_boot(S(30), S(30 + 73 * 1200), S(15), &|| c.now.get(), &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() }, &mut |d| c.pass(d, false), &mut |_| {
+            looks += 1;
+            c.pass(S(40), false);
+            c.give_up(S(100));
+            Seen::Nothing
+        }, &mut |m| lines.push(m.to_string()));
+        assert_eq!((seen, outage, looks), (Seen::InteropCeiling, S(100), 1));
+        assert!(lines.iter().any(|l| l.contains("budget is spent") && l.contains("interop is still down")), "{lines:?}");
+    }
+
+    /// The post-budget final look gives up on interop: an interop outcome,
+    /// so the row is inconclusive (oracle::row_verdict), not failed.
+    #[test]
+    fn the_final_look_giving_up_on_interop_is_an_interop_outcome() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, outage) = wait_for_boot(S(30), S(30 + 73 * 1200), S(15), &|| c.now.get(), &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() }, &mut |d| c.pass(d, false), &mut |_| {
+            looks += 1;
+            match looks {
+                // spends the budget for real, interop up
+                1 => c.pass(S(40), false),
+                // the final look: interop down, the call gives up
+                _ => c.give_up(S(1200)),
+            }
+            Seen::Nothing
+        }, &mut |_| {});
+        assert_eq!((seen, outage, looks), (Seen::InteropCeiling, S(1200), 2));
+        // and what that makes of the row
+        let d = crate::safepath::test_base().join(format!("sharukhan-inst-fl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let serial = d.join("serial0.log");
+        std::fs::write(&serial, "linux root=/dev/ram0 quiet\nInstaller finished\n").unwrap();
+        let mut ck = crate::evidence::Checks::init(&d, "k16", "20261228T000000Z").unwrap();
+        ck.echo = false;
+        crate::oracle::install(&serial, Some(TIMEOUT_INTEROP), &mut ck);
+        assert_eq!(ck.fail, 0);
+        assert_eq!(
+            crate::oracle::row_verdict(ck.inconclusive.as_deref(), ck.fail, false),
+            crate::oracle::RowVerdict::Inconclusive("interop".into())
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// An outcome ends the wait at once, and Error(1011) is an outcome.
+    #[test]
+    fn an_error_1011_ends_the_wait() {
+        let c = Clock::new();
+        let (seen, _) = wait_for_boot(S(2400), S(2400 + 73 * 1200), S(15), &|| c.now.get(), &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() }, &mut |d| c.pass(d, false), &mut |_| Seen::Error1011, &mut |_| {});
+        assert_eq!(seen, Seen::Error1011);
+        assert_eq!(c.now.get(), S(15));
+    }
 
     /// A bare TCP handshake is not proof of a booted guest. Accepting one
     /// would let any listener on port 22 - a forwarder, a scanner, a stale
@@ -419,6 +876,7 @@ mod tests {
                 install_result: INSTALLED.into(),
                 guest_ip: "192.168.225.43".into(),
                 boot_menu: "left|Enter x1, the screen left the menu 21s after power-on".into(),
+                interop_down: 0,
             },
         )
         .unwrap();
@@ -449,11 +907,13 @@ mod tests {
                 install_result: TIMEOUT.into(),
                 guest_ip: String::new(),
                 boot_menu: "autoboot".into(),
+                interop_down: 2410,
             },
         )
         .unwrap();
         let f = read_facts(&d).unwrap();
         assert_eq!(f.install_result, "timeout");
+        assert_eq!(f.interop_down, 2410, "the outage is a recorded fact too");
         assert!(f.guest_ip.is_empty());
         assert!(read_facts(Path::new("/no/such/vm")).is_none());
         fs::remove_dir_all(&d).ok();

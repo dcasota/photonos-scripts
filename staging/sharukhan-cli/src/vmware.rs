@@ -7,24 +7,37 @@ use std::process::{Command, Output};
 /// to Windows does not answer (only WSL's own "UtilAcceptVsock ... accept4
 /// failed" on stderr counts; the program never ran then). Anything the
 /// program itself returns, success or failure, is returned at once.
+///
+/// The time from the first attempt WSL refused to the start of the one that
+/// ran (or to giving up) is counted as an outage ([`crate::vm::interop_outage`]),
+/// so a wait on the guest that called this does not spend its timeout on it.
 pub fn win_output(program: &Path, args: &[&str]) -> std::io::Result<Output> {
+    let t0 = std::time::Instant::now();
     let mut attempt = 0;
     loop {
         attempt += 1;
+        let at = std::time::Instant::now();
         let out = Command::new(program).args(args).output()?;
-        if out.status.success()
-            || !crate::vm::interop_unavailable(&out.stderr)
-            || attempt >= crate::vm::INTEROP_ATTEMPTS
-        {
+        let down = !out.status.success() && crate::vm::interop_unavailable(&out.stderr);
+        if !down {
+            if attempt > 1 {
+                crate::vm::add_interop_outage(at.duration_since(t0));
+            }
+            crate::vm::set_interop_down(false);
+            return Ok(out);
+        }
+        if attempt >= crate::vm::INTEROP_ATTEMPTS {
+            crate::vm::add_interop_outage(t0.elapsed());
+            crate::vm::set_interop_down(true);
             return Ok(out);
         }
         eprintln!(
             "[mc] {}: WSL interop to Windows did not answer (attempt {attempt}/{}); retrying in {}s",
             program.file_name().unwrap_or_default().to_string_lossy(),
             crate::vm::INTEROP_ATTEMPTS,
-            crate::vm::INTEROP_PAUSE.as_secs()
+            crate::vm::interop_pause().as_secs()
         );
-        std::thread::sleep(crate::vm::INTEROP_PAUSE);
+        std::thread::sleep(crate::vm::interop_pause());
     }
 }
 
@@ -301,6 +314,44 @@ mod stop_tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
+    }
+
+    /// The time WSL interop kept a Windows tool from running is counted as
+    /// an outage; a tool that ran at once, or failed on its own, adds none.
+    #[test]
+    fn an_interop_outage_is_measured_and_counted() {
+        let d = crate::safepath::test_base().join(format!("shk-interop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let script = d.join("vmrun");
+        // the first two calls never "ran": WSL's own line, as on 2026-12-27
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nn=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}\n\
+                 if [ $n -le 2 ]; then echo '<3>WSL (27640 - ) ERROR: UtilAcceptVsock:273: accept4 failed 110' >&2; exit 1; fi\n\
+                 if [ \"$3\" = fail ]; then echo 'Error: vmrun itself' ; exit 255; fi\n\
+                 echo 'Total running VMs: 0'\n",
+                c = d.join("count").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::vm::set_test_interop_pause(Some(std::time::Duration::from_millis(300)));
+        let before = crate::vm::interop_outage();
+        let out = win_output(&script, &["-T", "ws", "list"]).unwrap();
+        assert!(out.status.success());
+        assert!(!crate::vm::interop_down(), "the call ran: interop is up");
+        let outage = crate::vm::interop_outage() - before;
+        assert!(outage >= std::time::Duration::from_millis(600), "two pauses: {outage:?}");
+        assert!(outage < std::time::Duration::from_secs(10), "{outage:?}");
+        // it answers now: no more outage, whatever vmrun itself says
+        let before = crate::vm::interop_outage();
+        assert!(win_output(&script, &["-T", "ws", "list"]).unwrap().status.success());
+        assert!(!win_output(&script, &["-T", "ws", "fail"]).unwrap().status.success());
+        assert_eq!(crate::vm::interop_outage(), before);
+        crate::vm::set_test_interop_pause(None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

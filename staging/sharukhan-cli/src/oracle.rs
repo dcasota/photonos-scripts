@@ -551,6 +551,43 @@ fn initrd_module_dirs(initrd: &Path) -> Result<(Vec<String>, usize), String> {
 
 // ---- B. install phase, from the serial log ------------------------------
 
+/// The check that marks a row inconclusive; its actual value is the cause
+/// (`interop`), which `report` shows.
+pub const INCONCLUSIVE_CHECK: &str = "install.inconclusive";
+
+/// What a row comes to, decided from its recorded checks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowVerdict {
+    Passed,
+    Failed,
+    /// Neither passed nor failed; the cause is the INCONCLUSIVE_CHECK's actual
+    /// value (`interop`).
+    Inconclusive(String),
+}
+
+/// The one rule `run` and `report` both judge a row by. `inconclusive` is
+/// the actual value of the row's INCONCLUSIVE_CHECK, if it recorded one;
+/// `failed` counts its failed checks; `completed` is whether the install
+/// completed, which `run` knows and `report` judges by the checks alone.
+///
+/// A failed check is a verdict on the media whatever else is unknown: the
+/// row FAILS. The marker is recorded only when the boot wait ended with WSL
+/// interop down AND nothing showed the guest booting (`install`), and then
+/// install.booted_from_disk is recorded as unknown, not failed - so a row
+/// is inconclusive only when no check actually failed. A row whose serial
+/// log shows the boot carries no marker and is judged normally.
+pub fn row_verdict(inconclusive: Option<&str>, failed: usize, completed: bool) -> RowVerdict {
+    if failed > 0 {
+        RowVerdict::Failed
+    } else if let Some(cause) = inconclusive {
+        RowVerdict::Inconclusive(cause.to_string())
+    } else if completed {
+        RowVerdict::Passed
+    } else {
+        RowVerdict::Failed
+    }
+}
+
 /// `install_result` is what the install phase OBSERVED, not a re-derivation.
 /// Passing it in is the fix for a false k01 FAIL(2): the installed system is
 /// serial-silent unless the kickstart's grub edit takes, so `root=PARTUUID=`
@@ -619,12 +656,31 @@ pub fn install(serial_path: &Path, install_result: Option<&str>, c: &mut Checks)
     } else {
         "no"
     };
-    c.expect(
-        "install.booted_from_disk",
-        "yes",
-        booted,
-        "root=PARTUUID= in serial, or the guest answered as a booted machine",
-    );
+    if booted == "no" && install_result == Some(crate::install::TIMEOUT_INTEROP) {
+        // The wait ended because WSL interop to Windows stayed down: whether
+        // the guest booted is unknown, which is no FAIL of the install.
+        c.check(
+            "install.booted_from_disk",
+            Status::Info,
+            "yes",
+            "unknown",
+            "not observed: WSL interop to Windows was down when the boot wait ended",
+        );
+        c.check(
+            INCONCLUSIVE_CHECK,
+            Status::Info,
+            "",
+            "interop",
+            "the row is inconclusive, neither passed nor failed (install timeout-interop)",
+        );
+    } else {
+        c.expect(
+            "install.booted_from_disk",
+            "yes",
+            booted,
+            "root=PARTUUID= in serial, or the guest answered as a booted machine",
+        );
+    }
 
     let ansfail = serial::count(&text, "AssertionError");
     c.expect(
@@ -1654,11 +1710,54 @@ mod tests {
         install(&serial, None, &mut c);
         assert_eq!(status_of(&c, "install.booted_from_disk"), "fail");
 
+        // interop down when the wait ended: unknown, not FAIL, and marked
+        let mut c = checks(&d);
+        install(&serial, Some("timeout-interop"), &mut c);
+        assert_eq!(status_of(&c, "install.booted_from_disk"), "info");
+        assert_eq!(status_of(&c, INCONCLUSIVE_CHECK), "info");
+        let mut c = checks(&d);
+        install(&serial, Some("timeout"), &mut c);
+        assert_eq!(status_of(&c, "install.booted_from_disk"), "fail", "a plain timeout still fails");
+
         // The serial marker alone is sufficient too - either proof will do.
         std::fs::write(&serial, "linux root=PARTUUID=abc console=ttyS0\n").unwrap();
         let mut c = checks(&d);
         install(&serial, None, &mut c);
         assert_eq!(status_of(&c, "install.booted_from_disk"), "pass");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The one rule run and report judge a row by. Inconclusive only when
+    /// the marker is there AND no check really failed; a real failure is
+    /// never hidden by an interop outage; a booted guest (serial shows it)
+    /// carries no marker and is judged normally.
+    #[test]
+    fn a_row_is_inconclusive_only_when_no_check_failed() {
+        let d = scratch("verdict");
+        let serial = d.join("serial0.log");
+        let judge = |c: &Checks| row_verdict(c.inconclusive.as_deref(), c.fail, false);
+
+        // k16: nothing seen, interop down - inconclusive
+        std::fs::write(&serial, "linux root=/dev/ram0 quiet\nInstaller finished\n").unwrap();
+        let mut c = checks(&d);
+        install(&serial, Some("timeout-interop"), &mut c);
+        assert_eq!((c.fail, judge(&c)), (0, RowVerdict::Inconclusive("interop".into())));
+
+        // the same outage, but the installer asserted: a media failure, FAILED
+        std::fs::write(&serial, "linux root=/dev/ram0 quiet\nAssertionError: returncode 2\n").unwrap();
+        let mut c = checks(&d);
+        install(&serial, Some("timeout-interop"), &mut c);
+        assert!(c.inconclusive.is_some() && c.failed == ["install.ansible_no_assert"], "{:?}", c.failed);
+        assert_eq!(judge(&c), RowVerdict::Failed);
+
+        // serial shows the boot: no marker, judged normally
+        std::fs::write(&serial, "linux root=PARTUUID=abc console=ttyS0\n").unwrap();
+        let mut c = checks(&d);
+        install(&serial, Some("timeout-interop"), &mut c);
+        assert_eq!(c.inconclusive, None);
+        assert_eq!(status_of(&c, "install.booted_from_disk"), "pass");
+        assert_eq!(judge(&c), RowVerdict::Failed, "the install did not complete");
+        assert_eq!(row_verdict(None, 0, true), RowVerdict::Passed);
         std::fs::remove_dir_all(&d).ok();
     }
 

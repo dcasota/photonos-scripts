@@ -31,6 +31,7 @@ mod config;
 mod console;
 mod des;
 mod disk;
+mod exclusion;
 mod escalate;
 mod secret;
 mod service;
@@ -1652,69 +1653,19 @@ fn cmd_findings(cfg: &config::Config, severity: Option<&str>) -> Result<(), Stri
 fn cmd_report(cfg: &config::Config, only: Option<&str>) -> Result<(), String> {
     let all = matrix::rows(cfg)?;
     let sel = matrix::select(&all, only)?;
-    let mut out = String::new();
-    macro_rules! line {
-        ($($a:tt)*) => {{ let l = format!($($a)*); println!("{l}"); out.push_str(&l); out.push('\n'); }};
+    // the exclusions `run` applies; a problem with one (other than a file
+    // that does not parse) is a warning, listed under the table
+    let (exclusions, warnings) = exclusion::load_for_report(cfg, &all, &sel)?;
+    for w in &warnings {
+        eprintln!("sharukhan: {w}");
     }
-    line!(
-        "  {:<5} {:<8} {:<7} {:<5} {:<6} {:<10} {:<8} {:<28} {}",
-        "ID",
-        "ISO",
-        "POI",
-        "STIG",
-        "FS",
-        "DOC",
-        "RESULT",
-        "EVIDENCE",
-        "FAILED CHECKS"
+    let out = report::render(
+        &sel,
+        &|id| report::read(&cfg.results_dir, id),
+        &|p| exclusion::in_force(&exclusions, &p.iso_key()).map(|d| d.label()),
+        &warnings,
     );
-    let (mut run, mut failing) = (0, 0);
-    for p in &sel {
-        match report::read(&cfg.results_dir, &p.id) {
-            Some(o) => {
-                run += 1;
-                if o.fail > 0 {
-                    failing += 1;
-                }
-                let verdict = if o.fail == 0 {
-                    format!("{} pass", o.pass)
-                } else {
-                    format!("{} FAIL", o.fail)
-                };
-                line!(
-                    "  {:<5} {:<8} {:<7} {:<5} {:<6} {:<10} {:<8} {:<28} {}",
-                    p.id,
-                    p.iso_type,
-                    p.poi,
-                    p.stig,
-                    p.fs,
-                    p.doc,
-                    verdict,
-                    if o.stamp.is_empty() {
-                        "-"
-                    } else {
-                        o.stamp.as_str()
-                    },
-                    o.failed_checks.join(", ")
-                );
-            }
-            None => line!(
-                "  {:<5} {:<8} {:<7} {:<5} {:<6} {:<10} {:<8} {:<28} -",
-                p.id,
-                p.iso_type,
-                p.poi,
-                p.stig,
-                p.fs,
-                p.doc,
-                "not run",
-                "-"
-            ),
-        }
-    }
-    line!(
-        "\n{run} of {} permutation(s) have results; {failing} with failing checks",
-        sel.len()
-    );
+    print!("{out}");
 
     // Timestamped, so a report never overwrites the one it should be compared
     // against; report-latest.txt is the moving pointer.

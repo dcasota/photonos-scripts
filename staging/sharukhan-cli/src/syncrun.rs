@@ -929,11 +929,27 @@ fn gate(ctx: &Ctx) -> Result<Outcome, String> {
     if let Some(s) = since.as_deref() {
         a.extend(["--reuse-since", s]);
     }
+    let log = ctx.dir.join("GATE.log");
+    let from = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
     if child(ctx, "GATE", &a)? {
-        Ok(Outcome::Done("every admissible row passed".into()))
+        // the run's own summary: it names the groups excluded by decision,
+        // which passed nothing and must not read as passed here either
+        let text = fs::read(&log).map(|b| String::from_utf8_lossy(&b[(from as usize).min(b.len())..]).into_owned()).unwrap_or_default();
+        Ok(Outcome::Done(gate_summary(&text)))
     } else {
         Ok(Outcome::NeedsDecision("the gate has failures, see GATE.log and the run's report".into()))
     }
+}
+
+/// What a passed gate says: the run's summary line when it names groups
+/// excluded by decision, else that every admissible row passed.
+fn gate_summary(run_output: &str) -> String {
+    run_output
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("every admissible row passed; ") && l.contains("excluded by decision"))
+        .map(str::to_string)
+        .unwrap_or_else(|| "every admissible row passed".into())
 }
 
 /// When this run's FASTLOOP started, as a `YYYYMMDDTHHMMSSZ` stamp; None
@@ -2381,6 +2397,17 @@ pub fn cli(args: &[String]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A passed gate with excluded groups says so; it never claims they passed.
+    #[test]
+    fn a_passed_gate_names_the_groups_excluded_by_decision() {
+        assert_eq!(gate_summary("job 9 done: 35 of 35 admissible row(s) attempted\n"), "every admissible row passed");
+        let s = gate_summary(
+            "media\n  EXCLUDED minimal/2.8/equivalent/sr90 excluded by decision (2026-12-27): FIPS; 2 row(s) not run\n\
+             every admissible row passed; 1 ISO group(s) excluded by decision, their rows not run and neither passed nor failed: x [e01,e02] (r)\n",
+        );
+        assert!(s.starts_with("every admissible row passed; 1 ISO group(s) excluded by decision") && s.contains("e01,e02"), "{s}");
+    }
 
     #[test]
     fn output_an_earlier_gitignore_declared_is_explained_and_a_hand_edit_is_not() {

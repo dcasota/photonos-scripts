@@ -231,6 +231,21 @@ pub fn run(
     // Windows binary, so it is asked with the WINDOWS path - handed a
     // /mnt/c/... argument it names a file it cannot open and answers nothing,
     // which is indistinguishable from a guest that has not booted.
+    // The boot wait ended with WSL interop down and nothing seen (the oracle
+    // marked the row inconclusive): while interop is still down vmrun cannot
+    // answer - asking it would only sit through another outage - and an
+    // address nobody could ask for is unknown, not missing.
+    if ip.is_empty() && c.inconclusive.is_some() && crate::vm::interop_down() {
+        c.check(
+            "guest.ip",
+            Status::Info,
+            "discovered",
+            "unknown",
+            "not asked: WSL interop to Windows is down, vmrun cannot answer",
+        );
+        log(&c.summary());
+        return Ok(Verified { checks: c, harvest });
+    }
     if ip.is_empty() {
         if let Ok(vmx_win) = winpath::win_path_checked(&cfg.vmx_path(&p.id).to_string_lossy()) {
             if let Some(found) = vmware::guest_ip(&cfg.vmrun, &vmx_win, true) {
