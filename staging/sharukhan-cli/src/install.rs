@@ -43,6 +43,9 @@ pub struct Facts {
 pub const INSTALLED: &str = "installed";
 pub const ERROR_1011: &str = "error1011";
 pub const TIMEOUT: &str = "timeout";
+/// The wait reached its wall-clock ceiling while WSL interop to Windows was
+/// down: nothing about the guest is known, which is not a failed install.
+pub const TIMEOUT_INTEROP: &str = "timeout-interop";
 
 pub fn facts_path(dir: &Path) -> PathBuf {
     dir.join("mc-facts.env")
@@ -158,6 +161,19 @@ enum Seen {
     Installed(String),
     Error1011,
     Nothing,
+    /// The wall-clock ceiling passed: WSL interop was down for so long that
+    /// discounting it any further would wait without end.
+    InteropCeiling,
+}
+
+/// The wall-clock ceiling of a boot wait of `budget`: the budget plus the
+/// longest one Windows call already waits for interop before it gives up
+/// (crate::vm::INTEROP_ATTEMPTS pauses of crate::vm::interop_pause, 24 h).
+/// An outage the harness would sit out within a single call is discounted
+/// in full; one that outlasts even that has made every Windows call give up
+/// already, and waiting longer cannot learn anything.
+fn interop_ceiling(budget: std::time::Duration) -> std::time::Duration {
+    budget + crate::vm::interop_pause() * crate::vm::INTEROP_ATTEMPTS
 }
 
 /// One look at the guest, logging what it found.
@@ -178,8 +194,17 @@ const POLL: std::time::Duration = std::time::Duration::from_secs(15);
 /// looking again and recorded an install timeout. For the same reason a
 /// spent budget is looked at once more before it is called a timeout - the
 /// last look may have sat through an outage and ended past it.
+///
+/// The discount is bounded by `ceiling`, a wall-clock limit: an outage that
+/// never ends would otherwise book every look as outage and wait forever.
+/// Past it the wait ends without another look (one could block for another
+/// outage) and reports [`Seen::InteropCeiling`].
+// The clock, the outage total, the sleep and the look are separate seams on
+// purpose: each is what a test replaces.
+#[allow(clippy::too_many_arguments)]
 fn wait_for_boot(
     budget: std::time::Duration,
+    ceiling: std::time::Duration,
     poll: std::time::Duration,
     elapsed: &dyn Fn() -> std::time::Duration,
     outage: &dyn Fn() -> std::time::Duration,
@@ -202,6 +227,15 @@ fn wait_for_boot(
         }
         if elapsed().saturating_sub(down) >= budget {
             break;
+        }
+        if elapsed() >= ceiling {
+            log(&format!(
+                "stopped waiting after {}s: WSL interop was down for {}s of them, past the ceiling of {}s",
+                elapsed().as_secs(),
+                down.as_secs(),
+                ceiling.as_secs()
+            ));
+            return (Seen::InteropCeiling, down);
         }
         sleep(poll);
         match look(log) {
@@ -412,8 +446,10 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         Seen::Nothing
     };
     let base = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(o.timeout_sec);
     let (seen, outage) = wait_for_boot(
-        std::time::Duration::from_secs(o.timeout_sec),
+        budget,
+        interop_ceiling(budget),
         POLL,
         &|| base.elapsed(),
         &vm::interop_outage,
@@ -427,6 +463,7 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
             facts.guest_ip = ip;
         }
         Seen::Error1011 => facts.install_result = ERROR_1011.into(),
+        Seen::InteropCeiling => facts.install_result = TIMEOUT_INTEROP.into(),
         Seen::Nothing => {}
     }
 
@@ -435,6 +472,12 @@ pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Res
         ERROR_1011 => log(
             "install FAILED with Error(1011) - a package the installer requested is not on the media",
         ),
+        TIMEOUT_INTEROP => log(&format!(
+            "timed out because WSL interop to Windows was down: {}s of outage against a {}s wait; \
+             the guest's state is unknown, this is no verdict on the install",
+            outage.as_secs(),
+            o.timeout_sec
+        )),
         _ if outage.is_zero() => log(&format!(
             "timed out after {}s with no boot-from-disk transition",
             o.timeout_sec
@@ -487,6 +530,7 @@ mod tests {
         let mut lines = Vec::new();
         let (seen, outage) = wait_for_boot(
             S(2400),
+            S(2400 + 73 * 1200),
             S(15),
             &|| c.now.get(),
             &|| c.outage.get(),
@@ -521,6 +565,7 @@ mod tests {
         let mut looks = 0u32;
         let (seen, outage) = wait_for_boot(
             S(60),
+            S(60 + 73 * 1200),
             S(15),
             &|| c.now.get(),
             &|| c.outage.get(),
@@ -544,6 +589,7 @@ mod tests {
         let mut looks = 0u32;
         let (seen, _) = wait_for_boot(
             S(30),
+            S(30 + 73 * 1200),
             S(15),
             &|| c.now.get(),
             &|| c.outage.get(),
@@ -565,11 +611,44 @@ mod tests {
         assert_eq!(looks, 2);
     }
 
+    /// Interop never comes back: every look books its 24 h of retries as
+    /// outage, so the discounted budget never runs out. The ceiling ends the
+    /// wait, without another look, and names the outage as the cause.
+    #[test]
+    fn a_permanent_outage_ends_at_the_ceiling_with_that_reason() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let mut lines = Vec::new();
+        let ceiling = S(2400 + 73 * 1200);
+        let (seen, outage) = wait_for_boot(
+            S(2400),
+            ceiling,
+            S(15),
+            &|| c.now.get(),
+            &|| c.outage.get(),
+            &mut |d| c.pass(d, false),
+            &mut |_| {
+                looks += 1;
+                // one Windows call that gives up after 73 x 1200s
+                c.pass(S(73 * 1200), true);
+                Seen::Nothing
+            },
+            &mut |m| lines.push(m.to_string()),
+        );
+        assert_eq!(seen, Seen::InteropCeiling);
+        assert!(c.now.get() >= ceiling && c.now.get() < ceiling + S(73 * 1200 + 15), "{:?}", c.now.get());
+        assert!(outage >= S(73 * 1200), "{outage:?}");
+        assert!((1..=2).contains(&looks), "{looks}");
+        assert!(lines.iter().any(|l| l.contains("WSL interop was down") && l.contains("past the ceiling")), "{lines:?}");
+        // the ceiling is the budget plus one full interop give-up
+        assert_eq!(interop_ceiling(S(2400)), S(2400) + crate::vm::INTEROP_PAUSE * crate::vm::INTEROP_ATTEMPTS);
+    }
+
     /// An outcome ends the wait at once, and Error(1011) is an outcome.
     #[test]
     fn an_error_1011_ends_the_wait() {
         let c = Clock::new();
-        let (seen, _) = wait_for_boot(S(2400), S(15), &|| c.now.get(), &|| c.outage.get(), &mut |d| c.pass(d, false), &mut |_| Seen::Error1011, &mut |_| {});
+        let (seen, _) = wait_for_boot(S(2400), S(2400 + 73 * 1200), S(15), &|| c.now.get(), &|| c.outage.get(), &mut |d| c.pass(d, false), &mut |_| Seen::Error1011, &mut |_| {});
         assert_eq!(seen, Seen::Error1011);
         assert_eq!(c.now.get(), S(15));
     }
