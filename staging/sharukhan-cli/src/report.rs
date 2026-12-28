@@ -122,14 +122,18 @@ pub fn render(
             ("excluded".to_string(), why)
         } else if let Some(o) = &o {
             run += 1;
-            if let Some(cause) = &o.inconclusive {
-                unsure += 1;
-                (format!("inconclusive ({cause})"), o.failed_checks.join(", "))
-            } else if o.fail > 0 {
-                failing += 1;
-                (format!("{} FAIL", o.fail), o.failed_checks.join(", "))
-            } else {
-                (format!("{} pass", o.pass), String::new())
+            // the rule `run` judged the row by; the checks file has no
+            // install result, so it judges by the checks alone
+            match crate::oracle::row_verdict(o.inconclusive.as_deref(), o.fail, true) {
+                crate::oracle::RowVerdict::Inconclusive(cause) => {
+                    unsure += 1;
+                    (format!("inconclusive ({cause})"), String::new())
+                }
+                crate::oracle::RowVerdict::Failed => {
+                    failing += 1;
+                    (format!("{} FAIL", o.fail), o.failed_checks.join(", "))
+                }
+                crate::oracle::RowVerdict::Passed => (format!("{} pass", o.pass), String::new()),
             }
         } else {
             ("not run".to_string(), "-".to_string())
@@ -203,21 +207,24 @@ mod tests {
         );
     }
 
-    /// The boot wait ended with WSL interop down: inconclusive, not FAIL.
+    /// The boot wait ended with WSL interop down and no check failed:
+    /// inconclusive, not FAIL. The same outage beside a really failed check
+    /// is FAIL: the rule is oracle::row_verdict, the one `run` applies.
     #[test]
     fn an_inconclusive_row_reads_inconclusive_and_is_not_failing() {
         let r = rows();
+        let marked = |fail: usize| Outcome {
+            pass: 3,
+            fail,
+            stamp: "checks-y.jsonl".into(),
+            failed_checks: (0..fail).map(|_| "install.ansible_no_assert".to_string()).collect(),
+            inconclusive: Some("interop".into()),
+            ..Default::default()
+        };
         let text = render(
             &r,
             &|id| match id {
-                "k03" => Some(Outcome {
-                    pass: 3,
-                    fail: 9,
-                    stamp: "checks-y.jsonl".into(),
-                    failed_checks: vec!["guest.ssh".into()],
-                    inconclusive: Some("interop".into()),
-                    ..Default::default()
-                }),
+                "k03" => Some(marked(0)),
                 other => outcomes(other),
             },
             &|_| None,
@@ -226,6 +233,18 @@ mod tests {
         let k03 = text.lines().find(|l| l.split_whitespace().next() == Some("k03")).unwrap();
         assert!(k03.contains("inconclusive (interop)") && !k03.contains("FAIL"), "{k03}");
         assert!(text.contains("4 of 4 permutation(s) have results; 1 with failing checks; 1 inconclusive, neither passed nor failed"), "{text}");
+        let text = render(
+            &r,
+            &|id| match id {
+                "k03" => Some(marked(1)),
+                other => outcomes(other),
+            },
+            &|_| None,
+            &[],
+        );
+        let k03 = text.lines().find(|l| l.split_whitespace().next() == Some("k03")).unwrap();
+        assert!(k03.contains("1 FAIL") && k03.ends_with("install.ansible_no_assert") && !k03.contains("inconclusive"), "{k03}");
+        assert!(text.contains("2 with failing checks") && !text.contains("inconclusive, neither"), "{text}");
         // read from a checks file as verify writes it
         let d = crate::safepath::test_base().join(format!("shk-report-inc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);

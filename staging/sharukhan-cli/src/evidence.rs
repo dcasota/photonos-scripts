@@ -58,6 +58,8 @@ pub struct Checks {
     pub skip: usize,
     pub info: usize,
     pub failed: Vec<String>,
+    /// The actual value of a recorded oracle::INCONCLUSIVE_CHECK.
+    pub inconclusive: Option<String>,
     pub prs: Vec<String>,
     /// check id -> the PR it proves (config/check-prs.tsv). A check without an
     /// entry is attributed to no PR ("-").
@@ -131,6 +133,7 @@ impl Checks {
             skip: 0,
             info: 0,
             failed: Vec::new(),
+            inconclusive: None,
             prs: Vec::new(),
             attribution: std::collections::BTreeMap::new(),
             echo: true,
@@ -148,6 +151,9 @@ impl Checks {
         actual: &str,
         detail: &str,
     ) {
+        if id == crate::oracle::INCONCLUSIVE_CHECK {
+            self.inconclusive = Some(actual.to_string());
+        }
         let pr = self.attribution.get(id).map(String::as_str).unwrap_or("-").to_string();
         let pr = pr.as_str();
         let rec = Record {

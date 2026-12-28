@@ -230,6 +230,17 @@ fn wait_for_boot(
     let outage = interop.outage;
     let out0 = outage();
     let mut reported = std::time::Duration::ZERO;
+    // Budget spent and the latest look ended with interop still down: that
+    // look learnt nothing, and another would only sit through the outage.
+    let gave_up = |log: &mut dyn FnMut(&str), total: std::time::Duration| {
+        log(&format!(
+            "stopped waiting after {}s: the {}s budget is spent ({}s of WSL interop outage not counted) and interop is still down",
+            elapsed().as_secs(),
+            budget.as_secs(),
+            total.as_secs()
+        ));
+        (Seen::InteropCeiling, total)
+    };
     loop {
         let down = outage().saturating_sub(out0);
         if down > reported {
@@ -242,7 +253,16 @@ fn wait_for_boot(
             reported = down;
         }
         if elapsed().saturating_sub(down) >= budget {
-            break;
+            if (interop.down)() {
+                return gave_up(log, down);
+            }
+            // one look more: the last one may have sat through an outage
+            let seen = look(log);
+            let total = outage().saturating_sub(out0);
+            return match seen {
+                Seen::Nothing if (interop.down)() => gave_up(log, total),
+                seen => (seen, total),
+            };
         }
         if elapsed() >= ceiling {
             if (interop.down)() {
@@ -274,8 +294,6 @@ fn wait_for_boot(
             seen => return (seen, outage().saturating_sub(out0)),
         }
     }
-    let seen = look(log);
-    (seen, outage().saturating_sub(out0))
 }
 
 pub fn run(cfg: &Config, vmrow: &Vm, o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Facts, String> {
@@ -749,6 +767,57 @@ mod tests {
             Seen::Nothing
         }, &mut |_| {});
         assert_eq!((seen, looks), (Seen::InteropCeiling, 2));
+    }
+
+    /// The budget is spent by a look that ended with interop still down
+    /// (the call gave up): that look learnt nothing, so the wait ends as an
+    /// interop outcome without another look - never as a plain timeout.
+    #[test]
+    fn a_spent_budget_with_interop_down_is_an_interop_outcome() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let mut lines = Vec::new();
+        let (seen, outage) = wait_for_boot(S(30), S(30 + 73 * 1200), S(15), &|| c.now.get(), &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() }, &mut |d| c.pass(d, false), &mut |_| {
+            looks += 1;
+            c.pass(S(40), false);
+            c.give_up(S(100));
+            Seen::Nothing
+        }, &mut |m| lines.push(m.to_string()));
+        assert_eq!((seen, outage, looks), (Seen::InteropCeiling, S(100), 1));
+        assert!(lines.iter().any(|l| l.contains("budget is spent") && l.contains("interop is still down")), "{lines:?}");
+    }
+
+    /// The post-budget final look gives up on interop: an interop outcome,
+    /// so the row is inconclusive (oracle::row_verdict), not failed.
+    #[test]
+    fn the_final_look_giving_up_on_interop_is_an_interop_outcome() {
+        let c = Clock::new();
+        let mut looks = 0u32;
+        let (seen, outage) = wait_for_boot(S(30), S(30 + 73 * 1200), S(15), &|| c.now.get(), &Interop { outage: &|| c.outage.get(), down: &|| c.down.get() }, &mut |d| c.pass(d, false), &mut |_| {
+            looks += 1;
+            match looks {
+                // spends the budget for real, interop up
+                1 => c.pass(S(40), false),
+                // the final look: interop down, the call gives up
+                _ => c.give_up(S(1200)),
+            }
+            Seen::Nothing
+        }, &mut |_| {});
+        assert_eq!((seen, outage, looks), (Seen::InteropCeiling, S(1200), 2));
+        // and what that makes of the row
+        let d = crate::safepath::test_base().join(format!("sharukhan-inst-fl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let serial = d.join("serial0.log");
+        std::fs::write(&serial, "linux root=/dev/ram0 quiet\nInstaller finished\n").unwrap();
+        let mut ck = crate::evidence::Checks::init(&d, "k16", "20261228T000000Z").unwrap();
+        ck.echo = false;
+        crate::oracle::install(&serial, Some(TIMEOUT_INTEROP), &mut ck);
+        assert_eq!(ck.fail, 0);
+        assert_eq!(
+            crate::oracle::row_verdict(ck.inconclusive.as_deref(), ck.fail, false),
+            crate::oracle::RowVerdict::Inconclusive("interop".into())
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 
     /// An outcome ends the wait at once, and Error(1011) is an outcome.

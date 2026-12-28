@@ -10,6 +10,7 @@
 use crate::config::Config;
 use crate::matrix::Permutation;
 use crate::{build, disk, install, job, matrix, media, phases, proc, verify, vm, vmware};
+use crate::oracle::RowVerdict;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -512,7 +513,7 @@ fn run_row(
         v.checks.fail,
         facts.install_result
     );
-    let passed = row_verdict(&facts, v.checks.fail);
+    let passed = row_verdict(&facts, &v.checks);
 
     if keep && facts.install_result == install::INSTALLED {
         log("--keep: leaving the VM up");
@@ -534,26 +535,15 @@ fn run_row(
     Ok((verdict, passed))
 }
 
-/// What a row comes to. It passes when nothing failed and the install
-/// completed. It is inconclusive - neither passed nor failed - when the
-/// boot wait ended because WSL interop to Windows stayed down
-/// (install::TIMEOUT_INTEROP): nothing about the guest was learnt, so its
-/// failed checks are no verdict on the media.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RowVerdict {
-    Passed,
-    Failed,
-    Inconclusive(String),
-}
-
-fn row_verdict(facts: &install::Facts, failed_checks: usize) -> RowVerdict {
-    if facts.install_result == install::TIMEOUT_INTEROP {
-        return RowVerdict::Inconclusive(format!("WSL interop down {}s", facts.interop_down));
-    }
-    if failed_checks == 0 && facts.install_result == install::INSTALLED {
-        RowVerdict::Passed
-    } else {
-        RowVerdict::Failed
+/// What a row comes to: oracle::row_verdict over the checks verify
+/// recorded, the same rule `report` applies to them. An inconclusive row's
+/// reason names the outage the install measured.
+fn row_verdict(facts: &install::Facts, checks: &crate::evidence::Checks) -> RowVerdict {
+    match crate::oracle::row_verdict(checks.inconclusive.as_deref(), checks.fail, facts.install_result == install::INSTALLED) {
+        RowVerdict::Inconclusive(cause) if cause == "interop" => {
+            RowVerdict::Inconclusive(format!("WSL interop down {}s", facts.interop_down))
+        }
+        v => v,
     }
 }
 
@@ -1141,11 +1131,21 @@ mod tests {
         let e = run_outcome(&[], &["k16 inconclusive: WSL interop down 87600s".into()], &[], &[], None).unwrap_err();
         assert_eq!(e, "1 row(s) neither passed nor failed: k16 inconclusive: WSL interop down 87600s");
         assert!(!e.contains("row(s) failed"), "not listed as failed: {e}");
+        // the row's verdict is the oracle's over its checks
+        let d = crate::safepath::test_base().join(format!("sharukhan-rv-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut ck = crate::evidence::Checks::init(&d, "k16", "20261228T000000Z").unwrap();
+        ck.echo = false;
         let f = |r: &str, down: u64| install::Facts { install_result: r.into(), interop_down: down, ..Default::default() };
-        assert_eq!(row_verdict(&f(install::TIMEOUT_INTEROP, 87600), 5), RowVerdict::Inconclusive("WSL interop down 87600s".into()));
-        assert_eq!(row_verdict(&f(install::INSTALLED, 0), 0), RowVerdict::Passed);
-        assert_eq!(row_verdict(&f(install::INSTALLED, 0), 1), RowVerdict::Failed);
-        assert_eq!(row_verdict(&f(install::TIMEOUT, 2410), 1), RowVerdict::Failed, "a plain timeout still fails");
+        ck.check("media.iso", crate::evidence::Status::Pass, "", "x", "");
+        assert_eq!(row_verdict(&f(install::INSTALLED, 0), &ck), RowVerdict::Passed);
+        assert_eq!(row_verdict(&f(install::TIMEOUT, 2410), &ck), RowVerdict::Failed, "a plain timeout fails");
+        ck.check(crate::oracle::INCONCLUSIVE_CHECK, crate::evidence::Status::Info, "", "interop", "");
+        assert_eq!(row_verdict(&f(install::TIMEOUT_INTEROP, 87600), &ck), RowVerdict::Inconclusive("WSL interop down 87600s".into()));
+        // a real failure beside the outage is never hidden
+        ck.check("install.ansible_no_assert", crate::evidence::Status::Fail, "0", "1", "");
+        assert_eq!(row_verdict(&f(install::TIMEOUT_INTEROP, 87600), &ck), RowVerdict::Failed);
+        std::fs::remove_dir_all(&d).ok();
     }
 
     /// A selected group the host refuses anyway (here mode=ui) is no
