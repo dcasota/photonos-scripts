@@ -81,6 +81,7 @@ mod tests {
             firmware: "efi".into(),
             subrelease: None,
             release: None,
+            flavour: "linux-esx".into(),
         }
     }
 

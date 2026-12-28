@@ -277,6 +277,9 @@ pub struct Spec<'a> {
     pub nameserver: &'a str,
     /// The firmware axis, `efi` or `bios` (see [`Kickstart::bootmode`]).
     pub firmware: &'a str,
+    /// The kernel flavour to install, `linux-esx` or `linux` (the matrix's
+    /// flavour column).
+    pub flavour: &'a str,
 }
 
 /// The legacy schema wants a dotted-quad netmask; everything else wants a
@@ -509,7 +512,7 @@ pub fn build(s: &Spec) -> Result<Kickstart, String> {
         disk: "/dev/sda".into(),
         partitions,
         packagelist_file: "packages.json".into(),
-        linux_flavor: "linux-esx".into(),
+        linux_flavor: s.flavour.into(),
         bootmode: (s.firmware != "bios").then(|| "efi".to_string()),
         preinstall: preinstall(),
         postinstall,
@@ -570,6 +573,7 @@ mod tests {
             gateway: "192.168.225.2",
             nameserver: "192.168.225.2",
             firmware: "efi",
+            flavour: "linux-esx",
         }
     }
 
@@ -586,6 +590,17 @@ mod tests {
         let bios = render(&s).unwrap();
         assert!(!bios.contains("bootmode"), "{bios}");
         assert!(bios.contains("\"linux_flavor\": \"linux-esx\""));
+    }
+
+    /// The flavour column reaches the kickstart: a generic row installs linux.
+    #[test]
+    fn the_flavour_axis_sets_linux_flavor() {
+        let n = dflt();
+        let mut s = spec("fips", "no", "ext4", &n);
+        assert!(render(&s).unwrap().contains("\"linux_flavor\": \"linux-esx\""));
+        s.flavour = "linux";
+        let g = render(&s).unwrap();
+        assert!(g.contains("\"linux_flavor\": \"linux\"") && !g.contains("linux-esx"), "{g}");
     }
 
     /// THE guard for the 36 rows that existed before this axis did.

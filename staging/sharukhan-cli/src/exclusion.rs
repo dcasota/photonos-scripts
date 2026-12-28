@@ -181,7 +181,11 @@ pub fn in_force<'a>(decisions: &'a [Decision], key: &str) -> Option<&'a Decision
 /// the release tree's of the row's subrelease with the row's variant patch
 /// (and, for an equivalent row, the embedded canister patch) applied.
 pub fn row_kernel_nevr(cfg: &Config, p: &Permutation) -> Result<String, String> {
-    let c = cfg.for_subrelease(p.subrelease);
+    let mut c = cfg.for_subrelease(p.subrelease);
+    // a generic equivalent row's kernel is the generic canister kernel (r13: 7.3.9)
+    if let Some(f) = p.canister_flavour() {
+        c.canister_flavour = f.to_string();
+    }
     if let Some(k) = &c.kernel {
         return Ok(k.nevr.clone());
     }

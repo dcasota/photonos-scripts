@@ -115,6 +115,12 @@ pub struct Config {
     /// branches on photon_subrelease builds other content under the same NEVR,
     /// so a pinned build must never share a stage with the mainline one.
     pub subrelease: Option<u32>,
+    /// The kernel flavour whose canister an equivalent build makes: the
+    /// flavour the row boots (`linux-esx`, or `linux` on a generic row). From
+    /// 5.0 subrelease 93 on they are different kernels with different
+    /// canisters (`specresolve::canister_kernel_dir_for`). Set per request by
+    /// `build::subrelease_cfg`.
+    pub canister_flavour: String,
     /// `--baseline`: the release as upstream has it, without any PR; the
     /// gate's stage it is seeded from.
     pub baseline: Option<std::path::PathBuf>,
@@ -362,6 +368,7 @@ impl Config {
             kernel: None,
             systemd: None,
             subrelease: None,
+            canister_flavour: "linux-esx".into(),
             baseline: None,
 
             guest_vcpus: n_or(get, "GUEST_VCPUS", 2),

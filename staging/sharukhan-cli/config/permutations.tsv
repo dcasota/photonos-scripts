@@ -61,6 +61,13 @@
 #               origin/<r>), such a row is recorded and skipped with the reason,
 #               never built as 5.0 media under its name.
 #               Rows using it need "-" in net, firmware and subrelease.
+#   flavour     INSTALL-TIME axis: the kernel flavour the kickstart installs,
+#               linux-esx (absent or "-", every row before this column) or linux
+#               (generic). From 5.0 subrelease 93 on they are different kernels:
+#               linux 7.3.9 (SPECS/93/linux), linux-esx 6.12 (SPECS/92/linux).
+#               Part of the ISO key only for canister equivalent: that build
+#               makes the canister of the kernel the row boots (linux: 7.3.9 at
+#               93). Rows using it spell out every column before it.
 #
 # Build-only rows. A row whose architecture is not the host's (canister
 # fips0-aarch64) is BUILD-ONLY: VMware on an x86_64 host cannot run an aarch64
@@ -372,8 +379,25 @@ a09      full      2.7     no    ext4   ks    none        untested   pass    fip
 #   r09/r10  minimal and full on POI latest, prebuilt (k05/k13 at 93)
 #   r11      FIPS on an equivalent canister for the 6.12 kernel (as r03/r06)
 #   r12      FIPS on the prebuilt canister (s02 at 93); shares r07's ISO
+# ====================================================================
 # ===========================================================================
 r09      minimal   latest  no    ext4   ks    none        untested   pass    prebuilt    -    -    93
 r10      full      latest  no    ext4   ks    none        untested   pass    prebuilt    -    -    93
 r11      minimal   2.8     no    ext4   ks    fips        untested   pass    equivalent  -    -    93
 r12      minimal   2.8     no    ext4   ks    fips        untested   pass    prebuilt    -    -    93
+
+# ===========================================================================
+# Subrelease 93, generic kernel 7.3.9 with FIPS on a canister built from its
+# own source (dcasota/photon fix/fips-canister-7.3: SPECS/93/linux carries the
+# canister series ported to 7.3.9; no canister for 7.3 is published, so this
+# is equivalent-only and NOT CMVP validated). flavour linux: the kickstart
+# installs the generic 7.3.9 kernel, not linux-esx 6.12. The 7.3 spec reads
+# kernel-scoped override macros (canister73_*) and ships linux-fips-canister73,
+# because SPECS/92/linux also builds a package named linux at 93.
+# Phase A builds the canister (check_kernel_struct_in_canister), phase B links
+# it (match_canister_structs). The proof is guest.kernel_release 7.3.9-*,
+# fips_enabled 1, the canister self-tests in dmesg and the canister version.
+# Needs a 93 tree with fix/fips-canister-7.3; without it the 7.3 spec has no
+# canister and the row fails at phase A ("no canister applies").
+# ===========================================================================
+r13      minimal   2.8     no    ext4   ks    fips        untested   pass    equivalent  -    -    93   -    linux

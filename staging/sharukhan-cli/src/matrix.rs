@@ -51,6 +51,26 @@ pub struct Permutation {
     /// release's own tree, installer and canister, so it is cached apart
     /// (`/rel<r>` in the ISO key).
     pub release: Option<String>,
+    /// INSTALL-TIME axis: the kernel flavour the kickstart installs
+    /// (`linux_flavor`), `linux-esx` (absent or `-`, every row before this
+    /// column) or `linux`, the generic kernel. From 5.0 subrelease 93 on they
+    /// are different kernels - linux 7.3.9 (SPECS/93/linux), linux-esx 6.12
+    /// (SPECS/92/linux) - so a row about the 7.3 kernel, its FIPS canister
+    /// included, has to install `linux`. Part of the ISO key only on an
+    /// `equivalent` row (`iso_key`): its build makes the canister of the
+    /// kernel the row boots (`Config::canister_flavour`), so a generic row's
+    /// media differ from a linux-esx row's. Every other canister mode builds
+    /// the same ISO for both flavours.
+    pub flavour: String,
+}
+
+/// The flavour column: `linux-esx` (absent or `-`) or `linux`.
+pub fn parse_flavour(tok: &str) -> Result<String, String> {
+    match tok {
+        "-" | "linux-esx" => Ok("linux-esx".into()),
+        "linux" => Ok("linux".into()),
+        other => Err(format!("unknown flavour '{other}' (- or linux-esx | linux)")),
+    }
 }
 
 /// The release column: `-` is the tree's own release, else another Photon
@@ -114,6 +134,9 @@ impl Permutation {
         if let Some(r) = &self.release {
             k.push_str(&format!("/rel{r}"));
         }
+        if let Some(f) = self.canister_flavour() {
+            k.push_str(&format!("/{f}"));
+        }
         k
     }
 
@@ -140,6 +163,14 @@ impl Permutation {
             .skip(1)
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    /// The flavour whose canister this row's build makes, when it is not the
+    /// default linux-esx: only an equivalent row (`equivalent+<variants>`
+    /// included) builds a canister of its kernel, every other mode the same
+    /// media for both flavours. See `Config::canister_flavour`.
+    pub fn canister_flavour(&self) -> Option<&str> {
+        (canister_mode_of(&self.canister) == "equivalent" && self.flavour != "linux-esx").then_some(self.flavour.as_str())
     }
 
     /// The canister part alone, which is what `CanisterMode::parse` accepts.
@@ -306,6 +337,8 @@ pub fn parse(text: &str, source: &str) -> Result<Vec<Permutation>, String> {
                 .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
             release: parse_release(f.get(13).copied().unwrap_or("-"))
                 .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
+            flavour: parse_flavour(f.get(14).copied().unwrap_or("-"))
+                .map_err(|e| format!("{}: row '{}': {e}", source, f[0]))?,
         });
     }
     if out.is_empty() {
@@ -359,23 +392,25 @@ mod tests {
     }
 
     /// Which rows pin a subrelease, and to what: r01-r03 at 91, r04-r06 at 90
-    /// (6.1 kernel, prebuilt and equivalent canister), r07-r12 at 93, and the
+    /// (6.1 kernel, prebuilt and equivalent canister), r07-r13 at 93, and the
     /// aarch64 build-only rows a02-a07. 93 builds linux 7.3.9 (SPECS/93/linux,
     /// no canister) beside linux and linux-esx 6.12 (SPECS/92/linux, the 6.12
     /// FIPS canister), and the kickstart rows boot linux-esx, so the canister
     /// axis applies there: r11 builds the equivalent canister, r12 links the
-    /// prebuilt one, each with fips; r09/r10 are the POI latest pair.
+    /// prebuilt one, each with fips; r09/r10 are the POI latest pair. r13
+    /// installs the generic linux 7.3.9 on its own equivalent canister
+    /// (dcasota/photon fix/fips-canister-7.3, canister73_*).
     #[test]
     fn the_shipped_matrix_pins_its_subrelease_rows_and_93_carries_the_6_12_canister_rows() {
         let m = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
         let at = |n: u32| -> Vec<&str> { m.iter().filter(|p| p.subrelease == Some(n)).map(|p| p.id.as_str()).collect() };
         assert_eq!(at(91), vec!["r01", "r02", "r03", "a02", "a03"]);
         assert_eq!(at(90), vec!["r04", "r05", "r06", "a04", "a05"]);
-        assert_eq!(at(93), vec!["r07", "r08", "a06", "a07", "r09", "r10", "r11", "r12"]);
+        assert_eq!(at(93), vec!["r07", "r08", "a06", "a07", "r09", "r10", "r11", "r12", "r13"]);
         // appended, never inserted: the rows before them keep their ordinal,
         // and with it their MAC, UUID and IP
         let tsv = include_str!("../config/permutations.tsv");
-        for (id, n) in [("r08", 53), ("v01", 54), ("a09", 65), ("r09", 66), ("r12", 69)] {
+        for (id, n) in [("r08", 53), ("v01", 54), ("a09", 65), ("r09", 66), ("r12", 69), ("r13", 70)] {
             assert_eq!(crate::identity::perm_index(tsv, id), Ok(n), "{id}");
         }
         assert!(m.iter().all(|p| matches!(p.subrelease, None | Some(90) | Some(91) | Some(93))));
@@ -405,12 +440,40 @@ mod tests {
                 b.id
             );
         }
+        // every other row keeps the flavour every kickstart always installed
+        assert!(m.iter().filter(|p| p.id != "r13").all(|p| p.flavour == "linux-esx"));
+        // r13: FIPS on the 7.3.9 kernel's own (equivalent) canister, generic
+        let r13 = m.iter().find(|p| p.id == "r13").unwrap();
+        assert_eq!((r13.flavour.as_str(), r13.canister.as_str(), r13.variant.as_str()), ("linux", "equivalent", "fips"));
         // ids are unique: perm_index derives MAC, UUID and IP from them
         let mut ids: Vec<&str> = m.iter().map(|p| p.id.as_str()).collect();
         ids.sort();
         let n = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), n, "duplicate permutation id");
+    }
+
+    /// The flavour axis: `-` is linux-esx, `linux` installs the generic
+    /// kernel; an equivalent generic row has media of its own (the generic
+    /// kernel's canister), any other row shares them; a typo fails the load.
+    #[test]
+    fn the_flavour_column_selects_the_kernel_and_keys_the_iso() {
+        let m = parse("r07 minimal 2.8 no ext4 ks none - pass prebuilt - - 93\nr13 minimal 2.8 no ext4 ks fips - pass equivalent - - 93 - linux\nr14 minimal 2.8 no ext4 ks fips - pass equivalent - - 93 - linux-esx\n", "t").unwrap();
+        assert_eq!(m[0].flavour, "linux-esx");
+        assert_eq!(m[1].flavour, "linux");
+        assert_eq!(m[2].flavour, "linux-esx");
+        assert_eq!(m[1].iso_key(), "minimal/2.8/equivalent/sr93/linux");
+        assert_eq!(m[2].iso_key(), "minimal/2.8/equivalent/sr93", "the default flavour keeps its key");
+        let p = parse("r15 minimal 2.8 no ext4 ks none - pass prebuilt - - 93 - linux\n", "t").unwrap();
+        assert_eq!(p[0].iso_key(), m[0].iso_key(), "a prebuilt generic row shares the prebuilt ISO");
+        let v = parse("r16 minimal 2.8 no ext4 ks none - pass equivalent+hyperv - - 93 - linux\n", "t").unwrap();
+        assert_eq!(v[0].canister_flavour(), Some("linux"), "a variant suffix keeps the flavour");
+        assert!(v[0].iso_key().ends_with("/linux"), "{}", v[0].iso_key());
+        assert_eq!(m[2].canister_flavour(), None);
+        for bad in ["generic", "esx", "Linux"] {
+            let e = parse(&format!("r13 minimal 2.8 no ext4 ks fips - pass equivalent - - 93 - {bad}\n"), "t").unwrap_err();
+            assert!(e.contains("r13") && e.contains("flavour"), "{bad}: {e}");
+        }
     }
 
     /// The release axis: `-` is the tree's own, 4.0 is another ISO with its
@@ -470,6 +533,7 @@ mod tests {
             firmware: "efi".into(),
             subrelease: None,
             release: None,
+            flavour: "linux-esx".into(),
         }
     }
 

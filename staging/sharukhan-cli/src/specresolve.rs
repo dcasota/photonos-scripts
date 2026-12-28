@@ -370,6 +370,61 @@ pub fn canister_kernel_dir(tree: &Path, sub: Option<u32>) -> Result<String, Stri
     canister_kernel_dir_with(&tree.display().to_string(), &nums, sub, &|rel| std::fs::read_to_string(tree.join(rel)).ok())
 }
 
+/// The canister kernel directory for a row that boots `flavour`.
+///
+/// `linux-esx` (every row but a generic FIPS one): [`canister_kernel_dir`],
+/// the 6.12 kernel from 5.0 subrelease 93 on. `linux`: the highest building
+/// linux, the kernel the row boots - SPECS/93/linux (7.3.9) at 93 - which
+/// must be able to build a canister (it pins one, or reads the kernel-scoped
+/// canister73 macros of dcasota/photon fix/fips-canister-7.3); a tree
+/// without one is an error, never the 6.12 kernel in its place.
+pub fn canister_kernel_dir_for(tree: &Path, sub: Option<u32>, flavour: &str) -> Result<String, String> {
+    if flavour != "linux" {
+        return canister_kernel_dir(tree, sub);
+    }
+    let nums: Vec<String> = std::fs::read_dir(tree.join("SPECS"))
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    generic_canister_dir_with(&tree.display().to_string(), &nums, sub, &|rel| std::fs::read_to_string(tree.join(rel)).ok())
+}
+
+/// [`canister_kernel_dir_for`] in a git index, as [`canister_kernel_dir_in_index`].
+pub fn canister_kernel_dir_in_index_for(repo: &Path, index: &Path, sub: Option<u32>, flavour: &str) -> Result<String, String> {
+    if flavour != "linux" {
+        return canister_kernel_dir_in_index(repo, index, sub);
+    }
+    let listing = index_git(repo, index, &["ls-files", "--", "SPECS/"])
+        .ok_or_else(|| format!("{}: cannot list the index {}", repo.display(), index.display()))?;
+    let mut nums: Vec<String> = listing
+        .lines()
+        .filter_map(|l| l.strip_prefix("SPECS/")?.split('/').next().map(str::to_string))
+        .collect();
+    nums.sort();
+    nums.dedup();
+    generic_canister_dir_with(&format!("{} (patched index)", repo.display()), &nums, sub, &|rel| {
+        index_git(repo, index, &["show", &format!(":{rel}")])
+    })
+}
+
+/// Does this resolved linux spec build a canister of its own on request?
+pub fn spec_can_build_canister(text: &str) -> bool {
+    crate::build::canister_pin_in(text).is_some() || crate::buildexec::CanisterDialect::of_spec(text) == crate::buildexec::CanisterDialect::Scoped73
+}
+
+fn generic_canister_dir_with(what: &str, specs_entries: &[String], sub: Option<u32>, read: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let d = kernel_dir_with(what, specs_entries, sub, "linux", read)?;
+    let dread = |n: &str| read(&format!("{d}/{n}"));
+    match resolve(&dread, "linux.spec", sub) {
+        Some(t) if spec_can_build_canister(&t) => Ok(d),
+        Some(_) => Err(format!(
+            "{what}: {d}/linux.spec (the generic kernel at subrelease {}) builds no FIPS canister: \
+             no fips_canister_version pin and no canister73 macros",
+            sub.map(|s| s.to_string()).unwrap_or_default()
+        )),
+        None => Err(format!("{what}: {d}/linux.spec cannot be resolved")),
+    }
+}
+
 /// [`canister_kernel_dir`] in a git index (`GIT_INDEX_FILE`), as
 /// [`kernel_dir_in_index`] reads it.
 pub fn canister_kernel_dir_in_index(repo: &Path, index: &Path, sub: Option<u32>) -> Result<String, String> {
@@ -896,6 +951,47 @@ mod tests {
             assert_eq!(canister_kernel_dir(&d, Some(92)).unwrap(), "SPECS/92/linux");
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    /// The canister kernel follows the row: a linux-esx row (r11) keeps the
+    /// 6.12 spec at 93 also when the 7.3.9 spec carries the opt-in canister73
+    /// series (dcasota/photon fix/fips-canister-7.3, whose pin is a macro
+    /// value and so no pin); a generic row (r13) takes 7.3.9, and refuses a
+    /// 7.3.9 spec without a canister instead of falling back to 6.12.
+    #[test]
+    fn the_canister_kernel_follows_the_flavour_at_93() {
+        let d = test_sr93_tree("can-flavour", false, 93);
+        // negative control first: vmware's 7.3.9 spec has no canister
+        let e = canister_kernel_dir_for(&d, Some(93), "linux").unwrap_err();
+        assert!(e.contains("SPECS/93/linux/linux.spec") && e.contains("builds no FIPS canister"), "{e}");
+        assert_eq!(canister_kernel_dir_for(&d, Some(93), "linux-esx").unwrap(), "SPECS/92/linux");
+        std::fs::write(
+            d.join("SPECS/93/linux/linux.spec"),
+            "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 7.3.9\nRelease: 2%{?dist}\n%if 0%{?fips}\n%if 0%{?canister73_equivalent}\n%define fips_canister_version %{fips_canister73_override}\n%endif\n%endif\n",
+        )
+        .unwrap();
+        assert_eq!(canister_kernel_dir_for(&d, Some(93), "linux").unwrap(), "SPECS/93/linux", "r13");
+        assert_eq!(canister_kernel_dir_for(&d, Some(93), "linux-esx").unwrap(), "SPECS/92/linux", "r11");
+        assert_eq!(canister_kernel_dir(&d, Some(93)).unwrap(), "SPECS/92/linux", "a macro-valued pin is no pin");
+        // below 93 one directory serves both flavours
+        assert_eq!(canister_kernel_dir_for(&d, Some(92), "linux").unwrap(), "SPECS/92/linux");
+        // the same in a git index
+        let g = |a: &[&str], idx: Option<&Path>| {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&d).args(a);
+            if let Some(i) = idx {
+                c.env("GIT_INDEX_FILE", i);
+            }
+            assert!(c.status().unwrap().success(), "{a:?}");
+        };
+        g(&["init", "-q"], None);
+        g(&["add", "-A"], None);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "sr93"], None);
+        let index = d.join(".git/shk-canidx93f");
+        g(&["read-tree", "HEAD"], Some(&index));
+        assert_eq!(canister_kernel_dir_in_index_for(&d, &index, Some(93), "linux").unwrap(), "SPECS/93/linux");
+        assert_eq!(canister_kernel_dir_in_index_for(&d, &index, Some(93), "linux-esx").unwrap(), "SPECS/92/linux");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn file_name(rel: &str) -> &str {
 /// The canister is not a kernel: which one the stage may hold is decided by
 /// the canister pin (`vault_mismatched_canisters`), never by this slot.
 fn is_canister(fname: &str) -> bool {
-    fname.starts_with("linux-fips-canister-")
+    crate::canister::is_canister_family(fname)
 }
 
 fn rpm_name(rel: &str) -> Option<String> {

@@ -802,6 +802,7 @@ pub fn guest(
     net: &NetSpec,
     firmware: &str,
     kernel: Option<&str>,
+    exact_kernel: Option<&str>,
     systemd: Option<&str>,
     c: &mut Checks,
 ) {
@@ -841,8 +842,12 @@ pub fn guest(
     // linux and linux-esx the same Version-Release. Recorded only otherwise:
     // on 5.0 the two flavours carry different Releases.
     let uname = g.run("uname -r").value_or("unknown");
-    match kernel {
-        Some(k) => {
+    match (exact_kernel, kernel) {
+        (Some(k), _) => {
+            let (st, why) = kernel_release_exact(k, &uname);
+            c.check("guest.kernel_release", st, k, &uname, &why);
+        }
+        (None, Some(k)) => {
             let ok = uname == k || uname.strip_prefix(k).map(|r| r.starts_with('-')).unwrap_or(false);
             c.check(
                 "guest.kernel_release",
@@ -852,7 +857,7 @@ pub fn guest(
                 "the kernel the media were built with is the one running",
             );
         }
-        None => c.check("guest.kernel_release", Status::Info, "", &uname, "running kernel"),
+        (None, None) => c.check("guest.kernel_release", Status::Info, "", &uname, "running kernel"),
     }
 
     // The installed systemd. Under a systemd profile (`--systemd`) it is the
@@ -1001,10 +1006,21 @@ pub fn guest(
         "",
     );
     let fips_on = fips_on.trim() == "1";
-    let v = g
-        .run("dmesg 2>/dev/null | grep -c \"canister verification passed\"")
-        .value_or("0");
-    c.check("guest.fips_canister", Status::Info, "", &v, "");
+    // dmesg unreadable prints nothing (exit 3), a count otherwise: a harness
+    // failure must never read as a missing canister
+    let count = |pat: &str| -> Option<u64> {
+        g.run(&format!("d=$(dmesg 2>/dev/null) || exit 3; printf '%s\\n' \"$d\" | grep -c \"{pat}\"; true"))
+            .trimmed()
+            .parse()
+            .ok()
+    };
+    let shown = |n: Option<u64>| n.map_or("unreadable".to_string(), |n| n.to_string());
+    let v = count("canister verification passed");
+    let (st, exp, why) = canister_evidence_check(canister, fips_on, v, "the canister's integrity HMAC (fips_integrity.c \"FIPS canister verification passed!\")");
+    c.check("guest.fips_canister", st, &exp, &shown(v), &why);
+    let t = count("alg: self-tests for .* passed");
+    let (st, exp, why) = canister_evidence_check(canister, fips_on, t, "the algorithm self-tests (KATs) of fips=1; the kernel's own FIPS mode prints them too, so they back the canister lines and never replace them");
+    c.check("guest.fips_selftests", st, &exp, &shown(t), &why);
     canister_identity(g, canister, fips_on, c);
 
     // PR#96: FIPS mode seeds OpenSSL from the jitterentropy provider, which
@@ -1450,6 +1466,43 @@ pub fn canister_identity(g: &Guest, want: &CanisterExpect, fips_on: bool, c: &mu
         based_on,
         &detail,
     );
+}
+
+/// `guest.kernel_release` on a generic equivalent row: `uname -r` must be
+/// exactly the NEVR the canister was built from. A suffix - the "+" of a
+/// kernel built from a dirty git tree, a flavour - means another kernel than
+/// the one whose canister the stamp names.
+pub fn kernel_release_exact(want: &str, uname: &str) -> (Status, String) {
+    if uname == want {
+        (Status::Pass, "the generic kernel the canister was built from is the one running".into())
+    } else {
+        (
+            Status::Fail,
+            format!("uname -r must be exactly {want}: anything appended (\"+\" of a git tree, a flavour) is another kernel than the one the canister names"),
+        )
+    }
+}
+
+/// A canister evidence count (`grep -c` of a dmesg line) on a row that
+/// builds its own canister.
+///
+/// fips_enabled=1 alone proves no canister: linux 7.3.9 without one boots
+/// fips=1 with fips_enabled=1 on the kernel's own CONFIG_CRYPTO_FIPS (seen
+/// 2026-12-28 on vmware's sr93 full ISO). So an equivalent row that booted
+/// fips=1 fails when the count is 0. Other rows only record the count; a row
+/// without fips=1 cannot print the lines, so their absence stays Info.
+pub fn canister_evidence_check(want: &CanisterExpect, fips_on: bool, count: Option<u64>, what: &str) -> (Status, String, String) {
+    let Some(n) = count else {
+        return (Status::Info, String::new(), format!("{what}: dmesg could not be read, so this proves nothing either way"));
+    };
+    match want {
+        CanisterExpect::BuiltFrom(_) if fips_on => (
+            if n > 0 { Status::Pass } else { Status::Fail },
+            ">=1".into(),
+            format!("{what}: a fips=1 boot of an equivalent canister prints it; fips_enabled=1 without it is the kernel's own FIPS mode, no canister"),
+        ),
+        _ => (Status::Info, String::new(), what.to_string()),
+    }
 }
 
 /// The `guest.canister_based_on` verdict, decided without a guest so it can be
@@ -1965,6 +2018,46 @@ mod tests {
     /// both mean "cannot be shown to work". c01 disproved that on 2026-09-02:
     /// a correct equivalent build, linux-esx-6.12.103-14 installed and booted,
     /// and a FAIL whose only content was that the row does not boot fips=1.
+    /// r13's kernel check is exact: a "+" (a kernel from a dirty git tree)
+    /// or a flavour suffix fails, as does another NEVR.
+    #[test]
+    fn a_generic_equivalent_row_wants_the_exact_kernel_release() {
+        assert!(matches!(kernel_release_exact("7.3.9-2.ph5", "7.3.9-2.ph5").0, Status::Pass));
+        for bad in ["7.3.9-2.ph5+", "7.3.9-2.ph5-esx", "7.3.9-1.ph5", "6.12.123-7.ph5", "unknown"] {
+            assert!(matches!(kernel_release_exact("7.3.9-2.ph5", bad).0, Status::Fail), "{bad}");
+        }
+        // and the stamp: "based on" must be the same NEVR, exactly
+        let want = CanisterExpect::BuiltFrom("7.3.9-2.ph5".into());
+        assert!(matches!(based_on_check(&want, "7.3.9-2.ph5", true).0, Status::Pass));
+        assert!(matches!(based_on_check(&want, "7.3.9-2.ph5+", true).0, Status::Fail));
+        assert!(matches!(based_on_check(&want, "6.12.123-7.ph5", true).0, Status::Fail));
+    }
+
+    /// Negative control, the dmesg of linux 7.3.9 with fips=1 and NO canister
+    /// (vmware's sr93 ISO): fips_enabled=1 and algorithm self-tests, but no
+    /// stamp and no integrity line. An equivalent row reading that fails all
+    /// three canister checks; the self-test count alone does not pass it.
+    #[test]
+    fn fips_enabled_without_the_canister_lines_fails_an_equivalent_row() {
+        let want = CanisterExpect::BuiltFrom("7.3.9-2.ph5".into());
+        let stock = "[    1.2] alg: self-tests for sha256 (sha256-generic) passed\n[    1.3] Jitterentropy: Initialization successful\n";
+        assert_eq!(crate::canister::parse_boot_line(stock), None);
+        assert!(matches!(based_on_check(&want, "absent", true).0, Status::Fail));
+        assert!(matches!(canister_evidence_check(&want, true, Some(0), "hmac").0, Status::Fail));
+        assert!(matches!(canister_evidence_check(&want, true, Some(1), "selftests").0, Status::Pass));
+        // the real thing: stamp plus integrity line
+        let real = "FIPS(fips_canister_init): canister 7.3 found (based on 7.3.9-2.ph5)\nFIPS canister verification passed!\n";
+        let (canister, based_on) = crate::canister::parse_boot_line(real).unwrap();
+        assert_eq!((canister.as_str(), based_on.as_str()), ("7.3", "7.3.9-2.ph5"));
+        assert!(matches!(based_on_check(&want, &based_on, true).0, Status::Pass));
+        assert!(matches!(canister_evidence_check(&want, true, Some(1), "hmac").0, Status::Pass));
+        // without fips=1 the lines cannot exist; other rows only record
+        assert!(matches!(canister_evidence_check(&want, false, Some(0), "hmac").0, Status::Info));
+        assert!(matches!(canister_evidence_check(&CanisterExpect::Record, true, Some(0), "hmac").0, Status::Info));
+        // an unreadable dmesg is no evidence of a missing canister
+        assert!(matches!(canister_evidence_check(&want, true, None, "hmac").0, Status::Info));
+    }
+
     /// The kernel prints the stamp from the FIPS self-test, so on a row without
     /// fips=1 no canister on earth would produce it.
     #[test]

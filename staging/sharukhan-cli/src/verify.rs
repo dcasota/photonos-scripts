@@ -49,6 +49,19 @@ pub fn run(
     iso_override: Option<&std::path::Path>,
     log: &mut dyn FnMut(&str),
 ) -> Result<Verified, String> {
+    // a generic equivalent row's canister is the generic kernel's
+    // (Config::canister_flavour), as its build made it
+    let row_cfg;
+    let cfg = if let Some(f) = p.canister_flavour() {
+        row_cfg = {
+            let mut c = cfg.clone();
+            c.canister_flavour = f.to_string();
+            c
+        };
+        &row_cfg
+    } else {
+        cfg
+    };
     let dir = cfg.vm_dir(&p.id);
     let serial = cfg.serial_log(&p.id);
 
@@ -165,6 +178,10 @@ pub fn run(
     // from what the guest happens to say: an equivalent build that fell back to
     // the certified canister has to FAIL, and it can only do that against an
     // expectation formed before the answer is seen.
+    // A generic equivalent row boots linux itself: uname -r is exactly the
+    // NEVR its canister was built from, nothing appended (an RPM build adds
+    // no "+" of a dirty git tree, no flavour suffix).
+    let exact_kernel = if p.canister_flavour() == Some("linux") { kernel.as_ref().ok().cloned() } else { None };
     let want = oracle::canister_expectation(&p.canister, kernel);
 
     // --- media -----------------------------------------------------------
@@ -294,6 +311,7 @@ pub fn run(
             &p.net,
             &p.firmware,
             cfg.kernel.as_ref().map(|k| k.nevr.as_str()),
+            exact_kernel.as_deref(),
             cfg.systemd.as_ref().map(|s| s.nevr.as_str()),
             &mut c,
         );

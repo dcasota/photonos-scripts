@@ -250,6 +250,9 @@ OPTIONS:
     --hyperv-flavours <f>  linux[,linux-esx]; default linux only, because
                         linux-esx would need PTP_1588_CLOCK raised on a
                         VMware-tuned kernel for no gain on Azure
+    --flavour <f>       linux-esx (default) | linux (build-iso, equivalent only):
+                        the kernel whose canister is built; from 5.0
+                        subrelease 93 on linux is 7.3.9 (canister73)
     --in <iso>          input ISO (remaster); never modified
     --arch <a>          x86_64 | aarch64 (remaster, build); default host arch
     --photon-tree <dir> SPECS checkout AT THE COMMIT THAT BUILT --in (remaster)
@@ -307,6 +310,7 @@ struct Args {
     iso_type: Option<String>,
     release: Option<String>,
     subrelease: Option<String>,
+    flavour: Option<String>,
     img: Option<String>,
     out: Option<String>,
     poi: Option<String>,
@@ -436,6 +440,7 @@ fn parse_from(mut a: impl Iterator<Item = String>) -> Result<Args, String> {
         iso_type: None,
         release: None,
         subrelease: None,
+        flavour: None,
         img: None,
         out: None,
         poi: None,
@@ -511,6 +516,7 @@ fn parse_from(mut a: impl Iterator<Item = String>) -> Result<Args, String> {
             "--iso-type" => out.iso_type = Some(a.next().ok_or("--iso-type needs a value")?),
             "--release" => out.release = Some(a.next().ok_or("--release needs a value")?),
             "--subrelease" => out.subrelease = Some(a.next().ok_or("--subrelease needs a value")?),
+            "--flavour" => out.flavour = Some(a.next().ok_or("--flavour needs a value")?),
             "--img" => out.img = Some(a.next().ok_or("--img needs a value")?),
             "--out" => out.out = Some(a.next().ok_or("--out needs a value")?),
             "--poi" => out.poi = Some(a.next().ok_or("--poi needs a value")?),
@@ -907,6 +913,11 @@ fn main() -> ExitCode {
                 args.wait_idle,
                 hyperv,
                 matrix::parse_subrelease(args.subrelease.as_deref().unwrap_or("-"))?,
+                // linux-esx is every build's default: no flavour on the request
+                match args.flavour.as_deref() {
+                    None => None,
+                    Some(f) => Some(matrix::parse_flavour(f)?).filter(|f| f != "linux-esx"),
+                },
             )
         }),
         "build" => cmd_build(&args, &cfg),

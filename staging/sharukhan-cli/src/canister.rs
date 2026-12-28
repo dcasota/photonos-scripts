@@ -179,11 +179,39 @@ pub fn published(cfg: &Config) -> Result<Option<String>, String> {
     let body = String::from_utf8_lossy(&out.stdout);
     let mut found: Vec<String> = body
         .split(|c| c == '"' || c == '<' || c == '>' || c == ' ')
+        // the published canister of 5.0's kernels; a kernel-scoped
+        // linux-fips-canister73 is another kernel's and never this answer
+        .filter(|n| n.starts_with("linux-fips-canister-"))
         .filter_map(parse_canister_rpm)
         .collect();
     found.sort();
     found.dedup();
     Ok(found.pop())
+}
+
+/// The part of a canister RPM file name after its package name.
+///
+/// A canister package is `linux-fips-canister` or a kernel-scoped
+/// `linux-fips-canister<digits>`: SPECS/93/linux (7.3) ships
+/// `linux-fips-canister73`, because from 5.0 subrelease 93 on SPECS/92/linux
+/// (6.12) still builds and requires `linux-fips-canister` = its published
+/// canister, and a 7.3 canister under that name would be the newest one in
+/// the stage. `linux-fips-canister-debuginfo-...` is in the family (the
+/// rest starts with `debuginfo-`); `linux-fips-canisterx-...` is not.
+pub fn canister_rpm_rest(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("linux-fips-canister")?;
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    rest[digits..].strip_prefix('-')
+}
+
+/// Any RPM of a canister package (`canister_rpm_rest`), debuginfo included.
+pub fn is_canister_family(name: &str) -> bool {
+    canister_rpm_rest(name).is_some()
+}
+
+/// The canister RPM itself (not its debuginfo) at `nevr`.
+pub fn is_canister_rpm_of(name: &str, nevr: &str) -> bool {
+    canister_rpm_rest(name).is_some_and(|r| r.starts_with(&format!("{nevr}.")))
 }
 
 /// `linux-fips-canister-6.12.60-18.ph5.x86_64.rpm` -> `6.12.60-18.ph5`.
@@ -192,7 +220,7 @@ pub fn published(cfg: &Config) -> Result<Option<String>, String> {
 /// does not read as a canister; the arch and extension are stripped rather
 /// than assumed, so a noarch build would still parse.
 fn parse_canister_rpm(name: &str) -> Option<String> {
-    let rest = name.trim().strip_prefix("linux-fips-canister-")?;
+    let rest = canister_rpm_rest(name.trim())?;
     if !rest.ends_with(".rpm") || !rest.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
@@ -226,9 +254,20 @@ impl Specs {
     /// pins a canister has no canister kernel; detection then reads the
     /// highest linux, as `kernel_dirs` does, and reports from there instead of
     /// failing.
+    #[cfg(test)]
     pub fn under(tree: &Path) -> Result<Specs, String> {
+        Specs::under_for(tree, "linux-esx")
+    }
+
+    /// [`Specs::under`] for a row that boots `flavour`: a generic row's
+    /// canister kernel is the generic linux (`canister_kernel_dir_for`).
+    pub fn under_for(tree: &Path, flavour: &str) -> Result<Specs, String> {
         let sub = crate::specresolve::tree_subrelease(tree);
         let k = crate::specresolve::kernel_dirs(tree, sub)?;
+        if flavour == "linux" {
+            let d = crate::specresolve::canister_kernel_dir_for(tree, sub, flavour)?;
+            return Ok(Specs { linux: tree.join(d).join("linux.spec"), linux_esx: k.spec("linux-esx") });
+        }
         let linux = match crate::specresolve::canister_kernel_dir(tree, sub) {
             Ok(d) => tree.join(d).join("linux.spec"),
             Err(_) => k.spec("linux"),
@@ -321,7 +360,7 @@ pub fn detect(cfg: &Config, arch: &str) -> Result<State, String> {
 /// being built. Whoever knows the real NEVR must pass it, or the decision is
 /// made about the wrong kernel.
 pub fn detect_for(cfg: &Config, arch: &str, kernel: Option<&str>) -> Result<State, String> {
-    let specs = Specs::under(&cfg.photon_tree)?;
+    let specs = Specs::under_for(&cfg.photon_tree, &cfg.canister_flavour)?;
     let spec_dir = specs
         .linux
         .parent()
@@ -438,13 +477,12 @@ pub fn plan_with_local(state: &State, local: Option<(&str, &str)>) -> Plan {
 /// Deliberately anchored: `linux-fips-canister-debuginfo-...` is a different
 /// package and must not be mistaken for the canister itself.
 pub fn local_canister(stage: &std::path::Path, kernel: &str) -> Option<(String, String)> {
-    let want = format!("linux-fips-canister-{kernel}.");
-    crate::build::find_files_rec(stage, "linux-fips-canister-", ".rpm")
+    crate::build::find_files_rec(stage, "linux-fips-canister", ".rpm")
         .into_iter()
         .find(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with(&want))
+                .map(|n| is_canister_rpm_of(n, kernel))
                 .unwrap_or(false)
         })
         .map(|p| (kernel.to_string(), p.display().to_string()))
@@ -470,7 +508,7 @@ pub struct Applied {
 /// not, so a patch that only applies with fuzz is not actually applied.
 pub fn rebase_check(cfg: &Config, tree: &Path) -> Result<Vec<Applied>, String> {
     // the series lives beside the linux that builds the canister
-    let k = crate::specresolve::canister_kernel_dir(&cfg.photon_tree, crate::specresolve::tree_subrelease(&cfg.photon_tree))?;
+    let k = crate::specresolve::canister_kernel_dir_for(&cfg.photon_tree, crate::specresolve::tree_subrelease(&cfg.photon_tree), &cfg.canister_flavour)?;
     let dir = cfg.photon_tree.join(k).join("canister_builder/patches");
     rebase_check_in(&dir, tree)
 }
@@ -656,6 +694,27 @@ Release:        12%{?acvp_build:.acvp}%{?kat_build:.kat}%{?dist}
         let local = "FIPS(x): canister 6.12 found (based on 6.12.103-12.ph5)";
         assert_eq!(parse_boot_line(prebuilt).unwrap().1, "6.12.60-18.ph5");
         assert_eq!(parse_boot_line(local).unwrap().1, "6.12.103-12.ph5");
+    }
+
+    /// SPECS/93/linux (7.3) ships linux-fips-canister73: found, matched by
+    /// NEVR and kept apart from its debuginfo like linux-fips-canister.
+    #[test]
+    fn the_kernel_scoped_canister_package_is_a_canister_too() {
+        assert!(is_canister_rpm_of("linux-fips-canister73-7.3.9-2.ph5.x86_64.rpm", "7.3.9-2.ph5"));
+        assert!(is_canister_rpm_of("linux-fips-canister-6.12.123-7.ph5.x86_64.rpm", "6.12.123-7.ph5"));
+        assert!(!is_canister_rpm_of("linux-fips-canister73-7.3.9-2.ph5.x86_64.rpm", "7.3.9-2.ph"), "a NEVR matches only up to a dot");
+        assert!(!is_canister_rpm_of("linux-fips-canister73-debuginfo-7.3.9-2.ph5.x86_64.rpm", "7.3.9-2.ph5"));
+        assert!(is_canister_family("linux-fips-canister73-debuginfo-7.3.9-2.ph5.x86_64.rpm"));
+        assert!(!is_canister_family("linux-fips-canisterx-1.rpm"));
+        assert!(!is_canister_family("linux-7.3.9-2.ph5.x86_64.rpm"));
+        assert_eq!(parse_canister_rpm("linux-fips-canister73-7.3.9-2.ph5.x86_64.rpm").as_deref(), Some("7.3.9-2.ph5"));
+        let stage = crate::safepath::test_base().join(format!("shk-can73-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(stage.join("RPMS/x86_64")).unwrap();
+        std::fs::write(stage.join("RPMS/x86_64/linux-fips-canister73-7.3.9-2.ph5.x86_64.rpm"), "").unwrap();
+        assert!(local_canister(&stage, "7.3.9-2.ph5").is_some());
+        assert!(local_canister(&stage, "6.12.123-7.ph5").is_none());
+        let _ = std::fs::remove_dir_all(&stage);
     }
 
     /// The repo listing is HTML, and it contains names that merely start the
