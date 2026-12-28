@@ -359,20 +359,51 @@ mod tests {
     }
 
     /// Which rows pin a subrelease, and to what: r01-r03 at 91, r04-r06 at 90
-    /// (6.1 kernel, prebuilt and equivalent canister), r07-r08 at 93, and the
-    /// aarch64 build-only rows a02-a07. 93 has no canister at all (vmware
-    /// 0be66cb82e left the FIPS canister sections out of the 7.3.9 spec), so
-    /// no row there may ask for one.
+    /// (6.1 kernel, prebuilt and equivalent canister), r07-r12 at 93, and the
+    /// aarch64 build-only rows a02-a07. 93 builds linux 7.3.9 (SPECS/93/linux,
+    /// no canister) beside linux and linux-esx 6.12 (SPECS/92/linux, the 6.12
+    /// FIPS canister), and the kickstart rows boot linux-esx, so the canister
+    /// axis applies there: r11 builds the equivalent canister, r12 links the
+    /// prebuilt one, each with fips; r09/r10 are the POI latest pair.
     #[test]
-    fn the_shipped_matrix_pins_its_subrelease_rows_and_93_asks_for_no_canister() {
+    fn the_shipped_matrix_pins_its_subrelease_rows_and_93_carries_the_6_12_canister_rows() {
         let m = parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
         let at = |n: u32| -> Vec<&str> { m.iter().filter(|p| p.subrelease == Some(n)).map(|p| p.id.as_str()).collect() };
         assert_eq!(at(91), vec!["r01", "r02", "r03", "a02", "a03"]);
         assert_eq!(at(90), vec!["r04", "r05", "r06", "a04", "a05"]);
-        assert_eq!(at(93), vec!["r07", "r08", "a06", "a07"]);
+        assert_eq!(at(93), vec!["r07", "r08", "a06", "a07", "r09", "r10", "r11", "r12"]);
+        // appended, never inserted: the rows before them keep their ordinal,
+        // and with it their MAC, UUID and IP
+        let tsv = include_str!("../config/permutations.tsv");
+        for (id, n) in [("r08", 53), ("v01", 54), ("a09", 65), ("r09", 66), ("r12", 69)] {
+            assert_eq!(crate::identity::perm_index(tsv, id), Ok(n), "{id}");
+        }
         assert!(m.iter().all(|p| matches!(p.subrelease, None | Some(90) | Some(91) | Some(93))));
-        for p in m.iter().filter(|p| p.subrelease == Some(93)) {
-            assert!(p.canister != "equivalent" && p.variant != "fips", "{}: no canister exists at 93", p.id);
+        let row = |id: &str| m.iter().find(|p| p.id == id).unwrap();
+        let keys: Vec<(String, String, String)> = ["r09", "r10", "r11", "r12"]
+            .iter()
+            .map(|id| (id.to_string(), row(id).variant.clone(), row(id).iso_key()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("r09".into(), "none".into(), "minimal/latest/prebuilt/sr93".into()),
+                ("r10".into(), "none".into(), "full/latest/prebuilt/sr93".into()),
+                ("r11".into(), "fips".into(), "minimal/2.8/equivalent/sr93".into()),
+                ("r12".into(), "fips".into(), "minimal/2.8/prebuilt/sr93".into()),
+            ]
+        );
+        // r12 is s02 at 93 and shares r07's ISO; r11 is r03/r06 at 93
+        assert_eq!(row("r12").iso_key(), row("r07").iso_key());
+        for (a, b) in [("r09", "k05"), ("r10", "k13"), ("r11", "r03"), ("r12", "s02")] {
+            let (a, b) = (row(a), row(b));
+            assert_eq!(
+                (&a.iso_type, &a.poi, &a.stig, &a.fs, &a.mode, &a.variant, &a.expect, &a.canister, &a.net, &a.firmware, &a.release),
+                (&b.iso_type, &b.poi, &b.stig, &b.fs, &b.mode, &b.variant, &b.expect, &b.canister, &b.net, &b.firmware, &b.release),
+                "{} mirrors {}",
+                a.id,
+                b.id
+            );
         }
         // ids are unique: perm_index derives MAC, UUID and IP from them
         let mut ids: Vec<&str> = m.iter().map(|p| p.id.as_str()).collect();

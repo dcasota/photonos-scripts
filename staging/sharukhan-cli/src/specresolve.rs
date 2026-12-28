@@ -355,6 +355,61 @@ fn kernel_dir_with(what: &str, specs_entries: &[String], sub: Option<u32>, flavo
     }
 }
 
+/// The kernel spec directory a FIPS canister is built from and linked into
+/// at subrelease `sub`, relative to the tree: of the directories building
+/// `linux`, the highest Version among those whose spec pins a canister
+/// (`%define fips_canister_version`). From 5.0 subrelease 93 on that is
+/// SPECS/92/linux (6.12, the canister kernel linux-esx shares) and not
+/// SPECS/93/linux (7.3.9), which links none: an equivalent canister is
+/// stamped with the 6.12 linux NEVR, never the 7.3.9 one. With one building
+/// directory it is that directory, as `kernel_dir` answers.
+pub fn canister_kernel_dir(tree: &Path, sub: Option<u32>) -> Result<String, String> {
+    let nums: Vec<String> = std::fs::read_dir(tree.join("SPECS"))
+        .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    canister_kernel_dir_with(&tree.display().to_string(), &nums, sub, &|rel| std::fs::read_to_string(tree.join(rel)).ok())
+}
+
+/// [`canister_kernel_dir`] in a git index (`GIT_INDEX_FILE`), as
+/// [`kernel_dir_in_index`] reads it.
+pub fn canister_kernel_dir_in_index(repo: &Path, index: &Path, sub: Option<u32>) -> Result<String, String> {
+    let listing = index_git(repo, index, &["ls-files", "--", "SPECS/"])
+        .ok_or_else(|| format!("{}: cannot list the index {}", repo.display(), index.display()))?;
+    let mut nums: Vec<String> = listing
+        .lines()
+        .filter_map(|l| l.strip_prefix("SPECS/")?.split('/').next().map(str::to_string))
+        .collect();
+    nums.sort();
+    nums.dedup();
+    canister_kernel_dir_with(&format!("{} (patched index)", repo.display()), &nums, sub, &|rel| {
+        index_git(repo, index, &["show", &format!(":{rel}")])
+    })
+}
+
+fn canister_kernel_dir_with(what: &str, specs_entries: &[String], sub: Option<u32>, read: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let hits = kernel_dir_candidates(what, specs_entries, sub, "linux", read)?;
+    if hits.len() <= 1 {
+        return kernel_dir_with(what, specs_entries, sub, "linux", read);
+    }
+    let pinning: Vec<String> = hits
+        .iter()
+        .filter(|d| {
+            let dread = |n: &str| read(&format!("{d}/{n}"));
+            resolve(&dread, "linux.spec", sub).is_some_and(|t| crate::build::canister_pin_in(&t).is_some())
+        })
+        .cloned()
+        .collect();
+    match choose_kernel_dir(what, &pinning, sub, "linux", read)? {
+        Some(d) => Ok(d),
+        None => Err(format!(
+            "{what}: {} kernel directories build linux at subrelease {} ({}) and none pins a FIPS canister (%define fips_canister_version); expected one",
+            hits.len(),
+            sub.map(|s| s.to_string()).unwrap_or_default(),
+            hits.join(", ")
+        )),
+    }
+}
+
 /// Every directory whose `<flavour>.spec` builds `sub`, in path order.
 fn kernel_dir_candidates(what: &str, specs_entries: &[String], sub: Option<u32>, flavour: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
     let sub = sub.ok_or_else(|| format!("{what}: no photon-subrelease to choose the kernel directory with"))?;
@@ -798,6 +853,47 @@ mod tests {
                 crate::buildexec::pin_kernel_dirs(&d, Some(92)).unwrap(),
                 ("SPECS/92/linux".to_string(), "SPECS/92/linux".to_string())
             );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The canister kernel: from 93 on SPECS/92/linux (6.12, pins the
+    /// canister) although SPECS/93/linux (7.3.9) is the highest linux; with
+    /// one building directory the same answer as `kernel_dir`. Negative
+    /// control: two building directories of which none pins a canister.
+    #[test]
+    fn the_canister_kernel_at_93_is_the_6_12_spec_not_the_highest_linux() {
+        for single in [false, true] {
+            let d = test_sr93_tree(if single { "can-single" } else { "can-split" }, single, 93);
+            let low = if single { "SPECS/92/linux" } else { "SPECS/90/linux" };
+            for (sub, dir) in [(90, low), (91, "SPECS/92/linux"), (92, "SPECS/92/linux"), (93, "SPECS/92/linux")] {
+                assert_eq!(canister_kernel_dir(&d, Some(sub)).unwrap(), dir, "single={single} sr{sub}");
+            }
+            assert_eq!(kernel_dir(&d, Some(93)).unwrap(), "SPECS/93/linux", "the media's linux stays the highest");
+            // the same in a git index
+            let g = |a: &[&str], idx: Option<&Path>| {
+                let mut c = Command::new("git");
+                c.arg("-C").arg(&d).args(a);
+                if let Some(i) = idx {
+                    c.env("GIT_INDEX_FILE", i);
+                }
+                assert!(c.status().unwrap().success(), "{a:?}");
+            };
+            g(&["init", "-q"], None);
+            g(&["add", "-A"], None);
+            g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "sr93"], None);
+            let index = d.join(".git/shk-canidx93");
+            g(&["read-tree", "HEAD"], Some(&index));
+            assert_eq!(canister_kernel_dir_in_index(&d, &index, Some(93)).unwrap(), "SPECS/92/linux");
+            assert_eq!(canister_kernel_dir_in_index(&d, &index, Some(92)).unwrap(), "SPECS/92/linux");
+            // negative control: no building directory pins a canister
+            let spec = d.join("SPECS/92/linux/linux.spec");
+            let text = std::fs::read_to_string(&spec).unwrap().replace("%define fips_canister_version 6.12.60-18.2.ph5\n", "");
+            std::fs::write(&spec, text).unwrap();
+            let e = canister_kernel_dir(&d, Some(93)).unwrap_err();
+            assert!(e.contains("2 kernel directories build linux at subrelease 93") && e.contains("none pins a FIPS canister"), "{e}");
+            // one building directory needs no pin
+            assert_eq!(canister_kernel_dir(&d, Some(92)).unwrap(), "SPECS/92/linux");
             let _ = std::fs::remove_dir_all(&d);
         }
     }

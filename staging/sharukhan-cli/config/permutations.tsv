@@ -317,13 +317,22 @@ r03      minimal   2.8     no    ext4   ks    fips        untested   pass    equ
 # so r06 builds an equivalent canister for the 6.1 kernel - the same three
 # rows as r01-r03.
 #
-# 93: SPECS/93/linux (7.3.9, build_if >= 93; vmware 0be66cb82e "FIPS
-# canister/acvp/kat patches are intentionally left out, and will be applied
-# later" - its %{?fips} and canister_build sections are removed). There is no
-# canister at 93, prebuilt or equivalent, so there is no fips row: only the
-# plain minimal and full ISO. Note: SPECS/92/linux/linux.spec (6.12, build_if
-# >= 91) is ALSO active at 93, so the 93 tree carries two linux specs; the
-# build decides which one the ISO installs, and r08/r07 record it.
+# 93: two kernels build. SPECS/93/linux/linux.spec (7.3.9, build_if >= 93)
+# links no canister: vmware 0be66cb82e leaves its FIPS canister/acvp/kat
+# patches out ("will be applied later"). SPECS/92/linux/linux.spec and
+# linux-esx.spec (6.12.123, build_if >= 91 with no upper bound; one spec for
+# every subrelease and no build_if with dcasota #36) build at 93 as well, and
+# both link the FIPS canister (fips_canister_version 6.12.60-18.2.ph5). So
+# the 93 tree carries two linux specs and one linux-esx spec, and the build
+# makes both kernels: linux 7.3.9 and 6.12.123, and linux-esx 6.12.123. tdnf
+# picks the highest linux EVR, so a generic install gets the non-FIPS 7.3.9
+# and a FIPS row has to boot the esx flavour. Every kickstart row installs
+# linux_flavor linux-esx, so every 93 row boots 6.12 esx, and the canister
+# axis applies there as at 92: prebuilt links the
+# published 6.12 canister, and equivalent builds one from the 6.12 linux in
+# SPECS/92/linux (specresolve::canister_kernel_dir), never from 7.3.9.
+#   r07/r08  minimal and full on POI 2.8, prebuilt (below)
+#   r09-r12  POI latest and FIPS at 93, at the end of the file
 # ===========================================================================
 r04      minimal   2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    90
 r05      full      2.8     no    ext4   ks    none        untested   pass    prebuilt    -    -    90
@@ -354,3 +363,17 @@ a06      minimal   2.8     no    ext4   ks    none        untested   pass    fip
 a07      full      2.8     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    93
 a08      minimal   2.7     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    -    4.0
 a09      full      2.7     no    ext4   ks    none        untested   pass    fips0-aarch64    -    -    -    4.0
+
+# ===========================================================================
+# Subrelease 93, x86_64, continued: the rows beside r07/r08 (see the 93 notes
+# above). Appended, not filed next to r07/r08: perm_index is the 1-based
+# position among data rows, and identity.rs derives MAC/UUID/IP from it, so
+# inserting there would renumber v01-v03 and a01-a09.
+#   r09/r10  minimal and full on POI latest, prebuilt (k05/k13 at 93)
+#   r11      FIPS on an equivalent canister for the 6.12 kernel (as r03/r06)
+#   r12      FIPS on the prebuilt canister (s02 at 93); shares r07's ISO
+# ===========================================================================
+r09      minimal   latest  no    ext4   ks    none        untested   pass    prebuilt    -    -    93
+r10      full      latest  no    ext4   ks    none        untested   pass    prebuilt    -    -    93
+r11      minimal   2.8     no    ext4   ks    fips        untested   pass    equivalent  -    -    93
+r12      minimal   2.8     no    ext4   ks    fips        untested   pass    prebuilt    -    -    93

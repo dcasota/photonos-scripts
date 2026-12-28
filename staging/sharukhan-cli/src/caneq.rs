@@ -780,8 +780,13 @@ pub fn regenerate(r: &Request, log: &mut dyn FnMut(&str)) -> Result<String, Stri
         let mut edited = Vec::new();
         let mut kdirs: Vec<String> = Vec::new();
         for flavour in ["linux", "linux-esx"] {
-            // each flavour from the directory it is built from
-            let kdir = crate::specresolve::kernel_dir_for(&tree, Some(sub), flavour)?;
+            // each flavour from the directory it is built from; linux from
+            // the one that builds the canister (6.12 from subrelease 93 on)
+            let kdir = if flavour == "linux" {
+                crate::specresolve::canister_kernel_dir(&tree, Some(sub))?
+            } else {
+                crate::specresolve::kernel_dir_for(&tree, Some(sub), flavour)?
+            };
             if !kdirs.contains(&kdir) {
                 kdirs.push(kdir.clone());
             }

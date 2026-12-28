@@ -219,11 +219,21 @@ pub struct Specs {
 }
 
 impl Specs {
-    /// The kernel specs of `tree` at its subrelease, each flavour from the
-    /// directory it is built from (`specresolve::kernel_dirs`).
+    /// The kernel specs of `tree` at its subrelease: linux from the directory
+    /// that builds the canister (`specresolve::canister_kernel_dir`; 6.12, not
+    /// 7.3.9, from 5.0 subrelease 93 on), linux-esx from the one it is built
+    /// from (`specresolve::kernel_dirs`). A tree in which no building linux
+    /// pins a canister has no canister kernel; detection then reads the
+    /// highest linux, as `kernel_dirs` does, and reports from there instead of
+    /// failing.
     pub fn under(tree: &Path) -> Result<Specs, String> {
-        let k = crate::specresolve::kernel_dirs(tree, crate::specresolve::tree_subrelease(tree))?;
-        Ok(Specs { linux: k.spec("linux"), linux_esx: k.spec("linux-esx") })
+        let sub = crate::specresolve::tree_subrelease(tree);
+        let k = crate::specresolve::kernel_dirs(tree, sub)?;
+        let linux = match crate::specresolve::canister_kernel_dir(tree, sub) {
+            Ok(d) => tree.join(d).join("linux.spec"),
+            Err(_) => k.spec("linux"),
+        };
+        Ok(Specs { linux, linux_esx: k.spec("linux-esx") })
     }
 }
 
@@ -459,7 +469,8 @@ pub struct Applied {
 /// So: force through failures and report every one. Never auto-fuzz - rpm will
 /// not, so a patch that only applies with fuzz is not actually applied.
 pub fn rebase_check(cfg: &Config, tree: &Path) -> Result<Vec<Applied>, String> {
-    let k = crate::specresolve::kernel_dir(&cfg.photon_tree, crate::specresolve::tree_subrelease(&cfg.photon_tree))?;
+    // the series lives beside the linux that builds the canister
+    let k = crate::specresolve::canister_kernel_dir(&cfg.photon_tree, crate::specresolve::tree_subrelease(&cfg.photon_tree))?;
     let dir = cfg.photon_tree.join(k).join("canister_builder/patches");
     rebase_check_in(&dir, tree)
 }
@@ -557,6 +568,22 @@ pub fn parse_boot_line(dmesg: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Canister detection reads the linux that builds the canister: from 5.0
+    /// subrelease 93 on SPECS/92/linux (6.12), not SPECS/93/linux (7.3.9).
+    #[test]
+    fn the_canister_specs_at_93_are_the_6_12_ones() {
+        let d = crate::specresolve::test_sr93_tree("canspecs", false, 93);
+        let s = Specs::under(&d).unwrap();
+        assert_eq!(s.linux, d.join("SPECS/92/linux/linux.spec"));
+        assert_eq!(s.linux_esx, d.join("SPECS/92/linux/linux-esx.spec"));
+        // no building linux pins a canister: detection still reads a spec
+        let spec = d.join("SPECS/92/linux/linux.spec");
+        let text = std::fs::read_to_string(&spec).unwrap().replace("%define fips_canister_version 6.12.60-18.2.ph5\n", "");
+        std::fs::write(&spec, text).unwrap();
+        assert_eq!(Specs::under(&d).unwrap().linux, d.join("SPECS/93/linux/linux.spec"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     const LINUX_SPEC: &str = "\
 Summary:        Kernel
