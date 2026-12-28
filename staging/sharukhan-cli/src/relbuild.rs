@@ -35,7 +35,7 @@
 //!    saves a rebuild.
 //! 5. **The build** is `python3 build.py -t <minimal-iso|iso>` in the builder,
 //!    with the tree's build-config.json and the host's thread count.
-//! 7. **Downloads are shared.** Each build.py call runs under a small driver
+//! 6. **Downloads are shared.** Each build.py call runs under a small driver
 //!    ([`DRIVER`]) that routes build.py's fetches through caches under the
 //!    work directory and hard-links the file into the stage. Published RPMs
 //!    (PullSources.downloadFile) are cached per release and architecture,
@@ -47,9 +47,9 @@
 //!    checksum is evicted. A second root of the same release (the baseline
 //!    beside the gate's) downloads nothing it already has; build.py still
 //!    decides which files the tree needs.
-//! 8. **Disk.** A build starts only with MC_MIN_FREE_GB (60) free on the work
+//! 7. **Disk.** A build starts only with MC_MIN_FREE_GB (60) free on the work
 //!    filesystem (crate::disk::build_floor).
-//! 6. **The media** must carry each changed spec's packages at the spec's own
+//! 8. **The media** must carry each changed spec's packages at the spec's own
 //!    version-release (where the image carries them at all), and the
 //!    installer the tree's spec builds; otherwise the ISO is refused and no
 //!    cache entry is written.
@@ -83,8 +83,9 @@ pub const MANIFEST: &str = ".sharukhan-published";
 /// the index does not list is refused without a request; a cached one is
 /// used only with a verified marker (the index's sha256, bound to the file's
 /// size, mtime and inode) or after hashing to that sha256, and is evicted
-/// otherwise; a missing one is downloaded through `.part` and enters the
-/// cache only with the index's sha256. A cached file is hard-linked into the
+/// otherwise; a missing one is downloaded through a `.part` file of the
+/// process's own (retried; one that keeps failing stops the build) and enters
+/// the cache only with the index's sha256. A cached file is hard-linked into the
 /// stage (copied across filesystems). So a cache holds published content alone.
 pub const DRIVER: &str = r#"
 import gzip, hashlib, logging, os, shutil, sys, time
@@ -108,6 +109,8 @@ indexes = {}
 # not be read is not a repository without the file: remembering it as such
 # would build hundreds of published packages from source)
 NOT_A_REPOSITORY = (403, 404, 410)
+# seconds before a retry, times the attempt
+RETRY_WAIT = 5
 def http_status(e):
     r = getattr(e, "response", None)
     return getattr(r, "status_code", None)
@@ -119,12 +122,15 @@ def index(base):
         ns = {"r": "http://linux.duke.edu/metadata/repo", "c": "http://linux.duke.edu/metadata/common"}
         tmp = os.path.join(rpm_cache, ".index")
         os.makedirs(tmp, exist_ok=True)
+        # this process's own names: another root's build may read an index
+        # through the same cache at the same time
+        mine = (os.path.join(tmp, "repomd.xml.%d" % os.getpid()), os.path.join(tmp, "primary.xml.gz.%d" % os.getpid()))
         root = None
         for attempt in range(1, 4):
             try:
-                repomd = orig(base + "/repodata/repomd.xml", os.path.join(tmp, "repomd.xml"))
+                repomd = orig(base + "/repodata/repomd.xml", mine[0])
                 href = next(d.find("r:location", ns).get("href") for d in ET.parse(repomd).getroot().findall("r:data", ns) if d.get("type") == "primary")
-                primary = orig(base + "/" + href, os.path.join(tmp, "primary.xml.gz"))
+                primary = orig(base + "/" + href, mine[1])
                 with gzip.open(primary) as f:
                     root = ET.parse(f).getroot()
                 break
@@ -135,11 +141,11 @@ def index(base):
                 if attempt == 3:
                     raise SystemExit("sharukhan-cache: the index of %s cannot be read (%s)" % (base, e))
                 print("sharukhan-cache: index of %s, attempt %d: %s; retrying" % (base, attempt, e))
-                time.sleep(5 * attempt)
+                time.sleep(RETRY_WAIT * attempt)
             finally:
-                for x in ("repomd.xml", "primary.xml.gz"):
-                    if os.path.exists(os.path.join(tmp, x)):
-                        os.remove(os.path.join(tmp, x))
+                for x in mine:
+                    if os.path.exists(x):
+                        os.remove(x)
         idx = {}
         for pkg in root.findall("c:package", ns):
             ck = pkg.find("c:checksum", ns)
@@ -188,10 +194,10 @@ def published_sha256(url):
 # a bare "Not found" for each it cannot get: for one the index does not list
 # (most of them, by design: a release repository lacks what only the updates
 # repository holds) that line says nothing, so it is dropped here, and the
-# misses are counted per repository and summed up once; a download that
-# fails otherwise is printed with its name and reason, and build.py's own
-# line for it stays. The seeding's misses go to stage/MISSES, a section per
-# pass, for the list of files no repository holds.
+# misses are counted per repository and summed up once; any other record
+# stays, and a download of a listed file that fails stops the build with
+# its name and reason. The seeding's misses go to stage/MISSES, a section
+# per pass, for the list of files no repository holds.
 MISSES = os.path.join(tree, "stage", ".sharukhan-index-misses")
 asked = {}
 missed = {}
@@ -250,15 +256,26 @@ def cached(url, dst):
                 os.remove(x)
         print("sharukhan-cache: evicted %s (not the index's sha256)" % os.path.basename(c))
     if not os.path.isfile(c):
-        tmp = c + ".part"
+        # this process's own name: another root's build may fetch the same
+        # file into the same cache at the same time
+        tmp = "%s.part.%d" % (c, os.getpid())
         os.makedirs(os.path.dirname(c), exist_ok=True)
         if os.path.lexists(tmp):
             os.remove(tmp)
-        try:
-            orig(url, tmp)
-        except Exception as e:
-            print("sharukhan-cache: %s: download failed (%s)" % (rel, e))
-            raise
+        # the index lists the file: a failed download is retried, and one
+        # that persists stops the build (build.py would take it for "Not
+        # found" and build a published package from source)
+        for attempt in range(1, 4):
+            try:
+                orig(url, tmp)
+                break
+            except Exception as e:
+                if os.path.lexists(tmp):
+                    os.remove(tmp)
+                if attempt == 3:
+                    raise SystemExit("sharukhan-cache: %s: the index lists it, the download failed (%s)" % (rel, e))
+                print("sharukhan-cache: %s: download attempt %d failed (%s); retrying" % (rel, attempt, e))
+                time.sleep(RETRY_WAIT * attempt)
         got = sha256(tmp)
         if got != want:
             os.remove(tmp)
@@ -592,6 +609,13 @@ pub fn plan(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool) -> R
         return Err(format!("the cached {r} ISO at {} is stale: {why}. Rebuild it with --allow-build.", iso.display()));
     }
     if !allow_build {
+        if force && iso.exists() {
+            return Err(format!(
+                "a rebuild of the {r} ISO at {} was forced, and building is off by default (a {r} build takes hours). \
+                 Run with --allow-build when you mean it.",
+                iso.display()
+            ));
+        }
         return Err(format!(
             "no {r} ISO at {} and building is off by default (a {r} build takes hours). \
              Run with --allow-build when you mean it.",
@@ -633,6 +657,12 @@ fn assemble(t: &Path, r: &str, branches: &[String], log: &mut dyn FnMut(&str)) -
     git(t, &["checkout", "-q", "-f", "-B", &format!("sharukhan-rel{r}"), &base])?;
     git(t, &["clean", "-fdq", "-e", "/stage"])?;
     for b in branches {
+        // a merge's own resolution is not picked, and the commits it brought
+        // in would be picked as the PR's: such a branch is refused
+        let merges = git(t, &["rev-list", "--merges", &format!("{base}..{}", fork_ref(b))])?;
+        if let Some(m) = merges.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return Err(format!("{b} carries merge commit {m} over {r}: a PR branch is applied by its commits; rebase it onto {r} instead of merging"));
+        }
         let picks = commits_to_pick(t, &base, &fork_ref(b))?;
         if picks.is_empty() {
             // nothing left to pick: either every commit of the branch is
@@ -706,7 +736,17 @@ fn spec_packages(t: &Path, spec: &str, dist: &str, arch: &str, log: &mut dyn FnM
     // kernel specs include kernel_cve_patches.inc
     let dir = t.join(spec).parent().map(|d| d.display().to_string()).ok_or_else(|| format!("{spec}: no directory"))?;
     let sourcedir = format!("_sourcedir {dir}");
-    let args: Vec<std::ffi::OsString> = [
+    // the package builder defines kernelsubrelease from the tree's linux
+    // spec (SpecData.py); a kernel-bound spec (falco, sysdig) carries it
+    // in its Release
+    let mut defines: Vec<String> = Vec::new();
+    if spec != LINUX_SPEC {
+        if let Some(k) = tree_kernelsubrelease(t, dist, arch, log)? {
+            defines.extend(["--define".to_string(), format!("kernelsubrelease {k}")]);
+        }
+    }
+    let mut args: Vec<std::ffi::OsString> = defines.iter().map(Into::into).collect();
+    args.extend([
         "--define",
         &sourcedir,
         "-q",
@@ -721,8 +761,7 @@ fn spec_packages(t: &Path, spec: &str, dist: &str, arch: &str, log: &mut dyn FnM
         spec,
     ]
     .iter()
-    .map(Into::into)
-    .collect();
+    .map(Into::into));
     let out = crate::builder::tool_command("rpmspec", t, &args, log)?.output().map_err(|e| format!("rpmspec {spec}: {e}"))?;
     if !out.status.success() {
         return Err(format!("rpmspec {spec}: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -779,10 +818,23 @@ pub fn in_no_repository(record: &str, passes: usize) -> Option<Vec<String>> {
     Some(first.iter().filter(|f| rest.iter().all(|s| s.contains(*f))).cloned().collect())
 }
 
+/// The spec 4.0's package builder takes the kernel version from.
+const LINUX_SPEC: &str = "SPECS/linux/linux.spec";
+
+/// The tree's kernelsubrelease (see [`kernelsubrelease`]); None when the
+/// tree has no linux spec.
+fn tree_kernelsubrelease(t: &Path, dist: &str, arch: &str, log: &mut dyn FnMut(&str)) -> Result<Option<String>, String> {
+    if !t.join(LINUX_SPEC).is_file() {
+        return Ok(None);
+    }
+    let pk = spec_packages(t, LINUX_SPEC, dist, arch, log)?;
+    kernelsubrelease(&pk).map(Some).ok_or_else(|| format!("{LINUX_SPEC}: no linux package with a version a.b.c and a numeric release"))
+}
+
 /// The kernelsubrelease 4.0's package builder gives kernel-bound specs
 /// (SpecData.py: `.%02d%02d%03d%03d` of the linux spec's version and the
-/// first field of its release, an `rcN` field skipped), from a changed
-/// linux spec's version-release; None when no linux spec is changed.
+/// first field of its release, an `rcN` field skipped), from the linux
+/// spec's packages (`linux`'s version-release); None without one.
 pub fn kernelsubrelease(want: &[(String, String)]) -> Option<String> {
     let vr = want.iter().find(|(n, _)| n == "linux").map(|(_, vr)| vr)?;
     let (v, r) = vr.split_once('-')?;
@@ -1103,7 +1155,9 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     }
     match fs::read_to_string(&misses).ok().and_then(|m| in_no_repository(&m, urls.len())) {
         Some(none) => {
-            let (own, kernel, other) = group_missing(&none, &changed, kernelsubrelease(&want).as_deref(), &dist);
+            // renamed by the PRs only when they change the linux spec
+            let ksub = if changed.contains("linux") { kernelsubrelease(&want) } else { None };
+            let (own, kernel, other) = group_missing(&none, &changed, ksub.as_deref(), &dist);
             for l in missing_report(&own, &kernel, &other) {
                 log(&l);
             }
@@ -1356,7 +1410,7 @@ def main():
         assert_eq!(calls.matches("https://repo/RPMS/x86_64/repodata/repomd.xml").count(), 1, "a 404 is no repository, remembered: {calls}");
         assert!(!calls.contains("https://repo/RPMS/x86_64/absent") && calls.contains("refused RPMS/x86_64/absent-1-1"), "an RPM the index lacks is refused without a request: {calls}");
         assert_eq!(fs::read_to_string(rc.join("x86_64/new-1-1.ph4.x86_64.rpm")).unwrap(), "new-rpm");
-        assert!(!rc.join(".index/repomd.xml").exists());
+        assert_eq!(fs::read_dir(rc.join(".index")).unwrap().count(), 0, "the index files are removed after use");
         assert!(calls.ends_with("build.py -c cfg.json -t minimal-iso"), "{calls}");
         assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/cached-1-1.ph4.x86_64.rpm")).unwrap(), "from-cache");
         assert!(rc.join("x86_64/new-1-1.ph4.x86_64.rpm").is_file(), "fetched into the cache");
@@ -1372,7 +1426,7 @@ def main():
             let m = fs::read_to_string(rc.join(format!("x86_64/{f}-1-1.ph4.x86_64.rpm.sha256"))).unwrap();
             assert!(m.starts_with(&format!("{} ", sha256_of(b))), "{f}: {m}");
         }
-        assert!(fs::read_dir(rc.join("x86_64")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
+        assert!(fs::read_dir(rc.join("x86_64")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part")));
         let run = || Command::new("python3").arg(&drv).arg(&tree).arg(&rc).arg(&sc).args(["-c", "cfg.json", "-t", "minimal-iso"]).output().unwrap();
         // again, nothing changed: no RPM is downloaded
         for f in ["cached", "new", "stale"] {
@@ -1389,7 +1443,8 @@ def main():
         assert!(!o.status.success());
         let err = String::from_utf8_lossy(&o.stderr).to_string() + &String::from_utf8_lossy(&o.stdout);
         assert!(err.contains("evicted cached-1-1") && err.contains("the index says"), "{err}");
-        assert!(!rc.join("x86_64/cached-1-1.ph4.x86_64.rpm").exists() && !rc.join("x86_64/cached-1-1.ph4.x86_64.rpm.part").exists());
+        assert!(!rc.join("x86_64/cached-1-1.ph4.x86_64.rpm").exists());
+        assert!(fs::read_dir(rc.join("x86_64")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part")));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1605,6 +1660,19 @@ def main():
         g(&["update-ref", &fork_ref("bad"), "bad"]);
         let e = assemble(&d, "4.0", &["bad".to_string()], &mut |_| {}).unwrap_err();
         assert!(e.contains("CONFLICT applying bad"), "{e}");
+        // a branch that merges another line into itself is refused by name
+        g(&["checkout", "-q", "-b", "side", "4.0"]);
+        fs::write(d.join("s"), "1\n").unwrap();
+        g(&["add", "s"]);
+        g(&["commit", "-q", "-m", "side"]);
+        g(&["checkout", "-q", "-b", "merged", "4.0"]);
+        fs::write(d.join("m"), "1\n").unwrap();
+        g(&["add", "m"]);
+        g(&["commit", "-q", "-m", "merged"]);
+        g(&["merge", "-q", "--no-ff", "--no-edit", "side"]);
+        g(&["update-ref", &fork_ref("merged"), "merged"]);
+        let e = assemble(&d, "4.0", &["merged".to_string()], &mut |_| {}).unwrap_err();
+        assert!(e.contains("merged carries merge commit") && e.contains("rebase it onto 4.0"), "{e}");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1782,6 +1850,9 @@ def logger_for(name):
 FILES = ["x86_64/a-1-1.ph4.x86_64.rpm", "x86_64/b-1-1.ph4.x86_64.rpm", "x86_64/broken-1-1.ph4.x86_64.rpm",
          "x86_64/linux-5.10.276-2.ph4.x86_64.rpm", "x86_64/falco-0.36.2-3.0510276002.ph4.x86_64.rpm",
          "x86_64/chromium-142.0.7444.175-1.ph4.x86_64.rpm"]
+# the file whose download fails, only when asked for
+if not os.path.exists("with-broken"):
+    FILES.remove("x86_64/broken-1-1.ph4.x86_64.rpm")
 class SpecDependencyGenerator:
     def __init__(self):
         self.logger = logger_for("SpecDeps")
@@ -1815,10 +1886,11 @@ def main():
         )
         .unwrap();
         let drv = d.join("driver.py");
-        fs::write(&drv, DRIVER).unwrap();
+        // no waits between download attempts here
+        fs::write(&drv, DRIVER.replace("RETRY_WAIT = 5", "RETRY_WAIT = 0")).unwrap();
         let caches = Caches { driver: drv.clone(), rpms: rc.clone(), sources: sc.clone() };
-        let mut out = String::new();
-        for url in ["https://repo/release", "https://repo/updates"] {
+        // one pass, stdout and stderr into one file as the build log has them
+        let pass = |url: &str| {
             let o = d.join("pass.log");
             let f = fs::File::create(&o).unwrap();
             let st = Command::new("python3")
@@ -1827,21 +1899,25 @@ def main():
                 .stderr(f)
                 .status()
                 .unwrap();
-            assert!(st.success());
-            out.push_str(&fs::read_to_string(&o).unwrap());
+            (st.success(), fs::read_to_string(&o).unwrap())
+        };
+        let mut out = String::new();
+        for url in ["https://repo/release", "https://repo/updates"] {
+            let (ok, o) = pass(url);
+            assert!(ok, "{o}");
+            out.push_str(&o);
         }
         eprintln!("{out}");
-        // 2 controls per pass, and the failed download's own
-        assert_eq!(out.lines().filter(|l| *l == "Not found").count(), 5, "{out}");
-        assert!(out.contains("sharukhan-cache: https://repo/release: 5 of 6 not in the index (the next repository is tried, if any)\n"), "{out}");
-        assert!(out.contains("sharukhan-cache: https://repo/updates: 3 of 5 not in the index (the next repository is tried, if any)\n"), "{out}");
+        // only the controls' (2 per pass): every bare line of a miss is dropped
+        assert_eq!(out.lines().filter(|l| *l == "Not found").count(), 4, "{out}");
+        assert!(out.contains("sharukhan-cache: https://repo/release: 4 of 5 not in the index (the next repository is tried, if any)\n"), "{out}");
+        assert!(out.contains("sharukhan-cache: https://repo/updates: 3 of 4 not in the index (the next repository is tried, if any)\n"), "{out}");
         assert!(out.contains("List of missing files: ['x86_64/b-1-1"), "build.py's own list stays: {out}");
-        // the real error: named, with its reason, and in order: the print
-        // before it, build.py's line after it, the next file after that
+        // prints and log lines in their order (-u): each pass's list
+        // (stderr) comes after its last download line (stdout)
         let updates = out.find("https://repo/updates lists 2 packages").expect(&out);
         let at = |s: &str| out[updates..].find(s).map(|i| i + updates).unwrap_or_else(|| panic!("{s}: {out}"));
-        let failed = at("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: download failed (HTTP 500)\nNot found\n");
-        assert!(at("Downloading x86_64/broken-1-1") < failed && failed < at("Downloading x86_64/linux"), "{out}");
+        assert!(at("Downloading x86_64/chromium") < at("List of missing files") && at("List of missing files") < at("sharukhan-cache: https://repo/updates: 3"), "{out}");
         assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/b-1-1.ph4.x86_64.rpm")).unwrap(), "b-1-1.ph4.x86_64.rpm");
         // the files in no repository, grouped
         let rec = fs::read_to_string(tree.join("stage").join(MISSES)).unwrap();
@@ -1864,6 +1940,17 @@ def main():
         // without a changed linux spec nothing is taken for kernel-bound
         let (own, kernel, other) = group_missing(&none, &names(&["openssl"]), None, ".ph4");
         assert!(own.is_empty() && kernel.is_empty() && other.len() == 3, "{other:?}");
+        // a file the index lists whose download keeps failing: retried,
+        // then the seeding stops with its name and reason (build.py would
+        // log a bare "Not found" and the file would be built from source)
+        fs::write(tree.join("with-broken"), "").unwrap();
+        let (ok, o) = pass("https://repo/updates");
+        eprintln!("{o}");
+        assert!(!ok, "{o}");
+        assert!(o.contains("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: download attempt 1 failed (HTTP 500); retrying\n"), "{o}");
+        assert!(o.contains("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: the index lists it, the download failed (HTTP 500)"), "{o}");
+        assert!(!o.lines().any(|l| l == "Not found") && !o.contains("Downloading x86_64/linux"), "{o}");
+        assert!(fs::read_dir(rc.join("x86_64")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part")));
         let _ = fs::remove_dir_all(&d);
     }
 

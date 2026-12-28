@@ -416,8 +416,6 @@ fn host_runnable(sel: &[Permutation], say: &mut dyn FnMut(&str)) -> Vec<Permutat
     runnable
 }
 
-/// Group rows by the ISO that serves them, keeping matrix order so the cheap
-/// rows of a cached ISO run before anything that needs another one.
 /// The order build roots are built in, so each reuses what the ones before
 /// it downloaded: the mainline root first (its stage/SOURCES is the source
 /// cache every subrelease root restores from), then the pinned subreleases,
@@ -429,6 +427,10 @@ pub fn root_rank(p: &Permutation) -> (bool, bool, u32) {
     (p.arch() != std::env::consts::ARCH, p.release.is_some(), p.subrelease.unwrap_or(0))
 }
 
+/// Group rows by the ISO that serves them. The groups are ordered by their
+/// build root ([`root_rank`], stable), and within a root keep matrix order,
+/// so the cheap rows of a cached ISO run before anything that needs another
+/// one of the same root.
 fn group_rows(cfg: &Config, rows: &[Permutation]) -> Vec<Group> {
     let mut out = group_rows_in_matrix_order(cfg, rows);
     out.sort_by_key(|g| root_rank(&g.rows[0]));

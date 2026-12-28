@@ -1303,17 +1303,6 @@ fn openjdk_build_flag(c: &mut Ctx, arch: &str, sub: Option<u32>) -> Result<(), S
     openjdk_flag_in(&mut fx)
 }
 
-/// Gives every openjdk spec of both trees `--build=<arch>-unknown-linux-gnu`,
-/// the subrelease copies (SPECS/90/openjdk) included: subrelease 90 builds
-/// openjdk21 0.0.1 from source, which Broadcom does not publish. A spec that
-/// already names a different `--build=` triplet is corrected.
-///
-/// A spec that runs configure without the anchor line is an error only when
-/// it builds at `sub` (it would fail hours in); one that does not build there
-/// is only reported.
-///
-/// Only `openjdk` directories: 4.0's SPECS/openjdk8 (jdk8u) has no such
-/// check in its config.guess or generated configure, so nothing to fix.
 /// The openjdk specs of `fx`'s trees that [`openjdk_flag_in`] cannot fix:
 /// they run configure without the flag, name no other `--build=` triplet,
 /// and have no `--disable-warnings-as-errors` line to append it to. Whether
@@ -1345,6 +1334,17 @@ pub fn openjdk_specs_without_anchor(fx: &Fx) -> Vec<PathBuf> {
     v
 }
 
+/// Gives every openjdk spec of both trees `--build=<arch>-unknown-linux-gnu`,
+/// the subrelease copies (SPECS/90/openjdk) included: subrelease 90 builds
+/// openjdk21 0.0.1 from source, which Broadcom does not publish. A spec that
+/// already names a different `--build=` triplet is corrected.
+///
+/// A spec that runs configure without the anchor line is an error only when
+/// it builds at `sub` (it would fail hours in); one that does not build there
+/// is only reported.
+///
+/// Only `openjdk` directories: 4.0's SPECS/openjdk8 (jdk8u) has no such
+/// check in its config.guess or generated configure, so nothing to fix.
 fn openjdk_flag_in(c: &mut Fx) -> Result<(), String> {
     let flag = format!("--build={}-unknown-linux-gnu", c.arch);
     let sub = c.sub;
@@ -6400,9 +6400,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// The precondition is evaluated against the tree, not against which
-    /// release is being built - that is the property that stops the five
-    /// scripts' fixup table growing back.
     /// relbuild's tree (4.0) is both trees: every host fixup reaches it once,
     /// the triplet is `arch`'s (any architecture: the argument), 4.0's
     /// openjdk8 (jdk8u: no WSL check in its configure) is left alone, and
@@ -6526,6 +6523,9 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The precondition is evaluated against the tree, not against which
+    /// release is being built - that is the property that stops the five
+    /// scripts' fixup table growing back.
     #[test]
     fn a_fixup_that_is_already_correct_is_skipped() {
         let tmp = crate::safepath::test_base().join(format!("shk-fix-{}", std::process::id()));
