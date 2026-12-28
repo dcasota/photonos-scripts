@@ -170,8 +170,10 @@ fn media_find(iso: &Path, pattern: &str) -> Result<Vec<String>, String> {
 }
 
 fn media_read(iso: &Path, inside: &str) -> Result<Vec<u8>, String> {
-    let tmp = std::env::temp_dir().join(format!("sharukhan-media-{}-{}", std::process::id(), inside.replace('/', "_")));
-    let _ = fs::remove_file(&tmp);
+    // a private directory (safepath::private_tmp), never a predictable name
+    // in the shared temp directory: xorriso runs as root
+    let dir = crate::safepath::private_tmp("shk-media")?;
+    let tmp = dir.join("file");
     let st = Command::new("xorriso")
         .args(["-osirrox", "on", "-indev"])
         .arg(iso)
@@ -183,6 +185,7 @@ fn media_read(iso: &Path, inside: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("running xorriso: {e}"))?;
     let b = if st.success() { fs::read(&tmp).map_err(|e| format!("{inside}: {e}")) } else { Err(format!("xorriso could not extract {inside}")) };
     let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_dir(&dir);
     b
 }
 

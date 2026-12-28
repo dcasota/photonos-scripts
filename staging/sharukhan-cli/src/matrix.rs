@@ -150,17 +150,7 @@ impl Permutation {
 
     /// The architecture this row's ISO is for.
     pub fn arch(&self) -> &str {
-        if self
-            .canister
-            .split('+')
-            .next()
-            .unwrap_or("")
-            .contains("aarch64")
-        {
-            "aarch64"
-        } else {
-            "x86_64"
-        }
+        canister_arch(&self.canister)
     }
 
     #[cfg(test)]
@@ -244,7 +234,12 @@ impl Permutation {
                     if let Some(why) = crate::relbuild::unsupported(r) {
                         return Some(format!("release={r}: {why}"));
                     }
-                    // built and checked, never installed: runnable as build-only
+                    if let Some(why) = release_canister_unsupported(r, &self.canister, self.arch()) {
+                        return Some(why);
+                    }
+                    // built and checked, never installed: runnable as
+                    // build-only. The variant (kickstart keys) and the net
+                    // are install axes, which a build-only row never reaches.
                     return None;
                 }
             }
@@ -256,6 +251,9 @@ impl Permutation {
             if let Some(why) = crate::relbuild::unsupported(r) {
                 return Some(format!("release={r}: {why}"));
             }
+            if let Some(why) = release_canister_unsupported(r, &self.canister, self.arch()) {
+                return Some(why);
+            }
             if let Some(why) = crate::relbuild::variant_unsupported(r, &self.variant) {
                 return Some(format!("release={r}: {why}"));
             }
@@ -264,6 +262,29 @@ impl Permutation {
             .unrunnable_reason()
             .map(|r| format!("net={}: {r}", self.net))
     }
+}
+
+/// The architecture a canister axis builds media for (`fips0-aarch64`:
+/// aarch64; any other: x86_64). A matrix row and a build request
+/// (relbuild::req_arch) both read it here, so they never disagree.
+pub fn canister_arch(canister: &str) -> &'static str {
+    if canister.split('+').next().unwrap_or("").contains("aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
+}
+
+/// Another release's row asks for a canister its build path refuses
+/// (relbuild::canister_ok, the check build-iso applies): skipped with the
+/// reason here rather than offered and refused at the build.
+fn release_canister_unsupported(r: &str, canister: &str, arch: &str) -> Option<String> {
+    (!crate::relbuild::canister_ok(canister, arch)).then(|| {
+        format!(
+            "release={r}: canister={canister} has no {r} path (prebuilt on x86_64, fips0-<arch> on \
+             another architecture; Hyper-V variants are 5.0 axes)"
+        )
+    })
 }
 
 /// The rows as a command sees them. Under a kernel profile (`--kernel`) every
@@ -452,6 +473,32 @@ mod tests {
         let n = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), n, "duplicate permutation id");
+    }
+
+    /// Another release's row with a canister its build path refuses
+    /// (relbuild::canister_ok) is skipped with the reason, never offered and
+    /// then refused at the build; the canisters the path takes are offered.
+    #[test]
+    fn a_release_row_with_a_canister_its_path_refuses_is_skipped() {
+        let m = parse(
+            "x01 minimal 2.7 no ext4 ks none - pass prebuilt+hyperv - - - 4.0\n\
+             x02 minimal 2.7 no ext4 ks none - pass equivalent - - - 4.0\n\
+             x03 minimal 2.7 no ext4 ks none - pass prebuilt - - - 4.0\n\
+             x04 minimal 2.7 no ext4 ks none - pass fips0-aarch64+hyperv - - - 4.0\n\
+             x05 minimal 2.7 no ext4 ks none - pass fips0-aarch64 - - - 4.0",
+            "t",
+        )
+        .unwrap();
+        for p in &m[..2] {
+            let why = p.unrunnable_reason_on("x86_64", true).unwrap_or_default();
+            assert!(why.contains("has no 4.0 path"), "{}: {why}", p.id);
+        }
+        assert_eq!(m[2].unrunnable_reason_on("x86_64", true), None);
+        assert!(m[3].unrunnable_reason_on("x86_64", true).unwrap_or_default().contains("has no 4.0 path"));
+        assert_eq!(m[4].unrunnable_reason_on("x86_64", true), None, "emulated, build-only");
+        assert_eq!(m[4].unrunnable_reason_on("aarch64", true), None, "native on an aarch64 host");
+        assert_eq!(canister_arch("fips0-aarch64+hyperv"), "aarch64");
+        assert_eq!(canister_arch("prebuilt"), "x86_64");
     }
 
     /// The release axis: `-` is the tree's own, 4.0 is another ISO with its

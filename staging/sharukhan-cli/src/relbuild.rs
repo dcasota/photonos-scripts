@@ -375,18 +375,15 @@ pub const NO_CASCADE_ARCH: &str = "{release} {arch}: no build path - the {releas
 /// The architecture a request's media are for: its canister axis names it
 /// (`fips0-aarch64`), as a matrix row's does (Permutation::arch).
 pub fn req_arch(req: &IsoRequest) -> &'static str {
-    if req.canister.split('+').next().unwrap_or("").contains("aarch64") {
-        "aarch64"
-    } else {
-        std::env::consts::ARCH
-    }
+    crate::matrix::canister_arch(&req.canister)
 }
 
-/// The canister a request may ask for on `arch`: the release's own prebuilt
-/// one on the host's architecture, `fips0-<arch>` (no FIPS canister is
-/// published for it) on an emulated one.
+/// The canister a request may ask for on media of `arch`, decided by the
+/// media, not by whether the build is emulated: the release's own prebuilt
+/// one on x86_64, `fips0-<arch>` (no FIPS canister is published for it) on
+/// any other architecture, natively built or not.
 pub fn canister_ok(canister: &str, arch: &str) -> bool {
-    if arch == std::env::consts::ARCH {
+    if arch == "x86_64" {
         canister == "prebuilt"
     } else {
         canister == format!("fips0-{arch}")
@@ -502,7 +499,22 @@ pub fn check_request(cfg: &Config, req: &IsoRequest, r: &str) -> Result<(), Stri
             req.canister
         ));
     }
-    crate::builder::flavour(arch)?;
+    let fl = crate::builder::flavour(arch)?;
+    // an emulated build always runs in the builder container, which sees
+    // only the builder's shared root: the root and the caches (under the
+    // work directory) must lie below it, or the first build.py call fails
+    if fl.emulated() {
+        let shared = crate::builder::shared_root();
+        if !root(cfg, r, arch).starts_with(&shared) || !cfg.work.starts_with(&shared) {
+            return Err(format!(
+                "release {r} {arch}: an emulated build runs in the builder container, which sees only \
+                 the shared root {} (MC_BUILDER_SHARED_ROOT); the work directory {} (MC_WORK) is \
+                 outside it",
+                shared.display(),
+                cfg.work.display()
+            ));
+        }
+    }
     if req.kernel.is_some() || req.systemd.is_some() || req.subrelease.is_some() || !req.hyperv.is_empty() || req.compose_only {
         return Err(format!(
             "release {r}: kernel and systemd profiles, pinned subreleases, Hyper-V variants and \
@@ -1696,13 +1708,13 @@ def main():
     #[test]
     fn an_aarch64_request_is_named_by_its_canister_and_takes_fips0() {
         assert_eq!(req_arch(&req("fips0-aarch64")), "aarch64");
-        assert_eq!(req_arch(&req("prebuilt")), std::env::consts::ARCH);
-        assert!(canister_ok("prebuilt", std::env::consts::ARCH));
-        if std::env::consts::ARCH == "x86_64" {
-            assert!(canister_ok("fips0-aarch64", "aarch64"));
-            assert!(!canister_ok("prebuilt", "aarch64"), "no prebuilt FIPS canister for aarch64");
-            assert!(!canister_ok("fips0-aarch64", "x86_64"));
-        }
+        assert_eq!(req_arch(&req("prebuilt")), "x86_64", "the matrix's answer (Permutation::arch), whatever the host");
+        // by the media's architecture, on any host (an aarch64 host builds a08 natively)
+        assert!(canister_ok("prebuilt", "x86_64"));
+        assert!(canister_ok("fips0-aarch64", "aarch64"));
+        assert!(!canister_ok("prebuilt", "aarch64"), "no prebuilt FIPS canister for aarch64");
+        assert!(!canister_ok("fips0-aarch64", "x86_64"));
+        assert!(!canister_ok("fips0-aarch64+hyperv", "aarch64"), "a Hyper-V variant is a 5.0 axis");
     }
 
     #[test]
@@ -1727,7 +1739,9 @@ def main():
             return;
         }
         let m = crate::matrix::parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        // the deployed layout: the work directory below the builder's shared root
+        cfg.work = crate::builder::shared_root().join("work");
         let emu = crate::matrix::Permutation::arm64_builder_available();
         for id in ["a08", "a09"] {
             let p = m.iter().find(|p| p.id == id).unwrap();
@@ -1736,6 +1750,14 @@ def main():
             assert_eq!(p.unrunnable_reason_with(emu).is_none(), emu, "{id}: {:?}", p.unrunnable_reason_with(emu));
             assert_eq!(check_request(&cfg, &rq, "4.0").is_ok(), emu, "{id}: the row is offered exactly when the path takes it");
             assert!(p.unrunnable_reason_with(false).is_some(), "{id}: without a handler it is skipped");
+            if emu {
+                // a work directory the builder container cannot see is refused
+                // before anything is cloned, with the setting to change
+                let mut outside = cfg.clone();
+                outside.work = std::path::PathBuf::from("/nonexistent-shk-work");
+                let e = check_request(&outside, &rq, "4.0").unwrap_err();
+                assert!(e.contains("MC_WORK") && e.contains("shared root"), "{e}");
+            }
         }
         assert!(root(&cfg, "4.0", "aarch64").ends_with("rel4.0-root-aarch64"));
         assert!(rpm_cache(&cfg, "4.0", "aarch64").ends_with("4.0-aarch64/RPMS"));

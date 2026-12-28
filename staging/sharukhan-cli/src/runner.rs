@@ -601,12 +601,16 @@ fn row_verdict(facts: &install::Facts, checks: &crate::evidence::Checks) -> RowV
 /// and never an install.
 fn build_only_row(cfg: &Config, p: &Permutation, iso: &Path, gate: Option<&media::Gate>, logf: &mut File) -> Result<(String, RowVerdict), String> {
     use crate::evidence::{Checks, Status};
+    // everything that can fail before Checks::init: init points the row's
+    // checks-latest at the new file, and a file left with its meta lines
+    // alone would read as a passed row in `report`
+    let attribution = crate::evidence::load_attribution_file(&cfg.check_prs)?;
+    let real = std::fs::canonicalize(iso).map_err(|e| format!("{}: {e}", iso.display()))?;
     let stamp = job::stamp();
     let mut c = Checks::init(&cfg.results_dir, &p.id, &stamp)?;
-    c.attribution = crate::evidence::load_attribution_file(&cfg.check_prs)?;
+    c.attribution = attribution;
     c.check("meta.doc_verdict", Status::Info, "", &p.doc, "what ISO-PERMUTATION-MATRIX.md records");
     c.check("meta.expected", Status::Info, "", &p.expect, "expected with all PRs applied");
-    let real = std::fs::canonicalize(iso).map_err(|e| format!("{}: {e}", iso.display()))?;
     let sum = iso.parent().map(|d| d.join("photon.iso.sha256")).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
     // the media must be for the row's architecture: its RPMs, its EFI
     // loaders and its EFI-stub kernels

@@ -131,7 +131,7 @@ impl Flavour {
         flavour(std::env::consts::ARCH).unwrap_or(Flavour { arch: "x86_64", platform: None, base_image: BASE_IMAGE, base_id: BASE_IMAGE_ID, repo: "sharukhan/photon-builder" })
     }
 
-    fn emulated(&self) -> bool {
+    pub fn emulated(&self) -> bool {
         self.platform.is_some()
     }
 
