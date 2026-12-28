@@ -64,6 +64,9 @@ struct Group {
     rows: Vec<Permutation>,
     /// None while the group is still admissible; Some(reason) once refused.
     refused: Option<String>,
+    /// Left out by owner decision (`[excluded groups]`): not built, its rows
+    /// not run, and neither passed nor failed. Never refused as well.
+    excluded: Option<crate::variants::GroupExclusion>,
     /// The media observation, made exactly once. A later phase never re-derives
     /// it: evidence observed in one phase is authoritative.
     gate: Option<media::Gate>,
@@ -78,6 +81,8 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     }
     let all_rows = matrix::rows(cfg)?;
     let sel = matrix::select(&all_rows, o.only.as_deref())?;
+    // Before anything else: a malformed or stale exclusion stops the run here.
+    let exclusions = crate::exclusion::load(cfg, &all_rows, &mut |m| println!("{m}"))?;
 
     // --- what this host and this harness can actually drive ----------------
     let mut runnable: Vec<Permutation> = Vec::new();
@@ -200,7 +205,7 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
         ),
         None => None,
     };
-    let (groups, admissible) = match prepare_media(cfg, o, &runnable, jlog.as_mut()) {
+    let (groups, admissible) = match prepare_media(cfg, o, &runnable, &exclusions, jlog.as_mut()) {
         Ok(v) => v,
         Err(e) => {
             if let (Some((job_id, _, _, _)), Some(f)) = (&job, jlog.as_mut()) {
@@ -214,7 +219,7 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     if o.dry_run {
         println!("\nwould run {admissible} row(s), sequentially:");
         for g in &groups {
-            if g.refused.is_some() {
+            if g.refused.is_some() || g.excluded.is_some() {
                 continue;
             }
             for p in &g.rows {
@@ -232,6 +237,9 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
                 );
             }
         }
+        for (key, rows, why) in excluded_groups(&groups) {
+            println!("  not run {key:<24} {rows}: {why}");
+        }
         println!("\ndry run: no job recorded, nothing executed");
         return Ok(());
     }
@@ -248,6 +256,10 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
         &format!("job {job_id} pid {pid} selection {label}"),
     );
     for g in &groups {
+        if let Some(x) = &g.excluded {
+            say(&mut logf, &format!("group {} {}; {} row(s) not run", g.key, x.describe(), g.rows.len()));
+            continue;
+        }
         match (&g.refused, &g.gate) {
             (Some(why), _) => say(&mut logf, &format!("group {} REFUSED: {why}", g.key)),
             (None, Some(gate)) => say(
@@ -265,8 +277,9 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     let mut halted: Option<String> = None;
     let mut failed: Vec<String> = Vec::new();
     let refused: Vec<String> = groups.iter().filter_map(|g| g.refused.as_ref().map(|w| format!("{} ({w})", g.key))).collect();
+    let excluded: Vec<String> = excluded_groups(&groups).into_iter().map(|(k, rows, why)| format!("{k} [{rows}] ({why})")).collect();
     'outer: for g in &groups {
-        if g.refused.is_some() {
+        if g.refused.is_some() || g.excluded.is_some() {
             continue;
         }
         for p in &g.rows {
@@ -308,7 +321,7 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
         }
     }
 
-    let outcome = run_outcome(&failed, &refused, halted.as_deref());
+    let outcome = run_outcome(&failed, &refused, &excluded, halted.as_deref());
     let state = if outcome.is_err() { job::FAILED } else { job::DONE };
     say(
         &mut logf,
@@ -340,10 +353,26 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     println!("\njob {job_id} {state}: {attempted} of {admissible} admissible row(s) attempted");
     println!("evidence: {}", log_path.display());
     println!("results:  sharukhan report --only {label}");
-    if let Err(e) = &outcome {
-        say(&mut logf, &format!("job {job_id} did not pass: {e}"));
+    match &outcome {
+        Ok(summary) => {
+            say(&mut logf, &format!("job {job_id} passed: {summary}"));
+            println!("{summary}");
+        }
+        Err(e) => say(&mut logf, &format!("job {job_id} did not pass: {e}")),
     }
-    outcome
+    outcome.map(|_| ())
+}
+
+/// The excluded groups of a run: key, row ids, and the decision.
+fn excluded_groups(groups: &[Group]) -> Vec<(String, String, String)> {
+    groups
+        .iter()
+        .filter_map(|g| {
+            let x = g.excluded.as_ref()?;
+            let ids: Vec<&str> = g.rows.iter().map(|p| p.id.as_str()).collect();
+            Some((g.key.clone(), ids.join(","), x.describe()))
+        })
+        .collect()
 }
 
 /// Group rows by the ISO that serves them, keeping matrix order so the cheap
@@ -361,6 +390,7 @@ fn group_rows(cfg: &Config, rows: &[Permutation]) -> Vec<Group> {
             iso: build::IsoRequest::for_row(p, cfg).dir(cfg).join("photon.iso"),
             rows: vec![p.clone()],
             refused: None,
+            excluded: None,
             gate: None,
             age: 0,
             would_build: false,
@@ -492,7 +522,17 @@ fn run_row(
 /// What a run comes to. A run with a failed row, or an admissible row whose
 /// ISO could not be had, did not pass - whatever else went well - and says
 /// which; a caller such as a sync's GATE stage reads only this.
-pub fn run_outcome(failed: &[String], refused: &[String], halted: Option<&str>) -> Result<(), String> {
+///
+/// A group excluded by owner decision is neither: it does not fail the run,
+/// and the summary of a passed run names it as not run, never as passed.
+pub fn run_outcome(failed: &[String], refused: &[String], excluded: &[String], halted: Option<&str>) -> Result<String, String> {
+    let not_run = (!excluded.is_empty()).then(|| {
+        format!(
+            "{} ISO group(s) excluded by decision, their rows not run and neither passed nor failed: {}",
+            excluded.len(),
+            excluded.join("; ")
+        )
+    });
     let mut why = Vec::new();
     if let Some(h) = halted {
         why.push(h.to_string());
@@ -503,10 +543,11 @@ pub fn run_outcome(failed: &[String], refused: &[String], halted: Option<&str>) 
     if !refused.is_empty() {
         why.push(format!("{} ISO group(s) refused, their rows not run: {}", refused.len(), refused.join("; ")));
     }
-    if why.is_empty() {
-        Ok(())
-    } else {
-        Err(why.join("; "))
+    match (why.is_empty(), not_run) {
+        (true, None) => Ok("every admissible row passed".into()),
+        (true, Some(n)) => Ok(format!("every admissible row passed; {n}")),
+        (false, None) => Err(why.join("; ")),
+        (false, Some(n)) => Err(format!("{}; {n}", why.join("; "))),
     }
 }
 
@@ -517,12 +558,33 @@ fn prepare_media(
     cfg: &Config,
     o: &RunOpts,
     runnable: &[Permutation],
+    exclusions: &[crate::exclusion::Decision],
     mut jlog: Option<&mut File>,
 ) -> Result<(Vec<Group>, usize), String> {
     // --- media, once per ISO -----------------------------------------------
     let mut groups = group_rows(cfg, &runnable);
     println!("\nmedia");
     for g in &mut groups {
+        // Excluded by owner decision: never built. Asked only what a build
+        // WOULD do (plan, as a dry run asks), so a group that has become
+        // runnable is pointed out - and still left out: lifting a decision
+        // is the owner's, not the cache's.
+        if let Some(x) = crate::exclusion::in_force(exclusions, &g.key) {
+            println!("  EXCLUDED {:<23} {}; {} row(s) not run", g.key, x.describe(), g.rows.len());
+            let req = build::IsoRequest::for_row(&g.rows[0], cfg);
+            if let Ok(build::Plan::Cached(iso)) = build::plan(cfg, &req, false, o.allow_build) {
+                println!(
+                    "  notice   {:<23} a current ISO is cached ({}), so the group could run; it stays excluded \
+                     until line {} of {} is removed",
+                    g.key,
+                    iso.display(),
+                    x.line,
+                    cfg.variants_file.label()
+                );
+            }
+            g.excluded = Some(x.clone());
+            continue;
+        }
         // Asked for EVERY group, cached or not. Asking only when photon.iso was
         // missing let a cached ISO built from other inputs (another driver,
         // another variant patch, no inputs.txt at all) pass as current: the
@@ -535,18 +597,22 @@ fn prepare_media(
             // with --allow-build is how a dry run once purged stage/RPMS and
             // started an ISO build (2026-09-26).
             if o.dry_run {
-                match build::plan(cfg, &req, false, o.allow_build) {
-                    Ok(build::Plan::Build(iso)) => {
+                match build::plan_explained(cfg, &req, false, o.allow_build) {
+                    Ok((build::Plan::Build(iso), stale)) => {
                         println!(
                             "  would build {:<20} {} - hours; its media is checked once it exists",
                             g.key,
                             iso.display()
                         );
+                        // the reason a real run prints before it builds
+                        if let Some(why) = stale {
+                            println!("              the cached ISO is not reused: {why}");
+                        }
                         g.iso = iso;
                         g.would_build = true;
                         continue;
                     }
-                    Ok(build::Plan::Cached(iso)) => g.iso = iso,
+                    Ok((build::Plan::Cached(iso), _)) => g.iso = iso,
                     Err(why) => {
                         g.refused = Some(why);
                         println!("  REFUSED {:<24} {}", g.key, g.refused.as_ref().unwrap());
@@ -656,11 +722,11 @@ fn prepare_media(
 
     let admissible: usize = groups
         .iter()
-        .filter(|g| g.refused.is_none())
+        .filter(|g| g.refused.is_none() && g.excluded.is_none())
         .map(|g| g.rows.len())
         .sum();
     if admissible == 0 {
-        return Err("every ISO group was refused; nothing would be run".into());
+        return Err("every ISO group was refused or excluded by decision; nothing would be run".into());
     }
     Ok((groups, admissible))
 }
@@ -997,12 +1063,56 @@ mod tests {
 
     #[test]
     fn a_run_passes_only_when_every_row_passed_and_every_iso_was_had() {
-        assert!(run_outcome(&[], &[], None).is_ok());
-        let e = run_outcome(&["n05 (19 checks, 8 pass, 1 fail (install installed))".into()], &[], None).unwrap_err();
+        assert_eq!(run_outcome(&[], &[], &[], None).unwrap(), "every admissible row passed");
+        let e = run_outcome(&["n05 (19 checks, 8 pass, 1 fail (install installed))".into()], &[], &[], None).unwrap_err();
         assert!(e.starts_with("1 row(s) failed: n05"), "{e}");
-        let e = run_outcome(&[], &["full/2.8/equivalent (build failed)".into()], None).unwrap_err();
+        let e = run_outcome(&[], &["full/2.8/equivalent (build failed)".into()], &[], None).unwrap_err();
         assert!(e.contains("1 ISO group(s) refused") && e.contains("full/2.8/equivalent"), "{e}");
-        let e = run_outcome(&["k03 (boom)".into()], &[], Some("stopped before k04: disk")).unwrap_err();
+        let e = run_outcome(&["k03 (boom)".into()], &[], &[], Some("stopped before k04: disk")).unwrap_err();
         assert!(e.starts_with("stopped before k04") && e.contains("k03"), "{e}");
+    }
+
+    /// An excluded group is neither passed nor failed: alone it does not
+    /// fail the run, it never hides a failure or a refusal, and a passed
+    /// run's summary names its rows as not run - never as passed.
+    #[test]
+    fn an_excluded_group_neither_passes_nor_fails_the_run() {
+        let ex = vec!["minimal/2.8/equivalent/sr90 [e01,e02] (excluded by decision (2026-12-27): FIPS checks)".to_string()];
+        let ok = run_outcome(&[], &[], &ex, None).unwrap();
+        assert!(ok.starts_with("every admissible row passed; 1 ISO group(s) excluded by decision"), "{ok}");
+        assert!(ok.contains("not run and neither passed nor failed") && ok.contains("e01,e02") && ok.contains("2026-12-27"), "{ok}");
+        let e = run_outcome(&["k16 (install timeout)".into()], &[], &ex, None).unwrap_err();
+        assert!(e.starts_with("1 row(s) failed: k16") && e.contains("excluded by decision"), "{e}");
+        let e = run_outcome(&[], &["full/2.8/prebuilt/sr93 (build failed)".into()], &ex, None).unwrap_err();
+        assert!(e.contains("1 ISO group(s) refused") && e.contains("sr93"), "{e}");
+        let e = run_outcome(&[], &[], &ex, Some("stopped before k04: disk")).unwrap_err();
+        assert!(e.starts_with("stopped before k04"), "{e}");
+    }
+
+    /// The excluded groups a run reports: key, its rows, the decision.
+    #[test]
+    fn excluded_groups_name_their_rows_and_decision() {
+        let cfg = crate::config::Config::defaults();
+        let rows = crate::matrix::parse(
+            "e01 minimal 2.8 no ext4 ks none pass pass equivalent v4-dhcp-untag efi 90\n\
+             e02 minimal 2.8 yes ext4 ks none pass pass equivalent v4-dhcp-untag efi 90\n\
+             p01 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 90\n",
+            "test",
+        )
+        .unwrap();
+        let mut groups = group_rows(&cfg, &rows);
+        assert_eq!(groups.len(), 2);
+        groups[0].excluded = Some(crate::variants::GroupExclusion {
+            key: groups[0].key.clone(),
+            decided: "2026-12-27".into(),
+            until: None,
+            reason: "FIPS checks".into(),
+            line: 3,
+        });
+        let x = excluded_groups(&groups);
+        assert_eq!(
+            x,
+            vec![("minimal/2.8/equivalent/sr90".to_string(), "e01,e02".to_string(), "excluded by decision (2026-12-27): FIPS checks".to_string())]
+        );
     }
 }

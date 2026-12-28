@@ -13,10 +13,20 @@
 //! fix/a-common-branch
 //! [excluded]
 //! fix/an-alternative   # the reason is required
+//! [excluded groups]
+//! minimal/2.8/equivalent/sr90  decided=2026-12-27  until=kernel:6.1.196-3.ph5  # the reason is required
 //! ```
 //!
 //! The first `[variant ...]` section is the default variant: what `--poi`
 //! means when it is not given, and what the fast loop builds.
+//!
+//! `[excluded groups]` takes ISO groups out of `run` by owner decision: the
+//! key is the one `run` prints (`<iso>/<poi>/<canister>[/sr<n>][/rel<r>]`),
+//! `decided=` the date of the decision, the comment its reason, and the
+//! optional `until=` the condition that ends it (`kernel:<NEVR>`: while the
+//! group's kernel builds to exactly that NEVR). An excluded group is neither
+//! built nor run, and its rows count as neither passed nor failed
+//! (crate::exclusion).
 //!
 //! A missing or malformed file is an error, never an empty list: a variant
 //! patch built from nothing would prove nothing. `check` compares the file
@@ -38,6 +48,147 @@ pub struct Variants {
     /// Open PRs deliberately in no variant, each with its reason (the
     /// comment on its line is required).
     pub excluded: Vec<(String, String)>,
+    /// ISO groups `run` leaves out by owner decision (`[excluded groups]`).
+    pub excluded_groups: Vec<GroupExclusion>,
+}
+
+/// One `[excluded groups]` line: an ISO group left out by owner decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupExclusion {
+    /// The group key as `run` prints it (`Permutation::iso_key`).
+    pub key: String,
+    /// The date of the decision, `YYYY-MM-DD`.
+    pub decided: String,
+    /// What ends the exclusion; None: only removing the line does.
+    pub until: Option<Until>,
+    /// Why, from the line's comment; never empty.
+    pub reason: String,
+    /// The line of the file, for messages.
+    pub line: usize,
+}
+
+/// The condition that ends a group exclusion.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Until {
+    /// In force while the group's kernel builds to exactly this NEVR
+    /// (`6.1.196-3.ph5`); a moved kernel ends it.
+    Kernel(String),
+}
+
+impl std::fmt::Display for Until {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Until::Kernel(n) => write!(f, "kernel:{n}"),
+        }
+    }
+}
+
+impl GroupExclusion {
+    /// How an excluded group and its rows are named wherever a refused or
+    /// skipped one is: the run's output, the job log, `report`.
+    pub fn describe(&self) -> String {
+        format!("excluded by decision ({}): {}", self.decided, self.reason)
+    }
+}
+
+/// A group key in the form `Permutation::iso_key` writes: three non-empty
+/// fields, then an optional `sr<n>` and an optional `rel<r>`, in that order.
+fn valid_group_key(k: &str) -> bool {
+    let plain = |s: &str, extra: &[char]| {
+        s.chars().any(|c| c.is_ascii_alphanumeric()) && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+    };
+    let parts: Vec<&str> = k.split('/').collect();
+    if parts.len() < 3 || parts.len() > 5 {
+        return false;
+    }
+    if !plain(parts[0], &[]) || !plain(parts[1], &['.', '_', '-']) || !plain(parts[2], &['.', '_', '-', '+']) {
+        return false;
+    }
+    let mut rest = parts[3..].iter().peekable();
+    if let Some(n) = rest.peek().and_then(|p| p.strip_prefix("sr")) {
+        if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        rest.next();
+    }
+    if let Some(p) = rest.next() {
+        match p.strip_prefix("rel") {
+            Some(r) if plain(r, &['.']) => {}
+            _ => return false,
+        }
+    }
+    rest.next().is_none()
+}
+
+/// A calendar date `YYYY-MM-DD` (leap years included).
+pub(crate) fn valid_date(d: &str) -> bool {
+    let b = d.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let num = |s: &str| -> Option<u32> { s.chars().all(|c| c.is_ascii_digit()).then(|| s.parse().ok()).flatten() };
+    let (Some(y), Some(m), Some(day)) = (num(&d[0..4]), num(&d[5..7]), num(&d[8..10])) else {
+        return false;
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    y >= 2000 && (1..=days).contains(&day)
+}
+
+/// An RPM `version-release` (the dist included): two non-empty parts.
+fn valid_nevr(n: &str) -> bool {
+    n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '-'))
+        && n.split_once('-').map(|(v, r)| !v.is_empty() && !r.is_empty() && !r.contains('-')).unwrap_or(false)
+}
+
+/// One `[excluded groups]` line; `line` without its comment, `raw` with it.
+fn parse_group_exclusion(n: usize, line: &str, raw: &str) -> Result<GroupExclusion, String> {
+    let mut words = line.split_whitespace();
+    let key = words.next().unwrap_or_default();
+    if !valid_group_key(key) {
+        return Err(format!(
+            "line {n}: '{key}' is not an ISO group key (<iso>/<poi>/<canister>[/sr<n>][/rel<r>], as `run` prints it)"
+        ));
+    }
+    let (mut decided, mut until) = (None, None);
+    for w in words {
+        match w.split_once('=') {
+            Some(("decided", d)) => {
+                if decided.is_some() {
+                    return Err(format!("line {n}: {key} has decided= twice"));
+                }
+                if !valid_date(d) {
+                    return Err(format!("line {n}: {key} decided={d} is not a date (YYYY-MM-DD)"));
+                }
+                decided = Some(d.to_string());
+            }
+            Some(("until", u)) => {
+                if until.is_some() {
+                    return Err(format!("line {n}: {key} has until= twice"));
+                }
+                until = Some(match u.split_once(':') {
+                    Some(("kernel", nevr)) if valid_nevr(nevr) => Until::Kernel(nevr.to_string()),
+                    Some(("kernel", nevr)) => {
+                        return Err(format!("line {n}: {key} until=kernel:{nevr} is not a kernel version-release (6.1.196-3.ph5)"))
+                    }
+                    _ => return Err(format!("line {n}: {key} until={u}: the only condition is kernel:<version-release>")),
+                });
+            }
+            _ => return Err(format!("line {n}: {key}: '{w}' is neither decided=<YYYY-MM-DD> nor until=kernel:<version-release>")),
+        }
+    }
+    let decided = decided.ok_or_else(|| format!("line {n}: excluded group {key} needs decided=<YYYY-MM-DD>"))?;
+    let reason = raw.find('#').map(|p| raw[p + 1..].trim()).unwrap_or("");
+    if reason.is_empty() {
+        return Err(format!("line {n}: excluded group {key} needs its reason as a comment"));
+    }
+    Ok(GroupExclusion { key: key.to_string(), decided, until, reason: reason.to_string(), line: n })
 }
 
 /// The installer branch of a variant: `fix/poi-*` or
@@ -67,8 +218,9 @@ pub fn parse(text: &str) -> Result<Variants, String> {
         Variant(usize),
         Common,
         Excluded,
+        ExcludedGroups,
     }
-    let mut out = Variants { variants: Vec::new(), common: Vec::new(), excluded: Vec::new() };
+    let mut out = Variants { variants: Vec::new(), common: Vec::new(), excluded: Vec::new(), excluded_groups: Vec::new() };
     let mut sec = Sec::None;
     let mut seen_common = false;
     for (i, raw) in text.lines().enumerate() {
@@ -85,6 +237,8 @@ pub fn parse(text: &str) -> Result<Variants, String> {
             let h = h.trim();
             if h == "excluded" {
                 sec = Sec::Excluded;
+            } else if h == "excluded groups" {
+                sec = Sec::ExcludedGroups;
             } else if h == "common" {
                 if seen_common {
                     return Err(format!("line {n}: a second [common] section"));
@@ -105,6 +259,14 @@ pub fn parse(text: &str) -> Result<Variants, String> {
             }
             continue;
         }
+        if let Sec::ExcludedGroups = sec {
+            let g = parse_group_exclusion(n, line, raw)?;
+            if let Some(d) = out.excluded_groups.iter().find(|x| x.key == g.key) {
+                return Err(format!("line {n}: group {} excluded twice (first on line {})", g.key, d.line));
+            }
+            out.excluded_groups.push(g);
+            continue;
+        }
         if line.split_whitespace().count() != 1 || !valid_branch(line) {
             return Err(format!("line {n}: '{line}' is not one branch name"));
         }
@@ -112,6 +274,8 @@ pub fn parse(text: &str) -> Result<Variants, String> {
             Sec::None => return Err(format!("line {n}: branch {line} outside a section")),
             Sec::Variant(k) => &mut out.variants[k].branches,
             Sec::Common => &mut out.common,
+            // handled above, before the branch-name check
+            Sec::ExcludedGroups => continue,
             Sec::Excluded => {
                 let why = raw.find('#').map(|p| raw[p + 1..].trim()).unwrap_or("");
                 if why.is_empty() {
@@ -261,6 +425,61 @@ mod tests {
             ("[variant a]\nfix/poi-a\n[common]\n[excluded]\nfix/x\n", "needs its reason"),
         ] {
             let e = parse(bad).unwrap_err();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+    }
+
+    const G: &str = "[variant a]\nfix/poi-a\n[common]\n[excluded groups]\n";
+
+    #[test]
+    fn a_group_exclusion_parses_with_date_reason_and_until() {
+        let v = parse(&format!(
+            "{G}# a comment line\nminimal/2.8/equivalent/sr90  decided=2026-12-27  until=kernel:6.1.196-3.ph5  # 6.1 FIPS canister; owner decision\n\
+             full/latest/prebuilt+hyperv/sr93/rel5.0 decided=2024-02-29 # no until\n"
+        ))
+        .unwrap();
+        assert_eq!(v.excluded_groups.len(), 2);
+        let g = &v.excluded_groups[0];
+        assert_eq!(g.key, "minimal/2.8/equivalent/sr90");
+        assert_eq!(g.decided, "2026-12-27");
+        assert_eq!(g.until, Some(Until::Kernel("6.1.196-3.ph5".into())));
+        assert_eq!(g.reason, "6.1 FIPS canister; owner decision");
+        assert_eq!(g.line, 6);
+        assert_eq!(g.describe(), "excluded by decision (2026-12-27): 6.1 FIPS canister; owner decision");
+        assert_eq!(v.excluded_groups[1].until, None);
+        // the branch sections are untouched by it
+        assert!(v.excluded.is_empty() && v.common.is_empty());
+    }
+
+    #[test]
+    fn malformed_group_exclusions_are_refused() {
+        for (bad, why) in [
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27\n", "needs its reason"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27 #   \n", "needs its reason"),
+            ("minimal/2.8/equivalent/sr90 # why\n", "needs decided="),
+            ("minimal/2.8/equivalent/sr90 decided=27.12.2026 # why\n", "not a date"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-02-30 # why\n", "not a date"),
+            ("minimal/2.8/equivalent/sr90 decided=2025-02-29 # why\n", "not a date"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-13-01 # why\n", "not a date"),
+            ("minimal/2.8/equivalent/sr90 decided= # why\n", "not a date"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27 decided=2026-12-28 # why\n", "decided= twice"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27 until=kernel:6.1.196 # why\n", "not a kernel version-release"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27 until=kernel: # why\n", "not a kernel version-release"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27 until=2027-01-01 # why\n", "the only condition is kernel:"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27 until=kernel:6.1.196-3.ph5 until=kernel:6.1.196-4.ph5 # why\n", "until= twice"),
+            ("minimal/2.8/equivalent/sr90 decided=2026-12-27 because # why\n", "neither decided="),
+            ("minimal/2.8 decided=2026-12-27 # why\n", "not an ISO group key"),
+            ("minimal/2.8/equivalent/90 decided=2026-12-27 # why\n", "not an ISO group key"),
+            ("minimal/2.8/equivalent/sr/rel5 decided=2026-12-27 # why\n", "not an ISO group key"),
+            ("minimal/2.8/equivalent/rel5.0/sr90 decided=2026-12-27 # why\n", "not an ISO group key"),
+            ("minimal/../equivalent decided=2026-12-27 # why\n", "not an ISO group key"),
+            ("fix/some-branch # a branch is no group\n", "not an ISO group key"),
+            (
+                "minimal/2.8/equivalent/sr90 decided=2026-12-27 # one\nminimal/2.8/equivalent/sr90 decided=2026-12-27 # two\n",
+                "excluded twice (first on line 5)",
+            ),
+        ] {
+            let e = parse(&format!("{G}{bad}")).unwrap_err();
             assert!(e.contains(why), "{bad:?}: {e}");
         }
     }
