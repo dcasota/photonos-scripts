@@ -109,8 +109,16 @@ indexes = {}
 # not be read is not a repository without the file: remembering it as such
 # would build hundreds of published packages from source)
 NOT_A_REPOSITORY = (403, 404, 410)
-# seconds before a retry, times the attempt
-RETRY_WAIT = 5
+# a read from a published repository (its index, an RPM): attempts, and the
+# wait before retry n is RETRY_WAIT * 2**(n-1) (15, 30, 60, 120, 240 s: 7.75
+# min in all). packages.broadcom.com fails whole runs of requests for
+# minutes at a time (2026-12-28: 177 of 1054 updates RPMs in 17:37 and
+# 18:19-18:22, every one listed by the index and served again afterwards);
+# a few seconds of retry would stop the seeding at the first such outage
+ATTEMPTS = 6
+RETRY_WAIT = 15
+def retry_wait(attempt):
+    time.sleep(RETRY_WAIT * 2 ** (attempt - 1))
 def http_status(e):
     r = getattr(e, "response", None)
     return getattr(r, "status_code", None)
@@ -126,7 +134,7 @@ def index(base):
         # through the same cache at the same time
         mine = (os.path.join(tmp, "repomd.xml.%d" % os.getpid()), os.path.join(tmp, "primary.xml.gz.%d" % os.getpid()))
         root = None
-        for attempt in range(1, 4):
+        for attempt in range(1, ATTEMPTS + 1):
             try:
                 repomd = orig(base + "/repodata/repomd.xml", mine[0])
                 href = next(d.find("r:location", ns).get("href") for d in ET.parse(repomd).getroot().findall("r:data", ns) if d.get("type") == "primary")
@@ -138,10 +146,10 @@ def index(base):
                 if http_status(e) in NOT_A_REPOSITORY:
                     indexes[base] = None
                     return None
-                if attempt == 3:
-                    raise SystemExit("sharukhan-cache: the index of %s cannot be read (%s)" % (base, e))
+                if attempt == ATTEMPTS:
+                    raise SystemExit("sharukhan-cache: the index of %s cannot be read (%d attempts; %s)" % (base, attempt, e))
                 print("sharukhan-cache: index of %s, attempt %d: %s; retrying" % (base, attempt, e))
-                time.sleep(RETRY_WAIT * attempt)
+                retry_wait(attempt)
             finally:
                 for x in mine:
                     if os.path.exists(x):
@@ -262,24 +270,31 @@ def cached(url, dst):
         os.makedirs(os.path.dirname(c), exist_ok=True)
         if os.path.lexists(tmp):
             os.remove(tmp)
-        # the index lists the file: a failed download is retried, and one
-        # that persists stops the build (build.py would take it for "Not
-        # found" and build a published package from source)
-        for attempt in range(1, 4):
+        # the index lists the file: a failed download, or a body that is not
+        # the index's sha256 (an outage may answer with a short or error
+        # body), is retried, and one that persists stops the build (build.py
+        # would take it for "Not found" and build a published package from
+        # source)
+        for attempt in range(1, ATTEMPTS + 1):
             try:
                 orig(url, tmp)
-                break
-            except Exception as e:
-                if os.path.lexists(tmp):
+                got = sha256(tmp)
+                if got == want:
+                    break
+                why = "sha256 %s, the index says %s" % (got, want)
+                if attempt == ATTEMPTS:
                     os.remove(tmp)
-                if attempt == 3:
-                    raise SystemExit("sharukhan-cache: %s: the index lists it, the download failed (%s)" % (rel, e))
-                print("sharukhan-cache: %s: download attempt %d failed (%s); retrying" % (rel, attempt, e))
-                time.sleep(RETRY_WAIT * attempt)
-        got = sha256(tmp)
-        if got != want:
-            os.remove(tmp)
-            raise SystemExit("sharukhan-cache: %s has sha256 %s, the index says %s" % (rel, got, want))
+                    raise SystemExit("sharukhan-cache: %s has %s (%d attempts)" % (rel, why, attempt))
+            except Exception as e:
+                why = "the download failed (%s)" % e
+                if attempt == ATTEMPTS:
+                    if os.path.lexists(tmp):
+                        os.remove(tmp)
+                    raise SystemExit("sharukhan-cache: %s: the index lists it, %s %d times" % (rel, why, attempt))
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+            print("sharukhan-cache: %s: download attempt %d: %s; retrying" % (rel, attempt, why))
+            retry_wait(attempt)
         os.replace(tmp, c)
         open(c + ".sha256", "w").write(marker_of(c, want))
         print("sharukhan-cache: fetched %s" % os.path.basename(c))
@@ -1394,7 +1409,7 @@ def main():
         put(&sha("https://src/bad-1.tar.gz"), "bad-1.tar.gz", "corrupt");
         put(&sha("other-release-bytes"), "a-1.tar.gz", "other-release-bytes");
         let drv = d.join("driver.py");
-        fs::write(&drv, DRIVER).unwrap();
+        fs::write(&drv, DRIVER.replace("RETRY_WAIT = 15", "RETRY_WAIT = 0")).unwrap();
         let st = Command::new("python3").arg(&drv).arg(&tree).arg(&rc).arg(&sc).args(["-c", "cfg.json", "-t", "minimal-iso"]).status().unwrap();
         assert!(st.success());
         let calls = fs::read_to_string(tree.join("calls")).unwrap();
@@ -1443,6 +1458,8 @@ def main():
         assert!(!o.status.success());
         let err = String::from_utf8_lossy(&o.stderr).to_string() + &String::from_utf8_lossy(&o.stdout);
         assert!(err.contains("evicted cached-1-1") && err.contains("the index says"), "{err}");
+        // a body that is not the index's sha256 is retried like a failed download
+        assert!(err.contains("cached-1-1.ph4.x86_64.rpm: download attempt 1: sha256 ") && err.contains("(6 attempts)"), "{err}");
         assert!(!rc.join("x86_64/cached-1-1.ph4.x86_64.rpm").exists());
         assert!(fs::read_dir(rc.join("x86_64")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part")));
         let _ = fs::remove_dir_all(&d);
@@ -1887,7 +1904,7 @@ def main():
         .unwrap();
         let drv = d.join("driver.py");
         // no waits between download attempts here
-        fs::write(&drv, DRIVER.replace("RETRY_WAIT = 5", "RETRY_WAIT = 0")).unwrap();
+        fs::write(&drv, DRIVER.replace("RETRY_WAIT = 15", "RETRY_WAIT = 0")).unwrap();
         let caches = Caches { driver: drv.clone(), rpms: rc.clone(), sources: sc.clone() };
         // one pass, stdout and stderr into one file as the build log has them
         let pass = |url: &str| {
@@ -1947,8 +1964,9 @@ def main():
         let (ok, o) = pass("https://repo/updates");
         eprintln!("{o}");
         assert!(!ok, "{o}");
-        assert!(o.contains("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: download attempt 1 failed (HTTP 500); retrying\n"), "{o}");
-        assert!(o.contains("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: the index lists it, the download failed (HTTP 500)"), "{o}");
+        assert!(o.contains("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: download attempt 1: the download failed (HTTP 500); retrying\n"), "{o}");
+        assert!(o.contains("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: download attempt 5: the download failed (HTTP 500); retrying\n"), "{o}");
+        assert!(o.contains("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: the index lists it, the download failed (HTTP 500) 6 times"), "{o}");
         assert!(!o.lines().any(|l| l == "Not found") && !o.contains("Downloading x86_64/linux"), "{o}");
         assert!(fs::read_dir(rc.join("x86_64")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".part")));
         let _ = fs::remove_dir_all(&d);
