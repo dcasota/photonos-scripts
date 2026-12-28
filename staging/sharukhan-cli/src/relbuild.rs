@@ -87,10 +87,12 @@ pub const MANIFEST: &str = ".sharukhan-published";
 /// cache only with the index's sha256. A cached file is hard-linked into the
 /// stage (copied across filesystems). So a cache holds published content alone.
 pub const DRIVER: &str = r#"
-import gzip, hashlib, os, shutil, sys, time
+import gzip, hashlib, logging, os, shutil, sys, time
 import xml.etree.ElementTree as ET
 tree, rpm_cache, src_cache = (os.path.abspath(a) for a in sys.argv[1:4])
 sys.argv = ["build.py"] + sys.argv[4:]
+# the Python tools build.py starts write as they go, as this one does (-u)
+os.environ["PYTHONUNBUFFERED"] = "1"
 os.chdir(tree)
 sys.path.insert(0, tree)
 import build
@@ -165,17 +167,54 @@ def link(src, dst):
         shutil.copy2(src, tmp)
     os.replace(tmp, dst)
 def published_sha256(url):
-    """The sha256 the repository's index gives the file `url` names: the
-    repository is the url without its last two segments (<arch>/<file>),
-    else without its last one. None when no index lists it."""
+    """The repository `url` is asked of and the sha256 its index gives the
+    file: the repository is the url without its last two segments
+    (<arch>/<file>), else without its last one; the first of them with an
+    index is the one asked (else the first). The sha256 is None when no
+    index lists the file."""
     parts = url.split("/")
+    first = None
     for n in (2, 1):
         if len(parts) <= n + 3:
             continue
-        idx = index("/".join(parts[:-n]))
+        base = "/".join(parts[:-n])
+        idx = index(base)
         if idx is not None and "/".join(parts[-n:]) in idx:
-            return idx["/".join(parts[-n:])]
-    return None
+            return base, idx["/".join(parts[-n:])]
+        if first is None or (idx is not None and indexes.get(first) is None):
+            first = base
+    return first, None
+# pull-stage-rpms asks one repository for every RPM the specs name and logs
+# a bare "Not found" for each it cannot get: for one the index does not list
+# (most of them, by design: a release repository lacks what only the updates
+# repository holds) that line says nothing, so it is dropped here, and the
+# misses are counted per repository and summed up once; a download that
+# fails otherwise is printed with its name and reason, and build.py's own
+# line for it stays. The seeding's misses go to stage/MISSES, a section per
+# pass, for the list of files no repository holds.
+MISSES = os.path.join(tree, "stage", ".sharukhan-index-misses")
+asked = {}
+missed = {}
+last_miss = [False]
+class IndexMiss(logging.Filter):
+    def filter(self, rec):
+        if last_miss[0] and rec.name == "SpecDeps" and rec.funcName == "pull_stage_rpms" and rec.getMessage() == "Not found":
+            last_miss[0] = False
+            return False
+        return True
+logging.getLogger("SpecDeps").addFilter(IndexMiss())
+def summary():
+    for base in asked:
+        n = len(missed.get(base, ()))
+        where = "" if indexes.get(base) is not None else "; no repository there"
+        print("sharukhan-cache: %s: %d of %d not in the index (the next repository is tried, if any)%s" % (base, n, asked[base], where))
+    if "pull-stage-rpms" in sys.argv:
+        # one section for the run, whichever repositories it asked
+        with open(MISSES, "a") as f:
+            f.write("pass %s\n" % (" ".join(asked) or "-"))
+            for base in asked:
+                for rel in missed.get(base, ()):
+                    f.write(rel + "\n")
 # a cached RPM is trusted only through its marker: the index's sha256 it was
 # checked against, bound to the file's size, mtime and inode; anything else
 # (no marker, another checksum, the file changed) is hashed again
@@ -196,8 +235,14 @@ def cached(url, dst):
         return orig(url, dst)
     rel = d[len(stage_rpms):]
     c = os.path.join(rpm_cache, rel)
-    want = published_sha256(url)
+    last_miss[0] = False
+    base, want = published_sha256(url)
+    if base is not None:
+        asked[base] = asked.get(base, 0) + 1
     if want is None:
+        if base is not None:
+            missed.setdefault(base, []).append(rel)
+        last_miss[0] = True
         raise FileNotFoundError("%s: not in the repository's index" % rel)
     if os.path.isfile(c) and not verified(c, want):
         for x in (c, c + ".sha256"):
@@ -209,7 +254,11 @@ def cached(url, dst):
         os.makedirs(os.path.dirname(c), exist_ok=True)
         if os.path.lexists(tmp):
             os.remove(tmp)
-        orig(url, tmp)
+        try:
+            orig(url, tmp)
+        except Exception as e:
+            print("sharukhan-cache: %s: download failed (%s)" % (rel, e))
+            raise
         got = sha256(tmp)
         if got != want:
             os.remove(tmp)
@@ -249,7 +298,10 @@ def cached_get(package, source, checksum, sourcesPath, URLs, logger):
         link(d, c)
         print("sharukhan-cache: fetched %s" % source)
 build.downloader.get = cached_get
-build.main()
+try:
+    build.main()
+finally:
+    summary()
 "#;
 
 /// The shared caches: published RPMs by release and architecture, sources
@@ -703,6 +755,88 @@ fn stage_rpms(rpms: &Path) -> Vec<String> {
     v
 }
 
+/// Where the driver records the seeding's index misses (under stage/): a
+/// `pass <repository>` line per pull-stage-rpms run, then the files that
+/// repository's index does not list.
+pub const MISSES: &str = ".sharukhan-index-misses";
+
+/// The files no repository holds: missed by every one of `passes` seeding
+/// passes (a pass asks only for what the earlier ones did not seed). None
+/// when the record does not hold `passes` passes.
+pub fn in_no_repository(record: &str, passes: usize) -> Option<Vec<String>> {
+    let mut sections: Vec<BTreeSet<String>> = Vec::new();
+    for l in record.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if l.starts_with("pass ") {
+            sections.push(BTreeSet::new());
+        } else {
+            sections.last_mut()?.insert(l.to_string());
+        }
+    }
+    if passes == 0 || sections.len() != passes {
+        return None;
+    }
+    let (first, rest) = sections.split_first()?;
+    Some(first.iter().filter(|f| rest.iter().all(|s| s.contains(*f))).cloned().collect())
+}
+
+/// The kernelsubrelease 4.0's package builder gives kernel-bound specs
+/// (SpecData.py: `.%02d%02d%03d%03d` of the linux spec's version and the
+/// first field of its release, an `rcN` field skipped), from a changed
+/// linux spec's version-release; None when no linux spec is changed.
+pub fn kernelsubrelease(want: &[(String, String)]) -> Option<String> {
+    let vr = want.iter().find(|(n, _)| n == "linux").map(|(_, vr)| vr)?;
+    let (v, r) = vr.split_once('-')?;
+    let mut nums = v.split('.').map(|x| x.parse::<u32>().ok());
+    let (a, b, c) = (nums.next()??, nums.next()??, nums.next()??);
+    if nums.next().is_some() {
+        return None;
+    }
+    let mut rf = r.split('.');
+    let mut first = rf.next()?;
+    if first.strip_prefix("rc").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+        first = rf.next()?;
+    }
+    let rel: u32 = first.parse().ok()?;
+    Some(format!(".{a:02}{b:02}{c:03}{rel:03}"))
+}
+
+/// The files in no repository, grouped: built from the changed specs (the
+/// expected ones); kernel-bound, renamed by the PRs' kernel Release change
+/// (their release carries `ksub`, the changed linux spec's
+/// kernelsubrelease); and every other one.
+pub fn group_missing(files: &[String], changed: &BTreeSet<String>, ksub: Option<&str>, dist: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut own, mut kernel, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    for f in files {
+        let base = f.rsplit('/').next().unwrap_or(f).to_string();
+        let release = crate::buildexec::parse_rpm_name(&base).map(|(_, _, r)| r).unwrap_or_default();
+        let release = release.strip_suffix(dist).unwrap_or(&release);
+        if rpm_of(f, changed) {
+            own.push(base);
+        } else if ksub.is_some_and(|k| release.ends_with(k)) {
+            kernel.push(base);
+        } else {
+            other.push(base);
+        }
+    }
+    (own, kernel, other)
+}
+
+/// The log lines for the files in no repository (see [`group_missing`]).
+pub fn missing_report(own: &[String], kernel: &[String], other: &[String]) -> Vec<String> {
+    let n = own.len() + kernel.len() + other.len();
+    let mut v = vec![format!("  in no repository: {n} file(s)")];
+    if !own.is_empty() {
+        v.push(format!("    built from the changed specs (expected): {}", own.len()));
+    }
+    if !kernel.is_empty() {
+        v.push(format!("    kernel-bound, renamed by a kernel Release change: {}: {}", kernel.len(), kernel.join(", ")));
+    }
+    if !other.is_empty() {
+        v.push(format!("    other: {}: {}", other.len(), other.join(", ")));
+    }
+    v
+}
+
 /// Whether an RPM file belongs to one of `names` (its debuginfo included),
 /// at any version.
 pub fn rpm_of(file: &str, names: &BTreeSet<String>) -> bool {
@@ -856,15 +990,22 @@ struct Caches {
     sources: PathBuf,
 }
 
+/// python3's arguments for build.py under the driver. `-u`: build.py's
+/// prints (stdout) and its log lines (stderr) reach the log as they are
+/// written, in their order, not when a pipe buffer fills.
+fn driver_args(t: &Path, caches: &Caches, cfg_file: &str, target: &str, extra: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-u".into()];
+    for p in [&caches.driver, &t.to_path_buf(), &caches.rpms, &caches.sources] {
+        args.push(p.to_string_lossy().to_string());
+    }
+    args.extend(["-c", cfg_file, "-t", target].iter().map(|s| s.to_string()));
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args
+}
+
 fn build_py(t: &Path, caches: &Caches, cfg_file: &str, target: &str, extra: &[&str], log_file: &Path, log: &mut dyn FnMut(&str)) -> Result<i32, String> {
-    let (d, rp, sp, tt) = (
-        caches.driver.to_string_lossy().to_string(),
-        caches.rpms.to_string_lossy().to_string(),
-        caches.sources.to_string_lossy().to_string(),
-        t.to_string_lossy().to_string(),
-    );
-    let mut args = vec![d.as_str(), tt.as_str(), rp.as_str(), sp.as_str(), "-c", cfg_file, "-t", target];
-    args.extend_from_slice(extra);
+    let owned = driver_args(t, caches, cfg_file, target, extra);
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
     let mut cmd = crate::builder::build_command(t, "python3", &args, log)?;
     let st = crate::tslog::run_to_log(&mut cmd, log_file).map_err(|e| format!("running build.py -t {target}: {e}"))?;
     Ok(st.code().unwrap_or(-1))
@@ -947,12 +1088,27 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     fs::create_dir_all(&cfg.build_log_dir).map_err(|e| format!("{}: {e}", cfg.build_log_dir.display()))?;
     let build_log = cfg.build_log_dir.join(format!("{}-{}.log", req.key(), crate::job::stamp()));
     log(&format!("  build.py output -> {}", build_log.display()));
-    for url in repos(r, arch)? {
+    let misses = stage.join(MISSES);
+    match fs::remove_file(&misses) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", misses.display())),
+        _ => {}
+    }
+    let urls = repos(r, arch)?;
+    for url in &urls {
         log(&format!("  seeding the stage from {url}"));
-        let rc = build_py(&t, &caches, cfg_file, "pull-stage-rpms", &[&url], &build_log, log)?;
+        let rc = build_py(&t, &caches, cfg_file, "pull-stage-rpms", &[url], &build_log, log)?;
         if rc != 0 {
             return Err(format!("build.py -t pull-stage-rpms {url} exited {rc} (see {})", build_log.display()));
         }
+    }
+    match fs::read_to_string(&misses).ok().and_then(|m| in_no_repository(&m, urls.len())) {
+        Some(none) => {
+            let (own, kernel, other) = group_missing(&none, &changed, kernelsubrelease(&want).as_deref(), &dist);
+            for l in missing_report(&own, &kernel, &other) {
+                log(&l);
+            }
+        }
+        None => log(&format!("  {}: no record of {} seeding pass(es); the files in no repository are not known", misses.display(), urls.len())),
     }
     let seeded_changed: Vec<String> = stage_rpms(&rpms).into_iter().filter(|f| rpm_of(f, &changed)).collect();
     if !seeded_changed.is_empty() {
@@ -1551,5 +1707,181 @@ def main():
         fs::write(d.join(INPUTS_FILE), "release 4.0\n# installer photon-os-installer-2.7-4\n").unwrap();
         assert_eq!(recorded_installer(&d).as_deref(), Some("photon-os-installer-2.7-4"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The seeding's log, from the driver against a stand-in build.py whose
+    /// pull_stage_rpms is 4.0's (a bare "Not found" for every file it cannot
+    /// get): two passes (release, then updates). The bare line is dropped
+    /// for an index miss only; a failed download keeps it and is printed
+    /// with name and reason; each pass sums its misses up once; the record
+    /// gives the files in no repository; and prints and log lines arrive in
+    /// their order (-u).
+    #[test]
+    fn the_seeding_log_sums_up_index_misses_and_keeps_real_errors() {
+        if Command::new("python3").arg("-c").arg("pass").status().map(|s| !s.success()).unwrap_or(true) {
+            eprintln!("no python3 on this host; skipped");
+            return;
+        }
+        let d = crate::safepath::test_base().join("relbuild-seeding-log");
+        let (tree, rc, sc) = (d.join("tree"), d.join("rpmcache"), d.join("srccache"));
+        for x in [tree.join("stage/RPMS"), rc.clone(), sc.clone()] {
+            fs::create_dir_all(x).unwrap();
+        }
+        let sha256_of = |s: &str| {
+            let o = Command::new("sh").arg("-c").arg(format!("printf '%s' '{s}' | sha256sum")).output().unwrap();
+            String::from_utf8(o.stdout).unwrap().split_whitespace().next().unwrap().to_string()
+        };
+        // release holds a-1-1; updates holds b-1-1 and broken-1-1 (whose
+        // download fails with HTTP 500); linux (a changed spec), falco
+        // (kernel-bound) and chromium are in neither
+        let repo = |name: &str, files: &[&str]| {
+            let r = d.join("served").join(name);
+            fs::create_dir_all(r.join("repodata")).unwrap();
+            fs::create_dir_all(r.join("x86_64")).unwrap();
+            fs::write(
+                r.join("repodata/repomd.xml"),
+                r#"<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary"><location href="repodata/p-primary.xml.gz"/></data></repomd>"#,
+            )
+            .unwrap();
+            let mut pkgs = String::new();
+            for f in files {
+                fs::write(r.join("x86_64").join(f), f).unwrap();
+                pkgs.push_str(&format!(r#"<package><checksum type="sha256">{}</checksum><location href="x86_64/{f}"/></package>"#, sha256_of(f)));
+            }
+            let primary = format!(r#"<metadata xmlns="http://linux.duke.edu/metadata/common">{pkgs}</metadata>"#);
+            let gz = Command::new("sh").arg("-c").arg(format!("printf '%s' '{primary}' | gzip -c > {}", r.join("repodata/p-primary.xml.gz").display())).status().unwrap();
+            assert!(gz.success());
+        };
+        repo("release", &["a-1-1.ph4.x86_64.rpm"]);
+        repo("updates", &["b-1-1.ph4.x86_64.rpm", "broken-1-1.ph4.x86_64.rpm"]);
+        fs::write(
+            tree.join("build.py"),
+            r#"
+import logging, os, shutil, sys, types
+served = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "served")
+class HTTPError(Exception):
+    def __init__(self, code):
+        Exception.__init__(self, "HTTP %d" % code)
+        self.response = types.SimpleNamespace(status_code=code)
+def downloadFile(url, dst):
+    if "broken" in url:
+        raise HTTPError(500)
+    p = os.path.join(served, url[len("https://repo/"):])
+    if not os.path.isfile(p):
+        raise HTTPError(404)
+    shutil.copy(p, dst)
+    return dst
+downloader = types.SimpleNamespace(downloadFile=downloadFile, get=None, isFileHashOkay=None)
+def logger_for(name):
+    l = logging.getLogger(name)
+    h = logging.StreamHandler()
+    h.setFormatter(logging.Formatter("%(message)s"))
+    l.addHandler(h)
+    l.setLevel(logging.INFO)
+    return l
+FILES = ["x86_64/a-1-1.ph4.x86_64.rpm", "x86_64/b-1-1.ph4.x86_64.rpm", "x86_64/broken-1-1.ph4.x86_64.rpm",
+         "x86_64/linux-5.10.276-2.ph4.x86_64.rpm", "x86_64/falco-0.36.2-3.0510276002.ph4.x86_64.rpm",
+         "x86_64/chromium-142.0.7444.175-1.ph4.x86_64.rpm"]
+class SpecDependencyGenerator:
+    def __init__(self):
+        self.logger = logger_for("SpecDeps")
+    # as 4.0's build.py
+    def pull_stage_rpms(self, url):
+        notFound = []
+        for f in FILES:
+            dst = os.path.join("stage", "RPMS", f)
+            if os.path.exists(dst):
+                continue
+            src = f"{url}/{f}"
+            print(f"Downloading {f}")
+            try:
+                downloader.downloadFile(src, dst)
+            except Exception:
+                self.logger.info("Not found")
+                notFound.append(f)
+        if notFound:
+            self.logger.info("List of missing files: " + str(notFound))
+    def other(self):
+        self.logger.info("Not found")
+def main():
+    a = sys.argv
+    g = SpecDependencyGenerator()
+    if "pull-stage-rpms" in a:
+        g.pull_stage_rpms(a[a.index("pull-stage-rpms") + 1])
+    # negative controls: the same text from another function, another logger
+    g.other()
+    logger_for("Other").info("Not found")
+"#,
+        )
+        .unwrap();
+        let drv = d.join("driver.py");
+        fs::write(&drv, DRIVER).unwrap();
+        let caches = Caches { driver: drv.clone(), rpms: rc.clone(), sources: sc.clone() };
+        let mut out = String::new();
+        for url in ["https://repo/release", "https://repo/updates"] {
+            let o = d.join("pass.log");
+            let f = fs::File::create(&o).unwrap();
+            let st = Command::new("python3")
+                .args(driver_args(&tree, &caches, "cfg.json", "pull-stage-rpms", &[url]))
+                .stdout(f.try_clone().unwrap())
+                .stderr(f)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            out.push_str(&fs::read_to_string(&o).unwrap());
+        }
+        eprintln!("{out}");
+        // 2 controls per pass, and the failed download's own
+        assert_eq!(out.lines().filter(|l| *l == "Not found").count(), 5, "{out}");
+        assert!(out.contains("sharukhan-cache: https://repo/release: 5 of 6 not in the index (the next repository is tried, if any)\n"), "{out}");
+        assert!(out.contains("sharukhan-cache: https://repo/updates: 3 of 5 not in the index (the next repository is tried, if any)\n"), "{out}");
+        assert!(out.contains("List of missing files: ['x86_64/b-1-1"), "build.py's own list stays: {out}");
+        // the real error: named, with its reason, and in order: the print
+        // before it, build.py's line after it, the next file after that
+        let updates = out.find("https://repo/updates lists 2 packages").expect(&out);
+        let at = |s: &str| out[updates..].find(s).map(|i| i + updates).unwrap_or_else(|| panic!("{s}: {out}"));
+        let failed = at("sharukhan-cache: x86_64/broken-1-1.ph4.x86_64.rpm: download failed (HTTP 500)\nNot found\n");
+        assert!(at("Downloading x86_64/broken-1-1") < failed && failed < at("Downloading x86_64/linux"), "{out}");
+        assert_eq!(fs::read_to_string(tree.join("stage/RPMS/x86_64/b-1-1.ph4.x86_64.rpm")).unwrap(), "b-1-1.ph4.x86_64.rpm");
+        // the files in no repository, grouped
+        let rec = fs::read_to_string(tree.join("stage").join(MISSES)).unwrap();
+        let none = in_no_repository(&rec, 2).unwrap();
+        assert_eq!(
+            none,
+            ["x86_64/chromium-142.0.7444.175-1.ph4.x86_64.rpm", "x86_64/falco-0.36.2-3.0510276002.ph4.x86_64.rpm", "x86_64/linux-5.10.276-2.ph4.x86_64.rpm"]
+        );
+        assert_eq!(in_no_repository(&rec, 3), None, "a pass short: no list");
+        let want = vec![("linux".to_string(), "5.10.276-2".to_string()), ("linux-esx".to_string(), "5.10.276-2".to_string())];
+        let ksub = kernelsubrelease(&want);
+        assert_eq!(ksub.as_deref(), Some(".0510276002"));
+        let (own, kernel, other) = group_missing(&none, &names(&["linux", "linux-esx"]), ksub.as_deref(), ".ph4");
+        let report = missing_report(&own, &kernel, &other).join("\n");
+        eprintln!("{report}");
+        assert_eq!(
+            report,
+            "  in no repository: 3 file(s)\n    built from the changed specs (expected): 1\n    kernel-bound, renamed by a kernel Release change: 1: falco-0.36.2-3.0510276002.ph4.x86_64.rpm\n    other: 1: chromium-142.0.7444.175-1.ph4.x86_64.rpm"
+        );
+        // without a changed linux spec nothing is taken for kernel-bound
+        let (own, kernel, other) = group_missing(&none, &names(&["openssl"]), None, ".ph4");
+        assert!(own.is_empty() && kernel.is_empty() && other.len() == 3, "{other:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kernelsubrelease_is_the_package_builders() {
+        let w = |vr: &str| vec![("linux".to_string(), vr.to_string())];
+        assert_eq!(kernelsubrelease(&w("5.10.276-2")).as_deref(), Some(".0510276002"));
+        assert_eq!(kernelsubrelease(&w("5.10.1-rc3.12")).as_deref(), Some(".0510001012"));
+        assert_eq!(kernelsubrelease(&w("5.10-1")), None);
+        assert_eq!(kernelsubrelease(&[("linux-esx".to_string(), "5.10.276-2".to_string())]), None);
+    }
+
+    #[test]
+    fn files_in_no_repository_are_those_every_pass_missed() {
+        let rec = "pass https://r\nx86_64/a.rpm\nx86_64/b.rpm\npass https://u\nx86_64/b.rpm\n";
+        assert_eq!(in_no_repository(rec, 2).unwrap(), ["x86_64/b.rpm"]);
+        assert_eq!(in_no_repository("pass https://r\npass https://u\n", 2).unwrap(), Vec::<String>::new());
+        assert_eq!(in_no_repository("x86_64/a.rpm\n", 1), None, "a file before any pass");
+        assert_eq!(in_no_repository("", 0), None);
     }
 }
