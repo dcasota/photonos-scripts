@@ -56,6 +56,14 @@
 //!
 //! The canister is the release's default (4.0: the prebuilt 5.10 canister its
 //! linux spec links); an `equivalent` canister has no 4.0 path and is refused.
+//!
+//! **aarch64.** A request whose canister is `fips0-aarch64` (the matrix's
+//! aarch64 rows) is the same path for aarch64, on this x86_64 host under
+//! qemu-aarch64 emulation: its own root (`rel<r>-root-aarch64`), the aarch64
+//! builder (crate::builder::Flavour), the `_aarch64` repositories and caches.
+//! Only what the PRs change is compiled under emulation; everything else is
+//! published. Its verdict is the build and the media checks, never an
+//! install: VMware on x86_64 cannot run an aarch64 guest.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -352,6 +360,36 @@ pub fn other_release<'a>(cfg: &Config, req: &'a IsoRequest) -> Option<&'a str> {
     req.release.as_deref().filter(|r| *r != cfg.release)
 }
 
+/// Why the configured release's cascade cannot build for an emulated
+/// architecture: it composes its media with the installer image sharukhan
+/// builds for the host (crate::poiimage), from the release and common trees
+/// together, and drives build.py natively. An emulated {release} build needs
+/// that image for {arch} and the cascade's stages in the {arch} builder;
+/// neither exists. Another release that builds itself (relbuild) does have
+/// a {arch} path.
+pub const NO_CASCADE_ARCH: &str = "{release} {arch}: no build path - the {release} cascade composes \
+    its media with the installer image built for this host and drives build.py natively, and has \
+    neither an {arch} installer image nor {arch} stages; only a release that builds itself \
+    (relbuild: 4.0) builds {arch} media here";
+
+/// The architecture a request's media are for: its canister axis names it
+/// (`fips0-aarch64`), as a matrix row's does (Permutation::arch).
+pub fn req_arch(req: &IsoRequest) -> &'static str {
+    crate::matrix::canister_arch(&req.canister)
+}
+
+/// The canister a request may ask for on media of `arch`, decided by the
+/// media, not by whether the build is emulated: the release's own prebuilt
+/// one on x86_64, `fips0-<arch>` (no FIPS canister is published for it) on
+/// any other architecture, natively built or not.
+pub fn canister_ok(canister: &str, arch: &str) -> bool {
+    if arch == "x86_64" {
+        canister == "prebuilt"
+    } else {
+        canister == format!("fips0-{arch}")
+    }
+}
+
 /// Why this host cannot build release `r`, or None when it can.
 pub fn unsupported(r: &str) -> Option<String> {
     if SELF_CONTAINED.contains(&r) {
@@ -387,15 +425,16 @@ pub fn variant_unsupported(r: &str, variant: &str) -> Option<String> {
 
 /// The build root of release `r`: its own, never the configured release's;
 /// a baseline's apart from the gate's.
-pub fn root(cfg: &Config, r: &str) -> PathBuf {
+pub fn root(cfg: &Config, r: &str, arch: &str) -> PathBuf {
+    let a = if arch == std::env::consts::ARCH { String::new() } else { format!("-{arch}") };
     match cfg.baseline {
-        Some(_) => cfg.work.join(format!("baseline-rel{r}-root")),
-        None => cfg.work.join(format!("rel{r}-root")),
+        Some(_) => cfg.work.join(format!("baseline-rel{r}-root{a}")),
+        None => cfg.work.join(format!("rel{r}-root{a}")),
     }
 }
 
-pub fn tree(cfg: &Config, r: &str) -> PathBuf {
-    root(cfg, r).join(r)
+pub fn tree(cfg: &Config, r: &str, arch: &str) -> PathBuf {
+    root(cfg, r, arch).join(r)
 }
 
 fn fork_url(cfg: &Config) -> String {
@@ -452,19 +491,29 @@ pub fn check_request(cfg: &Config, req: &IsoRequest, r: &str) -> Result<(), Stri
     if let Some(why) = unsupported(r) {
         return Err(why);
     }
-    if req.canister.ends_with("-aarch64") && std::env::consts::ARCH != "aarch64" {
-        return Err(format!(
-            "release {r}: canister={} asks for aarch64 media; this path builds for this {} host only",
-            req.canister,
-            std::env::consts::ARCH
-        ));
-    }
-    if req.canister != "prebuilt" {
+    let arch = req_arch(req);
+    if !canister_ok(&req.canister, arch) {
         return Err(format!(
             "release {r}: canister={} has no path here; a {r} ISO links the canister its \
-             tree's kernel spec names (prebuilt)",
+             tree's kernel spec names (prebuilt; fips0-<arch> for an emulated architecture)",
             req.canister
         ));
+    }
+    let fl = crate::builder::flavour(arch)?;
+    // an emulated build always runs in the builder container, which sees
+    // only the builder's shared root: the root and the caches (under the
+    // work directory) must lie below it, or the first build.py call fails
+    if fl.emulated() {
+        let shared = crate::builder::shared_root();
+        if !root(cfg, r, arch).starts_with(&shared) || !cfg.work.starts_with(&shared) {
+            return Err(format!(
+                "release {r} {arch}: an emulated build runs in the builder container, which sees only \
+                 the shared root {} (MC_BUILDER_SHARED_ROOT); the work directory {} (MC_WORK) is \
+                 outside it",
+                shared.display(),
+                cfg.work.display()
+            ));
+        }
     }
     if req.kernel.is_some() || req.systemd.is_some() || req.subrelease.is_some() || !req.hyperv.is_empty() || req.compose_only {
         return Err(format!(
@@ -500,8 +549,8 @@ fn check_tree(tree: &Path, r: &str) -> Result<serde_json::Value, String> {
 }
 
 /// Clone the tree on first use; fetch the fork's base and PR branches.
-fn ensure_tree(cfg: &Config, r: &str, branches: &[String], fetch: bool, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
-    let t = tree(cfg, r);
+fn ensure_tree(cfg: &Config, r: &str, arch: &str, branches: &[String], fetch: bool, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    let t = tree(cfg, r, arch);
     if !t.join(".git").exists() {
         if let Some(p) = t.parent() {
             fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -548,16 +597,29 @@ pub fn inputs(cfg: &Config, req: &IsoRequest, r: &str, t: &Path, branches: &[Str
     for b in branches {
         out.push_str(&pr_line(b, &rev(t, &fork_ref(b))?));
     }
-    out.push_str(&format!("img {}\npoi {}\ncanister {}\n", req.img()?, req.poi, req.canister));
-    match crate::builder::mode()? {
-        crate::builder::Mode::Container => out.push_str(&format!("builder {}\n", crate::builder::current_image()?.0)),
-        crate::builder::Mode::Host => out.push_str("builder host\n"),
+    let arch = req_arch(req);
+    out.push_str(&format!("img {}\npoi {}\ncanister {}\n{}", req.img()?, req.poi, req.canister, arch_line(arch, std::env::consts::ARCH)));
+    let fl = crate::builder::flavour(arch)?;
+    match (crate::builder::mode()?, fl.platform) {
+        (crate::builder::Mode::Host, None) => out.push_str("builder host\n"),
+        _ => out.push_str(&format!("builder {}\n", crate::builder::current_image_for(&fl)?.0)),
     }
-    out.push_str(&format!("published {}\n", repos(r, std::env::consts::ARCH)?.join(" ")));
+    out.push_str(&format!("published {}\n", repos(r, arch)?.join(" ")));
     if cfg.baseline.is_some() {
         out.push_str("baseline the release tree without any PR\n");
     }
     Ok(out)
+}
+
+/// The `arch` input line: only for media of another architecture than the
+/// host's. A host-architecture build records none, as every one did before
+/// the emulated path existed, so their records stay current.
+pub fn arch_line(arch: &str, host: &str) -> String {
+    if arch == host {
+        String::new()
+    } else {
+        format!("arch {arch}\n")
+    }
 }
 
 /// One input line per PR branch. The record is compared key by key (the
@@ -606,7 +668,7 @@ pub fn plan(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool) -> R
     let mut stale = None;
     if !force && iso.exists() {
         let dir = iso.parent().unwrap_or(Path::new("/"));
-        let t = tree(cfg, r);
+        let t = tree(cfg, r, req_arch(req));
         let now = branches(cfg, r).and_then(|b| inputs(cfg, req, r, &t, &b));
         match (fs::read_to_string(dir.join(INPUTS_FILE)), now) {
             (Ok(rec), Ok(now)) => match crate::build::inputs_diff_pub(&rec, &now) {
@@ -918,6 +980,22 @@ pub fn rpm_of(file: &str, names: &BTreeSet<String>) -> bool {
     }
 }
 
+/// The host fixups' context for a request's build: its one tree as both
+/// trees, the request's media architecture (`req_arch`: aarch64 for an
+/// emulated row), the tree's subrelease (None on 4.0), this host's WSL.
+pub fn fixups_for<'a>(t: &Path, req: &IsoRequest, log: &'a mut dyn FnMut(&str)) -> crate::buildexec::Fx<'a> {
+    crate::buildexec::Fx {
+        release: t.to_path_buf(),
+        common: t.to_path_buf(),
+        arch: req_arch(req).to_string(),
+        sub: crate::specresolve::tree_subrelease(t),
+        wsl: crate::buildexec::host_is_wsl(),
+        building: None,
+        dry: false,
+        log,
+    }
+}
+
 /// Every package of a spec (`name`, `version-release` without the dist tag)
 /// is in the stage at exactly that version-release: the build takes them
 /// from the published repositories and compiles nothing of the spec.
@@ -1070,10 +1148,10 @@ fn driver_args(t: &Path, caches: &Caches, cfg_file: &str, target: &str, extra: &
     args
 }
 
-fn build_py(t: &Path, caches: &Caches, cfg_file: &str, target: &str, extra: &[&str], log_file: &Path, log: &mut dyn FnMut(&str)) -> Result<i32, String> {
+fn build_py(fl: &crate::builder::Flavour, t: &Path, caches: &Caches, cfg_file: &str, target: &str, extra: &[&str], log_file: &Path, log: &mut dyn FnMut(&str)) -> Result<i32, String> {
     let owned = driver_args(t, caches, cfg_file, target, extra);
     let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let mut cmd = crate::builder::build_command(t, "python3", &args, log)?;
+    let mut cmd = crate::builder::build_command_for(fl, t, "python3", &args, log)?;
     let st = crate::tslog::run_to_log(&mut cmd, log_file).map_err(|e| format!("running build.py -t {target}: {e}"))?;
     Ok(st.code().unwrap_or(-1))
 }
@@ -1085,7 +1163,9 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     let r = r.as_str();
     check_request(cfg, req, r)?;
     let br = branches(cfg, r)?;
-    let t = ensure_tree(cfg, r, &br, true, log)?;
+    let arch = req_arch(req);
+    let fl = crate::builder::flavour(arch)?;
+    let t = ensure_tree(cfg, r, arch, &br, true, log)?;
     // the decision after the fetch: the record must name what is built
     let iso_link = match plan(cfg, req, force, allow_build)? {
         Plan::Cached(iso) => {
@@ -1097,11 +1177,10 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     crate::disk::build_floor(&cfg.work, &format!("the {r} build of {}", req.key()))?;
     let mut rec = inputs(cfg, req, r, &t, &br)?;
     let dest = req.dir(cfg);
-    log(&format!("release {r}: tree {} on fork/{r} with {} PR branch(es)", t.display(), br.len()));
+    log(&format!("release {r} {arch}: tree {} on fork/{r} with {} PR branch(es){}", t.display(), br.len(), if fl.platform.is_some() { " (emulated)" } else { "" }));
     let head = assemble(&t, r, &br, log)?;
     let bc = check_tree(&t, r)?;
     let dist = bc["photon-build-param"]["photon-dist-tag"].as_str().ok_or("build-config.json has no photon-dist-tag")?.to_string();
-    let arch = std::env::consts::ARCH;
 
     // what the PRs change, by package name, with the version-release each must have
     let specs = changed_specs(&t, r)?;
@@ -1144,7 +1223,7 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
         .map_err(|e| format!("{cfg_file}: {e}"))?;
 
     let caches = Caches {
-        driver: root(cfg, r).join("sharukhan-build-driver.py"),
+        driver: root(cfg, r, arch).join("sharukhan-build-driver.py"),
         rpms: rpm_cache(cfg, r, arch),
         sources: source_cache(cfg),
     };
@@ -1163,7 +1242,7 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     let urls = repos(r, arch)?;
     for url in &urls {
         log(&format!("  seeding the stage from {url}"));
-        let rc = build_py(&t, &caches, cfg_file, "pull-stage-rpms", &[url], &build_log, log)?;
+        let rc = build_py(&fl, &t, &caches, cfg_file, "pull-stage-rpms", &[url], &build_log, log)?;
         if rc != 0 {
             return Err(format!("build.py -t pull-stage-rpms {url} exited {rc} (see {})", build_log.display()));
         }
@@ -1189,23 +1268,17 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     log(&format!("  stage: {} published RPM(s)", published.len()));
 
     // the host fixups the 5.0 cascade applies (buildmode::HOST_FIXUPS), on
-    // this tree, for the architecture built (the host's). 4.0 has no
+    // this tree, for the media's architecture: an emulated aarch64 build runs
+    // on this host's kernel (qemu-user answers uname(2) from it), so OpenJDK's
+    // configure detects WSL there as natively and needs
+    // --build=aarch64-unknown-linux-gnu. 4.0 has no
     // subrelease. After the seeding: a spec a fixup cannot fix stops the
     // build only when the build compiles it - a PR changes it, or a package
     // of it is not in the stage - not when its packages are published. And
     // after changed_specs (a diff of the working tree against the base), so
     // a fixed spec is never taken for a PR's change; `assemble` resets the
     // tree for the next build.
-    let mut fx = crate::buildexec::Fx {
-        release: t.clone(),
-        common: t.clone(),
-        arch: arch.to_string(),
-        sub: crate::specresolve::tree_subrelease(&t),
-        wsl: crate::buildexec::host_is_wsl(),
-        building: None,
-        dry: false,
-        log: &mut *log,
-    };
+    let mut fx = fixups_for(&t, req, &mut *log);
     let mut building = BTreeSet::new();
     for p in crate::buildexec::openjdk_specs_without_anchor(&fx) {
         let rel = p.strip_prefix(&t).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
@@ -1221,7 +1294,7 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     for attempt in 1..=ATTEMPTS {
         let t0 = std::time::SystemTime::now();
         log(&format!("  attempt {attempt}/{ATTEMPTS}: build.py -t {target}"));
-        let rc = build_py(&t, &caches, cfg_file, target, &[], &build_log, log)?;
+        let rc = build_py(&fl, &t, &caches, cfg_file, target, &[], &build_log, log)?;
         let secs = t0.elapsed().map(|d| d.as_secs()).unwrap_or(0);
         log(&format!("  attempt {attempt}: build.py exited {rc} after {}m{:02}s", secs / 60, secs % 60));
         if rc == 0 {
@@ -1261,7 +1334,7 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
 
     // deliver like every other ISO (cache directory, photon.iso, sha256, the store)
     let spec = crate::buildmode::BuildSpec::from_args(
-        &root(cfg, r).to_string_lossy(),
+        &root(cfg, r, arch).to_string_lossy(),
         "",
         r,
         &dest.to_string_lossy(),
@@ -1506,6 +1579,30 @@ def main():
         assert!(!seeded(&[], &stage, ".ph4"), "a spec without packages is not known to be published");
     }
 
+    /// The fixups of an emulated row's build write the media's triplet, a
+    /// native row's the host's: the request's architecture reaches them.
+    #[test]
+    fn an_emulated_rows_fixups_name_the_media_arch() {
+        let d = std::env::temp_dir().join(format!("relbuild-fx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("SPECS/openjdk")).unwrap();
+        let spec = d.join("SPECS/openjdk/openjdk21.spec");
+        for (canister, arch) in [("fips0-aarch64", "aarch64"), ("prebuilt", std::env::consts::ARCH)] {
+            fs::write(&spec, "sh ./configure \\\n    --disable-warnings-as-errors\n").unwrap();
+            let mut log = |_: &str| {};
+            let mut fx = fixups_for(&d, &req(canister), &mut log);
+            assert_eq!(fx.arch, arch);
+            assert_eq!(fx.spec_trees_for_test(), vec![d.clone()]);
+            assert_eq!(fx.sub, None, "4.0 has no subrelease");
+            fx.wsl = true;
+            fx.building = Some(Default::default());
+            crate::buildexec::host_fixups(&mut fx).unwrap();
+            let text = fs::read_to_string(&spec).unwrap();
+            assert!(text.contains(&format!("--build={arch}-unknown-linux-gnu\n")), "{canister}: {text}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_changed_specs_rpms_are_matched_by_name_at_any_version_debuginfo_included() {
         let c = names(&["linux", "linux-devel"]);
@@ -1582,12 +1679,16 @@ def main():
     #[test]
     fn each_release_has_its_own_root_and_a_baseline_another() {
         let mut cfg = Config::load();
-        let gate = root(&cfg, "4.0");
+        let h = std::env::consts::ARCH;
+        let gate = root(&cfg, "4.0", h);
         assert!(gate.ends_with("rel4.0-root"), "{}", gate.display());
         assert_ne!(gate, cfg.build_root);
-        assert!(tree(&cfg, "4.0").ends_with("rel4.0-root/4.0"));
+        assert!(tree(&cfg, "4.0", h).ends_with("rel4.0-root/4.0"));
+        if h == "x86_64" {
+            assert!(root(&cfg, "4.0", "aarch64").ends_with("rel4.0-root-aarch64"));
+        }
         cfg.baseline = Some(PathBuf::from("/x"));
-        assert!(root(&cfg, "4.0").ends_with("baseline-rel4.0-root"));
+        assert!(root(&cfg, "4.0", h).ends_with("baseline-rel4.0-root"));
     }
 
     fn req(canister: &str) -> IsoRequest {
@@ -1605,6 +1706,18 @@ def main():
     }
 
     #[test]
+    fn an_aarch64_request_is_named_by_its_canister_and_takes_fips0() {
+        assert_eq!(req_arch(&req("fips0-aarch64")), "aarch64");
+        assert_eq!(req_arch(&req("prebuilt")), "x86_64", "the matrix's answer (Permutation::arch), whatever the host");
+        // by the media's architecture, on any host (an aarch64 host builds a08 natively)
+        assert!(canister_ok("prebuilt", "x86_64"));
+        assert!(canister_ok("fips0-aarch64", "aarch64"));
+        assert!(!canister_ok("prebuilt", "aarch64"), "no prebuilt FIPS canister for aarch64");
+        assert!(!canister_ok("fips0-aarch64", "x86_64"));
+        assert!(!canister_ok("fips0-aarch64+hyperv", "aarch64"), "a Hyper-V variant is a 5.0 axis");
+    }
+
+    #[test]
     fn only_a_prebuilt_request_without_5_0_axes_is_served() {
         let cfg = Config::load();
         assert!(check_request(&cfg, &req("prebuilt"), "4.0").is_ok());
@@ -1612,27 +1725,44 @@ def main():
         let pinned = IsoRequest { subrelease: Some(91), ..req("prebuilt") };
         assert!(check_request(&cfg, &pinned, "4.0").unwrap_err().contains("5.0 axes"));
         assert!(check_request(&cfg, &req("prebuilt"), "6.0").unwrap_err().contains("no build path"));
-        if std::env::consts::ARCH == "x86_64" {
-            assert!(check_request(&cfg, &req("fips0-aarch64"), "4.0").unwrap_err().contains("aarch64 media"));
-        }
+        assert!(check_request(&cfg, &req("prebuilt+x"), "4.0").unwrap_err().contains("has no path here"));
     }
 
-    /// The shipped 4.0 aarch64 rows are skipped with their reason: no row
-    /// is offered that the 4.0 path would refuse.
+    /// The shipped 4.0 aarch64 rows: offered exactly when the 4.0 path
+    /// takes their request (a qemu-aarch64 handler is registered), and that
+    /// request is built apart - its own root, aarch64 repositories, cache and
+    /// image tags. Without a handler the row is skipped with its reason, and
+    /// the path refuses it too.
     #[test]
-    fn the_4_0_aarch64_rows_are_skipped_with_a_reason_not_offered() {
+    fn the_4_0_aarch64_rows_are_offered_only_when_the_path_takes_them() {
         if std::env::consts::ARCH != "x86_64" {
             return;
         }
         let m = crate::matrix::parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        // the deployed layout: the work directory below the builder's shared root
+        cfg.work = crate::builder::shared_root().join("work");
+        let emu = crate::matrix::Permutation::arm64_builder_available();
         for id in ["a08", "a09"] {
             let p = m.iter().find(|p| p.id == id).unwrap();
-            let why = p.unrunnable_reason_with(true).unwrap_or_default();
-            assert!(why.contains("no aarch64 ISO build path"), "{id}: {why}");
             let rq = crate::build::IsoRequest::for_row(p, &cfg);
-            assert!(check_request(&cfg, &rq, "4.0").is_err(), "{id} would be refused by the 4.0 path");
+            assert_eq!(req_arch(&rq), "aarch64", "{id}");
+            assert_eq!(p.unrunnable_reason_with(emu).is_none(), emu, "{id}: {:?}", p.unrunnable_reason_with(emu));
+            assert_eq!(check_request(&cfg, &rq, "4.0").is_ok(), emu, "{id}: the row is offered exactly when the path takes it");
+            assert!(p.unrunnable_reason_with(false).is_some(), "{id}: without a handler it is skipped");
+            if emu {
+                // a work directory the builder container cannot see is refused
+                // before anything is cloned, with the setting to change
+                let mut outside = cfg.clone();
+                outside.work = std::path::PathBuf::from("/nonexistent-shk-work");
+                let e = check_request(&outside, &rq, "4.0").unwrap_err();
+                assert!(e.contains("MC_WORK") && e.contains("shared root"), "{e}");
+            }
         }
+        assert!(root(&cfg, "4.0", "aarch64").ends_with("rel4.0-root-aarch64"));
+        assert!(rpm_cache(&cfg, "4.0", "aarch64").ends_with("4.0-aarch64/RPMS"));
+        assert!(repos("4.0", "aarch64").unwrap().iter().all(|u| u.ends_with("_4.0_aarch64")));
+        assert!(isolated_image_tags("4.0", "aarch64").iter().all(|(_, v)| v.ends_with("4.0-aarch64")));
     }
 
     /// A git fixture: base, a PR on it, and a PR stacked on that one. Each
@@ -1691,6 +1821,19 @@ def main():
         let e = assemble(&d, "4.0", &["merged".to_string()], &mut |_| {}).unwrap_err();
         assert!(e.contains("merged carries merge commit") && e.contains("rebase it onto 4.0"), "{e}");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A host-architecture record without `arch` is current; an emulated
+    /// build records its architecture, so the two never share a record.
+    #[test]
+    fn only_media_of_another_architecture_record_it() {
+        assert_eq!(arch_line("x86_64", "x86_64"), "");
+        assert_eq!(arch_line("aarch64", "x86_64"), "arch aarch64\n");
+        let host = "release 4.0\nimg minimal-iso\ncanister prebuilt\n";
+        let now = format!("release 4.0\nimg minimal-iso\ncanister prebuilt\n{}", arch_line("x86_64", "x86_64"));
+        assert_eq!(crate::build::inputs_diff_pub(host, &now), None, "an x86_64 4.0 record stays current");
+        let emu = format!("release 4.0\nimg minimal-iso\ncanister prebuilt\n{}", arch_line("aarch64", "x86_64"));
+        assert!(crate::build::inputs_diff_pub(host, &emu).unwrap().contains("arch"));
     }
 
     /// Two PR branches: each has its own key, so an unchanged record is

@@ -1,0 +1,4 @@
+# The binary wheels of wheels.lock for the aarch64 builder: the same
+# requirement, the aarch64 file. Pure wheels (py3-none-any) are shared.
+# Digests as PyPI publishes them (pypi.org/pypi/<name>/<version>/json).
+pyyaml==6.0.3 501a031947e3a9025ed4405a168e6ef5ae3126c59f90ce0cd6f2bfc477be31b7 pyyaml-6.0.3-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl

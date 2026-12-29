@@ -807,6 +807,8 @@ mod tests {
             // the opt-in real_rpm_pair test in cachecheck
             "SHK_RPM_A",
             "SHK_RPM_B",
+            "MC_TEST_ISO",
+            "MC_TEST_ISO_ARCH",
             "MC_TEST_ISO_MOUNT",
             "MC_TEST_KERNEL_IMAGE",
             "SHARUKHAN_LIVE_BUILD_ROOT",
