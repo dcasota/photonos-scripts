@@ -11,6 +11,7 @@
 use std::path::Path;
 use std::process::Command;
 
+#[derive(Debug)]
 pub struct Gate {
     pub expected: String,
     pub actual: String,

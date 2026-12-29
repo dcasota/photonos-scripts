@@ -20,6 +20,7 @@ mod baseline;
 mod bootstrap;
 mod cachecheck;
 mod isocontent;
+mod initrdinstaller;
 mod buildexec;
 mod builder;
 mod buildmode;

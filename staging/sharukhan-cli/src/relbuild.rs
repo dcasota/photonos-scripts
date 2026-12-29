@@ -1045,8 +1045,44 @@ pub fn gate(iso: &Path) -> Result<crate::media::Gate, String> {
     let dir = iso.parent().ok_or("an ISO path without a directory")?;
     let expected = recorded_installer(dir)
         .ok_or_else(|| format!("{}: no recorded installer; the ISO was not built by this path", dir.join(INPUTS_FILE).display()))?;
-    let actual = crate::media::installer_on_media(iso)?;
+    let actual = match crate::media::installer_on_media(iso) {
+        Ok(name) => name,
+        // 4.0's minimal ISO: the installer is in the initrd only; its build
+        // recorded which one, file by file
+        Err(on_rpms) => {
+            let f = dir.join(crate::initrdinstaller::PAYLOAD_FILE);
+            let text = fs::read_to_string(&f).map_err(|e| format!("{on_rpms}; {}: {e}", f.display()))?;
+            let rec = crate::initrdinstaller::parse(&text).map_err(|e| format!("{}: {e}", f.display()))?;
+            crate::initrdinstaller::verify_recorded(iso, &rec)?;
+            in_initrd(&rec.nevra)
+        }
+    };
     Ok(crate::media::Gate { ok: installer_matches(&actual, &expected), expected, actual })
+}
+
+/// How an installer found in the initrd is named in messages and matched by
+/// [`installer_matches`]: its NEVRA continues with the dist tag's dot.
+fn in_initrd(nevra: &str) -> String {
+    format!("{nevra} in {}", crate::initrdinstaller::INITRD)
+}
+
+/// The installer the ISO carries: under /RPMS (5.0's media, 4.0's full ISO,
+/// which copies every stage RPM there) or, 4.0's minimal ISO, in the
+/// installer initrd only - then the stage's installer RPM whose every file
+/// the initrd carries, returned for the record beside the ISO.
+fn shipped_installer(iso: &Path, rpms: &Path) -> Result<(String, Option<crate::initrdinstaller::Payload>), String> {
+    match crate::media::installer_on_media(iso) {
+        Ok(name) => Ok((name, None)),
+        Err(on_rpms) => {
+            let candidates: Vec<PathBuf> = stage_rpms(rpms)
+                .into_iter()
+                .filter(|f| Path::new(f).file_name().is_some_and(|n| n.to_string_lossy().starts_with("photon-os-installer-")))
+                .map(|f| rpms.join(f))
+                .collect();
+            let p = crate::initrdinstaller::installer_in_initrd(iso, &candidates).map_err(|e| format!("{on_rpms}; {e}"))?;
+            Ok((in_initrd(&p.nevra), Some(p)))
+        }
+    }
 }
 
 /// Run build.py of the tree in the builder under [`DRIVER`], its output
@@ -1253,7 +1289,7 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     if !absent.is_empty() {
         log(&format!("  not on this image (by its package list): {}", absent.join(", ")));
     }
-    let shipped = crate::media::installer_on_media(&iso)?;
+    let (shipped, payload) = shipped_installer(&iso, &rpms)?;
     if !installer_matches(&shipped, &installer) {
         return Err(format!("the ISO carries {shipped}, the tree's spec builds {installer}"));
     }
@@ -1273,6 +1309,16 @@ pub fn resolve(cfg: &Config, req: &IsoRequest, force: bool, allow_build: bool, l
     let _ = fs::remove_file(&iso);
     rec.push_str(&format!("# applied-tree {head}\n# installer {installer}\n"));
     fs::write(dest.join(INPUTS_FILE), &rec).map_err(|e| format!("{}: {e}", dest.join(INPUTS_FILE).display()))?;
+    let record = dest.join(crate::initrdinstaller::PAYLOAD_FILE);
+    match &payload {
+        Some(p) => fs::write(&record, crate::initrdinstaller::render(p)).map_err(|e| format!("{}: {e}", record.display()))?,
+        // a record of an earlier ISO in this directory says nothing about this one
+        None => match fs::remove_file(&record) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", record.display())),
+        },
+    }
     log(&format!("  delivered {}", delivered.display()));
     Ok(iso_link)
 }
@@ -1283,6 +1329,64 @@ mod tests {
 
     fn names(v: &[&str]) -> BTreeSet<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_installer_in_the_initrd_matches_by_the_same_rule() {
+        let found = in_initrd("photon-os-installer-2.7-4.ph4.x86_64");
+        assert_eq!(found, "photon-os-installer-2.7-4.ph4.x86_64 in /isolinux/initrd.img");
+        assert!(installer_matches(&found, "photon-os-installer-2.7-4"));
+        assert!(!installer_matches(&found, "photon-os-installer-2.7-3"));
+        assert!(!installer_matches(&in_initrd("photon-os-installer-2.7-40.ph4.x86_64"), "photon-os-installer-2.7-4"));
+    }
+
+    /// The media gate of a 4.0 ISO: the installer under /RPMS (the full
+    /// ISO, like 5.0's media) wins; without one there, the initrd must carry
+    /// the recorded installer file for file.
+    #[test]
+    fn the_gate_reads_the_installer_where_the_iso_ships_it() {
+        use crate::initrdinstaller::{render, test_iso, Payload, PAYLOAD_FILE};
+        let base = crate::safepath::test_base().join("relbuild-gate");
+        let iso_dir = base.join("cache");
+        let iso = iso_dir.join("photon.iso");
+        let file = b"#!/usr/bin/python3\n";
+        let rpm = "/RPMS/x86_64/photon-os-installer-2.7-4.ph4.x86_64.rpm";
+
+        // full ISO: /RPMS carries it; no record needed
+        if test_iso(&base.join("full"), &base.join("full.iso"), &[("/usr/bin/photon-installer", file)], &[(rpm, b"rpm")]).is_none() {
+            return;
+        }
+        fs::create_dir_all(&iso_dir).unwrap();
+        fs::write(iso_dir.join(INPUTS_FILE), "# installer photon-os-installer-2.7-4\n").unwrap();
+        fs::rename(base.join("full.iso"), &iso).unwrap();
+        let g = gate(&iso).unwrap();
+        assert!(g.ok, "{} vs {}", g.actual, g.expected);
+        assert_eq!(g.actual, "photon-os-installer-2.7-4.ph4.x86_64.rpm");
+
+        // minimal ISO: the initrd only
+        test_iso(&base.join("min"), &base.join("min.iso"), &[("/usr/bin/photon-installer", file)], &[]).unwrap();
+        fs::rename(base.join("min.iso"), &iso).unwrap();
+        let err = gate(&iso).unwrap_err();
+        assert!(err.contains("no photon-os-installer RPM found under /RPMS") && err.contains(PAYLOAD_FILE), "{err}");
+        let rec = Payload {
+            nevra: "photon-os-installer-2.7-4.ph4.x86_64".into(),
+            files: vec![("/usr/bin/photon-installer".into(), crate::sha256::bytes(file))],
+        };
+        fs::write(iso_dir.join(PAYLOAD_FILE), render(&rec)).unwrap();
+        let g = gate(&iso).unwrap();
+        assert!(g.ok, "{} vs {}", g.actual, g.expected);
+        assert_eq!(g.actual, "photon-os-installer-2.7-4.ph4.x86_64 in /isolinux/initrd.img");
+
+        // the record names another release: refused by the exact rule
+        let other = Payload { nevra: "photon-os-installer-2.7-40.ph4.x86_64".into(), ..rec.clone() };
+        fs::write(iso_dir.join(PAYLOAD_FILE), render(&other)).unwrap();
+        assert!(!gate(&iso).unwrap().ok);
+
+        // the initrd carries other files than recorded: an error, not a pass
+        let changed = Payload { files: vec![("/usr/bin/photon-installer".into(), crate::sha256::bytes(b"other"))], ..rec };
+        fs::write(iso_dir.join(PAYLOAD_FILE), render(&changed)).unwrap();
+        assert!(gate(&iso).unwrap_err().contains("no longer carries the recorded"));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
