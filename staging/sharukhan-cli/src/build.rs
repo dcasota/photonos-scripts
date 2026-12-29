@@ -53,6 +53,13 @@ pub struct IsoRequest {
     /// `subrelease_cfg` refuses it with the reason instead of building the
     /// tree's own release under its name.
     pub release: Option<String>,
+    /// A matrix row's `flavour` when it is not linux-esx: the kernel whose
+    /// canister an equivalent build makes (`Config::canister_flavour`). From
+    /// 5.0 subrelease 93 on, an equivalent build for `linux` makes the 7.3.9
+    /// canister and one for linux-esx the 6.12 one - different media - so it
+    /// is cached as `-<flavour>`. Only an equivalent request carries it:
+    /// every other canister mode builds the same ISO for both flavours.
+    pub flavour: Option<String>,
 }
 
 impl IsoRequest {
@@ -69,6 +76,7 @@ impl IsoRequest {
             hyperv: Vec::new(),
             subrelease: p.subrelease,
             release: p.release.clone(),
+            flavour: p.canister_flavour().map(str::to_string),
         }
     }
 
@@ -97,8 +105,12 @@ impl IsoRequest {
             Some(n) => format!("{base}-sr{n}"),
             None => base,
         };
-        match &self.release {
+        let base = match &self.release {
             Some(r) => format!("{base}-rel{r}"),
+            None => base,
+        };
+        match &self.flavour {
+            Some(f) => format!("{base}-{f}"),
             None => base,
         }
     }
@@ -120,10 +132,11 @@ impl IsoRequest {
         // the ISO store names a stored ISO by its directory's last component,
         // and the same commit's mainline ISO has the same file name
         let s = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             self.hyperv_suffix(),
             self.subrelease.map(|n| format!("-sr{n}")).unwrap_or_default(),
-            self.release.as_deref().map(|r| format!("-rel{r}")).unwrap_or_default()
+            self.release.as_deref().map(|r| format!("-rel{r}")).unwrap_or_default(),
+            self.flavour.as_deref().map(|f| format!("-{f}")).unwrap_or_default()
         );
         if s.is_empty() {
             return d;
@@ -148,8 +161,9 @@ impl IsoRequest {
             [only] if only == "linux" => " --hyperv".to_string(),
             all => format!(" --hyperv --hyperv-flavours {}", all.join(",")),
         };
+        let f = self.flavour.as_deref().map(|f| format!(" --flavour {f}")).unwrap_or_default();
         format!(
-            "--iso-type {} --poi {} --canister {}{k}{h}",
+            "--iso-type {} --poi {} --canister {}{k}{h}{f}",
             self.iso_type, self.poi, self.canister
         )
     }
@@ -482,7 +496,14 @@ pub fn subrelease_cfg(cfg: &Config, req: &IsoRequest) -> Result<Config, String> 
             return Err(format!("the configuration is pinned to subrelease {a}, the request to {b}"));
         }
     }
-    Ok(cfg.for_subrelease(req.subrelease))
+    if let Some(f) = req.flavour.as_deref() {
+        if f != "linux" || crate::matrix::canister_mode_of(&req.canister) != "equivalent" {
+            return Err(format!("--flavour {f}: only --canister equivalent builds the canister of another flavour (linux)"));
+        }
+    }
+    let mut c = cfg.for_subrelease(req.subrelease);
+    c.canister_flavour = req.flavour.clone().unwrap_or_else(|| "linux-esx".into());
+    Ok(c)
 }
 
 pub fn build_inputs(
@@ -854,6 +875,7 @@ and none is built for {nevr}: phase A has to build it first. Run without --compo
         )?;
         spec.poi_image = Some(composer.tag.clone());
         spec.remote = Some(cfg.photon_remote.clone());
+        spec.canister_flavour = cfg.canister_flavour.clone();
         spec.compose_only = req.compose_only;
         spec.make_log = Some(build_log.clone());
         spec.seed_from = cfg.baseline.clone().or_else(|| cfg.systemd.as_ref().map(|s| s.gate_stage.clone()));
@@ -988,7 +1010,7 @@ fn scan_linux_spec_hunks(text: &str, spec: &str, version: &mut Option<String>, r
 /// The canister is the one thing at that NEVR that must survive: it is what
 /// phase B links against.
 pub fn purged_before_phase_b(name: &str, nevr: &str) -> bool {
-    !name.starts_with("linux-fips-canister-") && name.contains(&format!("-{nevr}."))
+    !crate::canister::is_canister_family(name) && name.contains(&format!("-{nevr}."))
 }
 
 /// The per-flavour NEVRs the kernel specs declare, as `(prefix, "-ver-rel.")`.
@@ -1043,7 +1065,7 @@ pub fn kernel_flavour_nevrs(kernel_specs: &crate::specresolve::KernelDirs, sub: 
 /// the two flavours are at different Releases - but relying on that would make
 /// the rule correct only by coincidence, so exclude esx from linux explicitly.
 pub fn stale_flavour_rpm(name: &str, prefix: &str, frag: &str) -> bool {
-    if name.starts_with("linux-fips-canister-") {
+    if crate::canister::is_canister_family(name) {
         return false;
     }
     if prefix == "linux-" && name.starts_with("linux-esx-") {
@@ -1120,7 +1142,7 @@ fn kernel_nevr_layered(cfg: &Config, patch: &Path, with_embedded: bool) -> Resul
     // an equivalent build is about the kernel its canister is built from,
     // which from 5.0 subrelease 93 on is not the highest linux (`canister_kernel_dir`)
     let kdir = if with_embedded {
-        crate::specresolve::canister_kernel_dir(&cfg.photon_tree, sub)?
+        crate::specresolve::canister_kernel_dir_for(&cfg.photon_tree, sub, &cfg.canister_flavour)?
     } else {
         crate::specresolve::kernel_dir(&cfg.photon_tree, sub)?
     };
@@ -1222,7 +1244,7 @@ fn kernel_nevr_from_index(
         // kernel (#36 builds subrelease 90 from SPECS/92/linux); an equivalent
         // build's is the canister kernel's (6.12 from subrelease 93 on)
         let kdir = if with_embedded {
-            crate::specresolve::canister_kernel_dir_in_index(&cfg.photon_tree, &index, sub)?
+            crate::specresolve::canister_kernel_dir_in_index_for(&cfg.photon_tree, &index, sub, &cfg.canister_flavour)?
         } else {
             crate::specresolve::kernel_dir_in_index(&cfg.photon_tree, &index, sub)?
         };
@@ -1850,7 +1872,7 @@ mod sd_tests {
 
     #[test]
     fn a_systemd_request_names_its_cache_slot_and_flags() {
-        let r = IsoRequest { iso_type: "full".into(), poi: "latest".into(), canister: "prebuilt".into(), kernel: None, systemd: Some("262.2".into()), compose_only: false, hyperv: Vec::new(), subrelease: None, release: None };
+        let r = IsoRequest { iso_type: "full".into(), poi: "latest".into(), canister: "prebuilt".into(), kernel: None, systemd: Some("262.2".into()), compose_only: false, hyperv: Vec::new(), subrelease: None, release: None, flavour: None };
         assert_eq!(r.key(), "full-poilatest-prebuilt-s262.2");
         assert_eq!(r.flags(), "--iso-type full --poi latest --canister prebuilt --systemd 262.2");
     }
@@ -2001,6 +2023,65 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// The vault moves only a mismatched linux-fips-canister: that is the
+    /// name an unversioned install resolves. A kernel-scoped canister
+    /// (SPECS/93/linux's linux-fips-canister73) shares no name with it, so a
+    /// 6.12 run at subrelease 93 leaves the 7.3 equivalent where it is.
+    #[test]
+    fn the_vault_leaves_a_kernel_scoped_canister_alone() {
+        let stage = crate::safepath::test_base().join(format!("shk-vault73-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        let rpms = stage.join("RPMS/x86_64");
+        fs::create_dir_all(&rpms).unwrap();
+        for f in ["linux-fips-canister-6.12.60-18.2.ph5.x86_64.rpm", "linux-fips-canister-6.12.123-7.ph5.x86_64.rpm", "linux-fips-canister73-7.3.9-2.ph5.x86_64.rpm"] {
+            fs::write(rpms.join(f), "").unwrap();
+        }
+        let moved = vault_mismatched_canisters(&stage, &["6.12.60-18.2.ph5".to_string()]);
+        assert_eq!(moved, vec!["linux-fips-canister-6.12.123-7.ph5.x86_64.rpm".to_string()]);
+        assert!(rpms.join("linux-fips-canister73-7.3.9-2.ph5.x86_64.rpm").exists());
+        assert!(rpms.join("linux-fips-canister-6.12.60-18.2.ph5.x86_64.rpm").exists());
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    /// A generic equivalent row (r13) is its own build: the flavour reaches
+    /// the key, the cache directory, the command line and the build's
+    /// configuration; r11 (linux-esx) and a prebuilt generic row do not
+    /// carry it.
+    #[test]
+    fn a_generic_equivalent_row_is_its_own_build() {
+        let rows = crate::matrix::parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let row = |id: &str| rows.iter().find(|p| p.id == id).unwrap().clone();
+        let d = crate::safepath::test_base().join(format!("shk-flav-{}", std::process::id()));
+        let cfg = Config::for_test(&d);
+        let (r11, r13) = (IsoRequest::for_row(&row("r11"), &cfg), IsoRequest::for_row(&row("r13"), &cfg));
+        assert_eq!(r11.flavour, None);
+        assert_eq!(r13.flavour.as_deref(), Some("linux"));
+        assert_eq!(r11.key(), "minimal-poi2.8-equivalent-sr93");
+        assert_eq!(r13.key(), "minimal-poi2.8-equivalent-sr93-linux");
+        assert_ne!(r11.dir(&cfg), r13.dir(&cfg));
+        assert!(r13.dir(&cfg).to_string_lossy().ends_with("-sr93-linux"), "{}", r13.dir(&cfg).display());
+        assert!(r13.flags().ends_with(" --flavour linux") && !r11.flags().contains("--flavour"));
+        assert_eq!(subrelease_cfg(&cfg, &r13).unwrap().canister_flavour, "linux");
+        assert_eq!(subrelease_cfg(&cfg, &r11).unwrap().canister_flavour, "linux-esx");
+        // only an equivalent build makes another flavour's canister
+        let bad = IsoRequest { canister: "prebuilt".into(), ..r13.clone() };
+        assert!(subrelease_cfg(&cfg, &bad).err().unwrap_or_default().contains("--flavour linux"));
+        let mut generic_prebuilt = row("r12");
+        generic_prebuilt.flavour = "linux".into();
+        assert_eq!(IsoRequest::for_row(&generic_prebuilt, &cfg).flavour, None, "prebuilt media serve both flavours");
+    }
+
+    /// A definition that takes its value from a build macro is no pin
+    /// (SPECS/93/linux: phase B's override); a literal one beside it is.
+    #[test]
+    fn a_macro_valued_canister_definition_is_no_pin() {
+        assert_eq!(canister_pin_in("%define fips_canister_version %{fips_canister73_override}\n"), None);
+        assert_eq!(
+            canister_pin_in("%if 0%{?canister_equivalent}\n%define fips_canister_version %{fips_canister_override}\n%else\n%define fips_canister_version 6.12.60-18.2.ph5\n%endif\n").as_deref(),
+            Some("6.12.60-18.2.ph5")
+        );
+    }
+
     /// The 2026-09-26 contamination, as `git status --porcelain` showed it.
     #[test]
     fn a_foreign_edit_in_the_common_tree_is_named() {
@@ -2061,7 +2142,7 @@ mod tests {
     #[test]
     fn a_pinned_request_has_its_own_cache_directory_and_build_root() {
         let cfg = Config::load();
-        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None };
+        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None, flavour: None };
         let sr = IsoRequest { subrelease: Some(91), ..mainline.clone() };
         assert_eq!(sr.key(), format!("{}-sr91", mainline.key()));
         assert_eq!(sr.dir(&cfg).parent(), mainline.dir(&cfg).parent(), "same cache, its own directory name");
@@ -2085,7 +2166,7 @@ mod tests {
     #[test]
     fn another_release_is_cached_apart_and_refused_until_it_has_a_build_path() {
         let cfg = Config::load();
-        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.7".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None };
+        let mainline = IsoRequest { iso_type: "minimal".into(), poi: "2.7".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None, flavour: None };
         let r40 = IsoRequest { release: Some("4.0".into()), ..mainline.clone() };
         assert_ne!(mainline.dir(&cfg), r40.dir(&cfg));
         assert!(r40.dir(&cfg).to_string_lossy().ends_with("-rel4.0"), "{}", r40.dir(&cfg).display());
@@ -2098,7 +2179,7 @@ mod tests {
     }
 
     fn plan_req() -> IsoRequest {
-        IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None }
+        IsoRequest { iso_type: "minimal".into(), poi: "2.8".into(), canister: "prebuilt".into(), kernel: None, systemd: None, compose_only: false, hyperv: Vec::new(), subrelease: None, release: None, flavour: None }
     }
 
     /// `run --dry-run --allow-build` once built an ISO: it called `resolve`,
@@ -2186,6 +2267,7 @@ mod tests {
             hyperv: Vec::new(),
             subrelease: None,
             release: None,
+            flavour: None,
         };
         assert_eq!(r("minimal").img().unwrap(), "minimal-iso");
         assert_eq!(r("full").img().unwrap(), "iso");
@@ -2239,6 +2321,18 @@ mod tests {
             c92.subrelease = Some(92);
             assert_eq!(kernel_nevr(&c92, &patch).unwrap(), "6.12.123-6.ph5");
             assert_eq!(equivalent_kernel_nevr(&c92, &patch).unwrap(), "6.12.123-6.ph5");
+            // a generic row (r13): the canister kernel is the 7.3.9 one, once
+            // it carries the canister73 series; without it, an error
+            let mut gen = cfg.clone();
+            gen.canister_flavour = "linux".into();
+            assert!(equivalent_kernel_nevr(&gen, &patch).is_err(), "vmware's 7.3.9 builds no canister");
+            fs::write(
+                tmp.join("SPECS/93/linux/linux.spec"),
+                "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 7.3.9\nRelease: 2%{?dist}\n%if 0%{?canister73_equivalent}\n%define fips_canister_version %{fips_canister73_override}\n%endif\n",
+            )
+            .unwrap();
+            assert_eq!(equivalent_kernel_nevr(&gen, &patch).unwrap(), "7.3.9-2.ph5", "single={single}");
+            assert_eq!(equivalent_kernel_nevr(&cfg, &patch).unwrap(), "6.12.123-6.ph5", "r11 stays on 6.12");
             let _ = fs::remove_dir_all(&tmp);
         }
     }
@@ -2536,6 +2630,7 @@ mod tests {
             hyperv: Vec::new(),
             subrelease: None,
             release: None,
+            flavour: None,
         };
         let b = IsoRequest {
             iso_type: "full".into(),
@@ -2547,6 +2642,7 @@ mod tests {
             hyperv: Vec::new(),
             subrelease: None,
             release: None,
+            flavour: None,
         };
         assert_eq!(a.key(), "full-poi2.8-prebuilt");
         assert_ne!(a.key(), b.key());
@@ -2567,6 +2663,7 @@ mod tests {
             hyperv: Vec::new(),
             subrelease: None,
             release: None,
+            flavour: None,
         };
         let azure = IsoRequest { hyperv: vec!["linux".into()], ..stock.clone() };
         let both = IsoRequest { hyperv: vec!["linux".into(), "linux-esx".into()], ..stock.clone() };
@@ -2870,7 +2967,10 @@ pub fn embedded_applies_over(cfg: &Config, variant: &Path) -> (bool, String) {
 pub fn vault_mismatched_canisters(stage: &Path, want: &[String]) -> Vec<String> {
     let aside = stage.join("canister-aside");
     let mut moved = Vec::new();
-    for p in find_files_rec(&stage.join("RPMS"), "linux-fips-canister", ".rpm") {
+    // Only linux-fips-canister itself: a mismatched one outranks the pinned
+    // one for an unversioned install by NAME. A kernel-scoped canister
+    // (linux-fips-canister73) shares no name with it and stays.
+    for p in find_files_rec(&stage.join("RPMS"), "linux-fips-canister-", ".rpm") {
         let name = p
             .file_name()
             .unwrap_or_default()
@@ -2919,11 +3019,17 @@ pub fn kernel_canister_pins(dirs: &crate::specresolve::KernelDirs, subrelease: O
 }
 
 /// The `%define fips_canister_version` value of a resolved spec.
+///
+/// Only a literal version is a pin. A spec whose only definition takes the
+/// value from a build macro (SPECS/93/linux, 7.3: `%{fips_canister73_override}`,
+/// set by phase B of a canister-equivalent build) pins no canister: there is
+/// nothing published to name, and the macro text is not a version.
 pub fn canister_pin_in(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
-        .find(|l| l.starts_with("%define fips_canister_version"))
-        .and_then(|l| l.split_whitespace().nth(2))
+        .filter(|l| l.starts_with("%define fips_canister_version"))
+        .filter_map(|l| l.split_whitespace().nth(2))
+        .find(|v| !v.starts_with('%'))
         .map(str::to_string)
 }
 

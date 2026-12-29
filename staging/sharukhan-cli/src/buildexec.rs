@@ -940,10 +940,85 @@ fn pin_subrelease(c: &mut Ctx, n: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Which override macros the `linux` spec of this build reads.
+///
+/// `Classic`: canister_build / canister_stamp_real + fips_certified_override /
+/// canister_equivalent + fips_canister_override (SPECS/92/linux and older).
+///
+/// `Scoped73`: SPECS/93/linux (7.3) reads kernel-scoped names
+/// (canister73_stamp_real + fips_certified73_override, canister73_equivalent +
+/// fips_canister73_override) and builds its canister by default. build.py keys
+/// pkg-build-options by package name only, and from 5.0 subrelease 93 on
+/// SPECS/92/linux builds a second `linux` (6.12) that must not receive the 7.3
+/// canister's macros: under the classic names its phase B would require the
+/// 7.3 canister.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanisterDialect {
+    Classic,
+    Scoped73,
+}
+
+impl CanisterDialect {
+    /// Read from the resolved `linux` spec text: the scoped dialect is the
+    /// spec that tests `canister73_equivalent`.
+    pub(crate) fn of_spec(text: &str) -> CanisterDialect {
+        if text.lines().any(|l| l.trim() == "%if 0%{?canister73_equivalent}") {
+            CanisterDialect::Scoped73
+        } else {
+            CanisterDialect::Classic
+        }
+    }
+}
+
+/// The dialect of the `linux` spec whose canister this build makes: the
+/// canister kernel of the build's flavour (`canister_kernel_dir_for`). From
+/// 5.0 subrelease 93 on that is SPECS/92/linux (6.12, classic) for a
+/// linux-esx row and SPECS/93/linux (7.3.9, canister73) for a generic one.
+///
+/// Before subrelease 93 every linux spec is classic, so an unreadable spec
+/// reads as classic there. From 93 on two specs build a `linux`, and the
+/// wrong names would reach the other one: an unreadable spec is an error,
+/// never a guess.
+fn canister_dialect(c: &Ctx) -> Result<CanisterDialect, String> {
+    let release = c.spec.tree(Tree::Release);
+    let sub = build_subrelease(c, &release);
+    let text = crate::specresolve::canister_kernel_dir_for(&release, sub, &c.spec.canister_flavour).and_then(|d| {
+        let dir = release.join(&d);
+        let read = crate::specresolve::dir_reader(&dir);
+        let text = crate::specresolve::resolve(&read, "linux.spec", sub);
+        text.ok_or_else(|| format!("{}/linux.spec cannot be resolved", dir.display()))
+    });
+    match (text, sub) {
+        (Ok(t), _) => Ok(CanisterDialect::of_spec(&t)),
+        (Err(e), Some(n)) if n >= 93 => Err(format!(
+            "subrelease {n}: the canister macros depend on the linux spec, which cannot be read ({e})"
+        )),
+        (Err(_), _) => Ok(CanisterDialect::Classic),
+    }
+}
+
 /// The rpm macros each canister mode hands linux (and, in phase B,
 /// linux-esx) through pkg-build-options. One definition: the macro file and
 /// the kernel store's key both read it.
-pub(crate) fn pkg_build_macros(mode: CanisterMode, nevr: Option<&str>) -> Result<Vec<String>, String> {
+pub(crate) fn pkg_build_macros(mode: CanisterMode, nevr: Option<&str>, dialect: CanisterDialect) -> Result<Vec<String>, String> {
+    if dialect == CanisterDialect::Scoped73 {
+        return Ok(match mode {
+            // the 7.3 spec builds no canister unless asked (opt-in)
+            CanisterMode::Prebuilt => vec![],
+            CanisterMode::Build => vec!["canister73_build 1".into()],
+            CanisterMode::Acvp | CanisterMode::Kat => {
+                return Err(format!("{}: acvp_build and kat_build are not ported to the 7.3 kernel spec", mode.as_str()))
+            }
+            CanisterMode::EquivalentA => {
+                let n = nevr.ok_or("equivalent-a without a NEVR")?;
+                vec!["canister73_build 1".into(), "canister73_stamp_real 1".into(), format!("fips_certified73_override {n}")]
+            }
+            CanisterMode::EquivalentB => {
+                let n = nevr.ok_or("equivalent-b without a NEVR")?;
+                vec!["canister73_equivalent 1".into(), format!("fips_canister73_override {n}")]
+            }
+        });
+    }
     Ok(match mode {
         CanisterMode::Prebuilt => vec![],
         CanisterMode::Build => vec!["canister_build 1".into()],
@@ -991,7 +1066,10 @@ fn pkg_build_options(c: &mut Ctx, mode: CanisterMode, nevr: Option<&str>) -> Res
         ));
     }
 
-    let macros = pkg_build_macros(mode, nevr)?;
+    // prebuilt hands no macros in either dialect
+    let dialect = if mode == CanisterMode::Prebuilt { CanisterDialect::Classic } else { canister_dialect(c)? };
+    let macros = pkg_build_macros(mode, nevr, dialect)?;
+    c.say(&format!("  linux spec macro dialect: {dialect:?}"));
     let pkgs: &[&str] = if mode == CanisterMode::EquivalentA {
         &["linux"]
     } else {
@@ -2014,8 +2092,9 @@ fn slot_inputs(c: &Ctx, stage: &Path) -> Option<crate::kernelslot::Inputs> {
             _ => None,
         })
         .collect();
-    let macros =
-        pkg_build_macros(c.spec.canister, c.spec.canister_nevr.as_deref()).ok()?;
+    // as pkg_build_options: prebuilt hands no macros in either dialect
+    let dialect = if c.spec.canister == CanisterMode::Prebuilt { CanisterDialect::Classic } else { canister_dialect(c).ok()? };
+    let macros = pkg_build_macros(c.spec.canister, c.spec.canister_nevr.as_deref(), dialect).ok()?;
     crate::kernelslot::inputs(
         &kernel_dirs_checked(c),
         build_subrelease(c, &release),
@@ -2099,7 +2178,7 @@ fn slot_after(c: &mut Ctx) {
                 .map(|(_, p)| p.clone())
                 .filter(|p| {
                     let n = basename(p);
-                    n.starts_with("linux-fips-canister-") && n.contains(&format!("-{nevr}."))
+                    crate::canister::is_canister_family(&n) && n.contains(&format!("-{nevr}."))
                 })
                 .collect();
             // Phase A's deliverable is the canister; its kernels are purged by
@@ -2176,12 +2255,14 @@ fn purge_mismatched_canister(c: &mut Ctx, stage: &Path) {
     let spec_pins = kernel_dirs_of(c)
         .map(|d| crate::build::kernel_canister_pins(&d, build_subrelease(c, &release_tree)))
         .unwrap_or_default();
-    // Phase B of an equivalent build overrides the pin with -D
-    // fips_canister_override, so canister_nevr is the truth when it is set.
-    let want: Vec<String> = match c.spec.canister_nevr.clone() {
-        Some(w) => vec![w],
-        None => spec_pins,
-    };
+    // Classic: phase B of an equivalent build overrides the pin with -D
+    // fips_canister_override, so canister_nevr is the truth when it is set,
+    // and the published canister is moved aside. Scoped73 (a generic row from
+    // 93 on): only the 7.3.9 linux links canister_nevr (linux-fips-canister73,
+    // outside the vault's family); the 6.12 linux and linux-esx still link
+    // their published pin, so that one stays.
+    let scoped = c.spec.canister != CanisterMode::Prebuilt && matches!(canister_dialect(c), Ok(CanisterDialect::Scoped73));
+    let want = mismatch_wanted(spec_pins, c.spec.canister_nevr.clone(), scoped);
     // No pin readable means no rule to apply. Never guess, and above all
     // never move a canister on a guess.
     if want.is_empty() {
@@ -2189,7 +2270,7 @@ fn purge_mismatched_canister(c: &mut Ctx, stage: &Path) {
     }
     let wanted = want.join(", ");
     if c.dry {
-        for p in crate::build::find_files_rec(&stage.join("RPMS"), "linux-fips-canister", ".rpm") {
+        for p in crate::build::find_files_rec(&stage.join("RPMS"), "linux-fips-canister-", ".rpm") {
             let name = basename(&p);
             if !want.iter().any(|w| name.contains(w.as_str())) {
                 c.say(&format!(
@@ -2204,6 +2285,21 @@ fn purge_mismatched_canister(c: &mut Ctx, stage: &Path) {
             "  moved aside {m}: the build consumes linux-fips-canister-{wanted}, and a \
 mismatched canister in the stage outranks the pinned one for an unversioned tdnf install"
         ));
+    }
+}
+
+/// The canister versions the stage may hold (`purge_mismatched_canister`).
+fn mismatch_wanted(spec_pins: Vec<String>, canister_nevr: Option<String>, scoped73: bool) -> Vec<String> {
+    match canister_nevr {
+        Some(w) if !scoped73 => vec![w],
+        Some(w) => {
+            let mut want = spec_pins;
+            if !want.contains(&w) {
+                want.push(w);
+            }
+            want
+        }
+        None => spec_pins,
     }
 }
 
@@ -2274,9 +2370,9 @@ fn assert_phase_b_kernels(c: &mut Ctx, stage: &Path) -> Result<(), String> {
         return Err("--compose-only needs MC_CANISTER_NEVR to identify the canister".into());
     };
     let rpms = stage.join("RPMS");
-    let canister = crate::build::find_files_rec(&rpms, "linux-fips-canister-", ".rpm")
+    let canister = crate::build::find_files_rec(&rpms, "linux-fips-canister", ".rpm")
         .into_iter()
-        .find(|p| basename(p).contains(&format!("-{nevr}.")))
+        .find(|p| crate::canister::is_canister_rpm_of(&basename(p), nevr))
         .ok_or_else(|| {
             format!(
                 "--compose-only found no linux-fips-canister-{nevr} to date the kernels against"
@@ -3770,11 +3866,10 @@ pub fn make_and_deliver(c: &mut Ctx) -> Result<PathBuf, String> {
     // because no canister was in the stage, so one present now is the store's.
     if c.spec.canister == CanisterMode::EquivalentA {
         let nevr = c.spec.canister_nevr.clone().unwrap_or_default();
-        let want = format!("linux-fips-canister-{nevr}.");
         if let Some(p) =
-            crate::build::find_files_rec(&stage.join("RPMS"), "linux-fips-canister-", ".rpm")
+            crate::build::find_files_rec(&stage.join("RPMS"), "linux-fips-canister", ".rpm")
                 .into_iter()
-                .find(|p| basename(p).starts_with(&want))
+                .find(|p| crate::canister::is_canister_rpm_of(&basename(p), &nevr))
         {
             c.say(&format!(
                 "  phase A skipped: linux-fips-canister-{nevr} is already in the stage ({}), \
@@ -3913,11 +4008,10 @@ restored from the kernel store or left by an earlier phase A",
         // it exists to produce is on disk.
         if c.spec.canister == CanisterMode::EquivalentA {
             let nevr = c.spec.canister_nevr.clone().unwrap_or_default();
-            let want = format!("linux-fips-canister-{nevr}.");
             if let Some(p) =
-                crate::build::find_files_rec(&stage.join("RPMS"), "linux-fips-canister-", ".rpm")
+                crate::build::find_files_rec(&stage.join("RPMS"), "linux-fips-canister", ".rpm")
                     .into_iter()
-                    .find(|p| p.to_string_lossy().contains(&want))
+                    .find(|p| crate::canister::is_canister_rpm_of(&basename(p), &nevr))
             {
                 c.say(&format!("  phase A produced: {}", p.display()));
                 return Ok(p);
@@ -4327,9 +4421,9 @@ fn post_assert(c: &mut Ctx) -> Result<(), String> {
             .any(|p| crate::build::purged_before_phase_b(&basename(p), nevr))
     };
     let canister_present = || -> bool {
-        crate::build::find_files_rec(&rpms, "linux-fips-canister-", ".rpm")
+        crate::build::find_files_rec(&rpms, "linux-fips-canister", ".rpm")
             .iter()
-            .any(|p| basename(p).contains(&format!("-{nevr}.")))
+            .any(|p| crate::canister::is_canister_rpm_of(&basename(p), nevr))
     };
     match c.spec.canister {
         CanisterMode::EquivalentA => {
@@ -4708,6 +4802,21 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Classic equivalent builds move the published canister aside (the
+    /// override is the only canister linked); a generic Scoped73 build keeps
+    /// it, because the 6.12 kernels beside the 7.3.9 one still link it.
+    #[test]
+    fn the_wanted_canisters_follow_the_dialect() {
+        let pins = vec!["6.12.60-18.2.ph5".to_string()];
+        assert_eq!(mismatch_wanted(pins.clone(), Some("6.12.123-7.ph5".into()), false), vec!["6.12.123-7.ph5".to_string()]);
+        assert_eq!(
+            mismatch_wanted(pins.clone(), Some("7.3.9-2.ph5".into()), true),
+            vec!["6.12.60-18.2.ph5".to_string(), "7.3.9-2.ph5".to_string()]
+        );
+        assert_eq!(mismatch_wanted(pins.clone(), None, false), pins);
+        assert_eq!(mismatch_wanted(pins.clone(), None, true), pins);
+    }
+
 
     /// A kernel-profile build's own root restores from the configured build
     /// root's caches; the build that IS the configured root does not list its
@@ -5084,6 +5193,7 @@ mod tests {
             img: ImgType::MinimalIso,
             canister: CanisterMode::Prebuilt,
             canister_nevr: None,
+            canister_flavour: "linux-esx".into(),
             canister_from_stage: false,
             compose_only: false,
             injections: vec![],
@@ -7177,5 +7287,31 @@ mod pkgopts_tests {
             "phase B must not create a canister: {b}"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The 7.3 spec (SPECS/93/linux) reads kernel-scoped override names, so
+    /// the 6.12 `linux` that also builds at subrelease 93 never receives
+    /// them; the classic names stay for every other spec. Negative control:
+    /// a spec that only mentions the 73 names in a comment is classic.
+    #[test]
+    fn the_7_3_spec_gets_kernel_scoped_canister_macros() {
+        let spec73 = "Name: linux\n%if 0%{?fips}\n%if 0%{?canister73_equivalent}\n%global canister_usage 1\n%endif\n%endif\n";
+        assert_eq!(CanisterDialect::of_spec(spec73), CanisterDialect::Scoped73);
+        assert_eq!(CanisterDialect::of_spec("# canister73_equivalent is for 7.3\n%if 0%{?canister_equivalent}\n"), CanisterDialect::Classic);
+        let d = CanisterDialect::Scoped73;
+        assert_eq!(pkg_build_macros(CanisterMode::Prebuilt, None, d).unwrap(), Vec::<String>::new());
+        assert_eq!(pkg_build_macros(CanisterMode::Build, None, d).unwrap(), vec!["canister73_build 1".to_string()], "the 7.3 canister is opt-in");
+        let a = pkg_build_macros(CanisterMode::EquivalentA, Some("7.3.9-2.ph5"), d).unwrap();
+        assert_eq!(a, vec!["canister73_build 1".to_string(), "canister73_stamp_real 1".to_string(), "fips_certified73_override 7.3.9-2.ph5".to_string()]);
+        let b = pkg_build_macros(CanisterMode::EquivalentB, Some("7.3.9-2.ph5"), d).unwrap();
+        assert_eq!(b, vec!["canister73_equivalent 1".to_string(), "fips_canister73_override 7.3.9-2.ph5".to_string()]);
+        for m in a.iter().chain(b.iter()) {
+            assert!(!m.starts_with("canister_") && !m.starts_with("fips_canister_override") && !m.starts_with("fips_certified_override"), "a 6.12 spec reads {m}");
+        }
+        assert!(pkg_build_macros(CanisterMode::Acvp, None, d).is_err());
+        assert!(pkg_build_macros(CanisterMode::EquivalentB, None, d).is_err());
+        // the classic dialect is unchanged
+        assert_eq!(pkg_build_macros(CanisterMode::EquivalentB, Some("6.12.123-7.ph5"), CanisterDialect::Classic).unwrap(),
+            vec!["canister_equivalent 1".to_string(), "fips_canister_override 6.12.123-7.ph5".to_string()]);
     }
 }

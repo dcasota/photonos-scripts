@@ -103,6 +103,7 @@ fn build_kickstart(cfg: &Config, p: &Permutation, secrets: Secrets) -> Result<St
         gateway: &cfg.net_gateway,
         nameserver: &cfg.net_dns,
         firmware: &p.firmware,
+        flavour: &p.flavour,
     })
 }
 
@@ -268,6 +269,7 @@ pub fn cmd_build_iso(
     wait_idle: u64,
     hyperv: Vec<String>,
     subrelease: Option<u32>,
+    flavour: Option<String>,
 ) -> Result<(), String> {
     let req = build::IsoRequest {
         iso_type: iso_type.to_string(),
@@ -279,6 +281,7 @@ pub fn cmd_build_iso(
         hyperv,
         subrelease,
         release: None,
+        flavour,
     };
     // A cache hit starts nothing, so only an actual build waits for others.
     if let build::Plan::Build(_) = build::plan(cfg, &req, force, allow_build)? {

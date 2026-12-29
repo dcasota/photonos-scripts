@@ -1004,6 +1004,7 @@ fn world(tag: &str) -> World {
         firmware: "efi".into(),
         subrelease: None,
         release: None,
+        flavour: "linux-esx".into(),
     };
     World { dir, cfg, perm }
 }

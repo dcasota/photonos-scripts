@@ -304,6 +304,10 @@ pub struct BuildSpec {
     pub img: ImgType,
     pub canister: CanisterMode,
     pub canister_nevr: Option<String>,
+    /// The flavour whose canister an equivalent build makes
+    /// (`Config::canister_flavour`): `linux-esx`, or `linux` for the generic
+    /// kernel - from 5.0 subrelease 93 on the 7.3.9 one, with its own macros.
+    pub canister_flavour: String,
     /// Phase B links a canister an earlier phase A left in the stage, with no
     /// phase A in this build: the purge may still remove it (built from other
     /// content at the same NEVR, or set aside for another subrelease), which
@@ -377,6 +381,7 @@ impl BuildSpec {
             img: ImgType::parse(img)?,
             canister,
             canister_nevr: nevr,
+            canister_flavour: "linux-esx".into(),
             canister_from_stage: false,
             compose_only: false,
             injections: Vec::new(),
