@@ -70,10 +70,14 @@ fn base_release() -> &'static str {
 }
 
 /// Commands build.py, the Makefile, the package builder and poi.py call.
+/// `mkdosfs` (dosfstools) and `mkisofs` (cdrkit) are a self-contained
+/// release's own ISO composition: 4.0's build.py builds the media itself
+/// (support/image-builder/iso/mk-install-iso.sh: the EFI image, then the
+/// ISO), where the 5.0 cascade composes them in the installer image.
 const TOOLS: &[&str] = &[
     "bash", "jq", "g++", "make", "git", "rpm", "rpmbuild", "createrepo_c", "docker", "tdnf", "tar",
     "xz", "zstd", "bzip2", "gzip", "cpio", "patch", "sudo", "find", "sed", "gawk", "mount",
-    "systemctl",
+    "systemctl", "mkdosfs", "mkisofs",
 ];
 
 const REPOS: &[&str] = &[
