@@ -46,6 +46,33 @@ pub const ISO_BUILD: Need = Need {
     what: "build an ISO",
 };
 
+/// The free space a build must leave on the build filesystem before it
+/// starts (MC_MIN_FREE_GB, default 60). A build root grows to 40-50 GB; one
+/// started with less than this would fill the disk part-way through, and a
+/// full disk takes every other job on the host down with it.
+pub const MIN_FREE_GB_DEFAULT: u64 = 60;
+
+pub fn min_free_gb() -> u64 {
+    std::env::var("MC_MIN_FREE_GB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(MIN_FREE_GB_DEFAULT)
+}
+
+/// Refuse a build when `path`'s filesystem has less than the floor free.
+pub fn build_floor(path: &std::path::Path, what: &str) -> Result<u64, String> {
+    let p = path.to_string_lossy();
+    let s = space(&p).ok_or_else(|| format!("cannot read the free space on {p}; refusing to start {what} blind"))?;
+    floor_verdict(s.avail_gb, min_free_gb(), &p, what)
+}
+
+pub fn floor_verdict(avail: u64, floor: u64, path: &str, what: &str) -> Result<u64, String> {
+    if avail < floor {
+        return Err(format!(
+            "STOP: {path} has {avail} GB free, below the {floor} GB floor (MC_MIN_FREE_GB) a build \
+             needs before it starts; {what} was not started. Free space, then run again"
+        ));
+    }
+    Ok(avail)
+}
+
 pub enum Verdict {
     Admit,
     Refuse(String),
@@ -98,4 +125,14 @@ pub fn max_parallel(vmstore: &str, requested: Option<u64>) -> (u64, String) {
         )
     };
     (n, why)
+}
+
+#[cfg(test)]
+mod floor_tests {
+    #[test]
+    fn a_build_below_the_floor_stops_with_the_numbers() {
+        assert_eq!(super::floor_verdict(61, 60, "/x", "a build").unwrap(), 61);
+        let e = super::floor_verdict(59, 60, "/x", "the 4.0 ISO").unwrap_err();
+        assert!(e.starts_with("STOP") && e.contains("59 GB") && e.contains("60 GB") && e.contains("4.0 ISO"), "{e}");
+    }
 }

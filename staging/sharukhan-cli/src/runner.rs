@@ -54,6 +54,10 @@ pub struct RunOpts {
     /// `--reuse-since`: a row whose passed result was recorded at or after
     /// this stamp, with an identical fingerprint now, is not installed again.
     pub reuse_since: Option<String>,
+    /// `--own-release`: only the rows of the configured release, built for
+    /// the host's architecture - what a sync's gate decides on. Another
+    /// release's rows (4.0) and build-only rows are left out, named.
+    pub own_release: bool,
 }
 
 // ---------------------------------------------------------------- run ------
@@ -88,6 +92,7 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
 
     // --- what this host and this harness can actually drive ----------------
     println!("selection: {} row(s)", sel.len());
+    let sel = in_scope_rows(cfg, &sel, o.own_release, &mut |m| println!("{m}"));
     let runnable = host_runnable(&sel, &mut |m| println!("{m}"));
     if runnable.is_empty() {
         return Err("nothing in the selection can be run autonomously on this host".into());
@@ -369,6 +374,25 @@ fn excluded_groups(groups: &[Group]) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The rows of `sel` this run is about; every other one is named, skipped.
+/// `--own-release` keeps the configured release's rows built for the host's
+/// architecture (another release's rows and build-only rows are left out);
+/// a configured kernel or systemd profile leaves out another release's rows
+/// (matrix::profile_skip).
+fn in_scope_rows(cfg: &Config, sel: &[Permutation], own_release: bool, say: &mut dyn FnMut(&str)) -> Vec<Permutation> {
+    let mut out = Vec::new();
+    for p in sel {
+        if own_release && (p.release.as_deref().is_some_and(|r| r != cfg.release) || p.is_build_only()) {
+            say(&format!("  skipped {:<5} not the configured release on this architecture (--own-release)", p.id));
+        } else if let Some(why) = matrix::profile_skip(cfg, p) {
+            say(&format!("  skipped {:<5} {why}", p.id));
+        } else {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 /// The rows of `sel` this host and harness can drive on their own; every
 /// other one is named with the reason.
 fn host_runnable(sel: &[Permutation], say: &mut dyn FnMut(&str)) -> Vec<Permutation> {
@@ -392,9 +416,28 @@ fn host_runnable(sel: &[Permutation], say: &mut dyn FnMut(&str)) -> Vec<Permutat
     runnable
 }
 
-/// Group rows by the ISO that serves them, keeping matrix order so the cheap
-/// rows of a cached ISO run before anything that needs another one.
+/// The order build roots are built in, so each reuses what the ones before
+/// it downloaded: the mainline root first (its stage/SOURCES is the source
+/// cache every subrelease root restores from), then the pinned subreleases,
+/// then another release (its published RPMs and sources go to the shared
+/// caches under the work directory), then the emulated architecture last -
+/// its builds are the slowest, and nothing on this host reuses their output.
+/// Within a root, the row order of the matrix.
+pub fn root_rank(p: &Permutation) -> (bool, bool, u32) {
+    (p.arch() != std::env::consts::ARCH, p.release.is_some(), p.subrelease.unwrap_or(0))
+}
+
+/// Group rows by the ISO that serves them. The groups are ordered by their
+/// build root ([`root_rank`], stable), and within a root keep matrix order,
+/// so the cheap rows of a cached ISO run before anything that needs another
+/// one of the same root.
 fn group_rows(cfg: &Config, rows: &[Permutation]) -> Vec<Group> {
+    let mut out = group_rows_in_matrix_order(cfg, rows);
+    out.sort_by_key(|g| root_rank(&g.rows[0]));
+    out
+}
+
+fn group_rows_in_matrix_order(cfg: &Config, rows: &[Permutation]) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     for p in rows {
         let key = p.iso_key();
@@ -660,6 +703,10 @@ fn prepare_media(
                 // nothing about a build started since.
                 if matches!(build::plan(cfg, &req, false, o.allow_build), Ok(build::Plan::Build(_))) {
                     wait_for_idle(o.wait_idle)?;
+                    // one build at a time, and none that would fill the disk:
+                    // the run stops here rather than start a root it cannot finish
+                    let avail = crate::disk::build_floor(&cfg.work, &format!("the build of {}", g.key))?;
+                    println!("  ok      {avail} GB free on {} (floor {} GB)", cfg.work.display(), crate::disk::min_free_gb());
                 }
                 if let Some(f) = jlog.as_deref_mut() {
                     say(f, &format!("building {} for {} row(s); the build log is named below and in the build-logs directory", g.key, g.rows.len()));
@@ -724,13 +771,22 @@ fn prepare_media(
         let patch = cfg
             .variant_patches
             .join(format!("poi-{}.patch", g.rows[0].poi));
-        match media::gate(
-            &g.iso,
-            &patch,
-            &cfg.for_subrelease(g.rows[0].subrelease).photon_tree,
-            g.rows[0].subrelease,
-            cfg.kernel.as_ref().map(|k| k.installer_release_bump).unwrap_or(0),
-        ) {
+        // another release's ISO is gated against the installer its own tree's
+        // spec builds, which its build recorded; this release's variant
+        // patches say nothing about it
+        let req = build::IsoRequest::for_row(&g.rows[0], cfg);
+        let gated = if crate::relbuild::other_release(cfg, &req).is_some() {
+            crate::relbuild::gate(&g.iso)
+        } else {
+            media::gate(
+                &g.iso,
+                &patch,
+                &cfg.for_subrelease(g.rows[0].subrelease).photon_tree,
+                g.rows[0].subrelease,
+                cfg.kernel.as_ref().map(|k| k.installer_release_bump).unwrap_or(0),
+            )
+        };
+        match gated {
             Ok(gate) => {
                 println!(
                     "  {} {:<24} media has {} (expected {}*), written {}s ago",

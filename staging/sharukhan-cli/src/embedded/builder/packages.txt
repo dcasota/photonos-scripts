@@ -2,12 +2,14 @@ bash
 binutils
 bzip2
 ca-certificates
+cdrkit
 coreutils
 cpio
 createrepo_c
 curl
 diffutils
 docker-cli
+dosfstools
 file
 findutils
 gawk
@@ -23,8 +25,8 @@ make
 patch
 procps-ng
 python3
-python3-pip
 python3-PyYAML
+python3-pip
 rpm
 rpm-build
 sed
