@@ -261,12 +261,23 @@ impl Specs {
 
     /// [`Specs::under`] for a row that boots `flavour`: a generic row's
     /// canister kernel is the generic linux (`canister_kernel_dir_for`).
+    ///
+    /// Detection reads the working tree, and before a build that is the
+    /// pristine release: the variant patch that gives SPECS/93/linux its
+    /// canister is applied by the cascade later. So a generic kernel that
+    /// builds no canister here is no error: detection reads the highest
+    /// linux, as for linux-esx. Whether the kernel the build compiles can
+    /// make a canister is decided on the patched tree
+    /// (`build::equivalent_kernel_nevr`, `canister_kernel_dir_in_index_for`).
     pub fn under_for(tree: &Path, flavour: &str) -> Result<Specs, String> {
         let sub = crate::specresolve::tree_subrelease(tree);
         let k = crate::specresolve::kernel_dirs(tree, sub)?;
         if flavour == "linux" {
-            let d = crate::specresolve::canister_kernel_dir_for(tree, sub, flavour)?;
-            return Ok(Specs { linux: tree.join(d).join("linux.spec"), linux_esx: k.spec("linux-esx") });
+            let linux = match crate::specresolve::canister_kernel_dir_for(tree, sub, flavour) {
+                Ok(d) => tree.join(d).join("linux.spec"),
+                Err(_) => k.spec("linux"),
+            };
+            return Ok(Specs { linux, linux_esx: k.spec("linux-esx") });
         }
         let linux = match crate::specresolve::canister_kernel_dir(tree, sub) {
             Ok(d) => tree.join(d).join("linux.spec"),
@@ -620,6 +631,28 @@ mod tests {
         let text = std::fs::read_to_string(&spec).unwrap().replace("%define fips_canister_version 6.12.60-18.2.ph5\n", "");
         std::fs::write(&spec, text).unwrap();
         assert_eq!(Specs::under(&d).unwrap().linux, d.join("SPECS/93/linux/linux.spec"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A generic row's detection runs on the pristine tree, before the
+    /// cascade applies the variant patch that gives SPECS/93/linux its
+    /// canister (r13, gate job 175 on 2026-12-29: refused before building).
+    /// It reads the 7.3.9 spec either way and does not fail; with the
+    /// canister73 series it reads the same spec through the canister kernel.
+    #[test]
+    fn a_generic_row_detects_on_the_pristine_tree() {
+        let d = crate::specresolve::test_sr93_tree("canspecs-gen", false, 93);
+        // vmware's 7.3.9: no canister in the pristine tree
+        let s = Specs::under_for(&d, "linux").unwrap();
+        assert_eq!(s.linux, d.join("SPECS/93/linux/linux.spec"));
+        assert_eq!(s.linux_esx, d.join("SPECS/92/linux/linux-esx.spec"));
+        assert_eq!(Specs::under_for(&d, "linux-esx").unwrap().linux, d.join("SPECS/92/linux/linux.spec"));
+        std::fs::write(
+            d.join("SPECS/93/linux/linux.spec"),
+            "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 7.3.9\nRelease: 2%{?dist}\n%if 0%{?canister73_equivalent}\n%define fips_canister_version %{fips_canister73_override}\n%endif\n",
+        )
+        .unwrap();
+        assert_eq!(Specs::under_for(&d, "linux").unwrap().linux, d.join("SPECS/93/linux/linux.spec"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

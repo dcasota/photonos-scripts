@@ -500,6 +500,11 @@ pub fn subrelease_cfg(cfg: &Config, req: &IsoRequest) -> Result<Config, String> 
         if f != "linux" || crate::matrix::canister_mode_of(&req.canister) != "equivalent" {
             return Err(format!("--flavour {f}: only --canister equivalent builds the canister of another flavour (linux)"));
         }
+        // A kernel profile names its kernel itself, and nothing reads its
+        // tree for a generic canister kernel: refused, not guessed.
+        if let Some(k) = req.kernel.as_deref() {
+            return Err(format!("--flavour {f} with --kernel {k}: a kernel profile builds the linux-esx canister only"));
+        }
     }
     let mut c = cfg.for_subrelease(req.subrelease);
     c.canister_flavour = req.flavour.clone().unwrap_or_else(|| "linux-esx".into());
@@ -1141,7 +1146,16 @@ fn kernel_nevr_layered(cfg: &Config, patch: &Path, with_embedded: bool) -> Resul
     }
     // an equivalent build is about the kernel its canister is built from,
     // which from 5.0 subrelease 93 on is not the highest linux (`canister_kernel_dir`)
-    let kdir = if with_embedded {
+    let kdir = if with_embedded && cfg.canister_flavour == "linux" {
+        // Without git the tree is read as it is, which before a build is the
+        // pristine release: the variant patch that gives the generic kernel
+        // its canister is not applied yet (r13, gate job 175). The generic
+        // canister kernel is the highest linux in either case; whether it can
+        // build a canister is decided where the patched tree can be read
+        // (the git index above) or by phase A itself.
+        crate::specresolve::canister_kernel_dir_for(&cfg.photon_tree, sub, "linux")
+            .or_else(|_| crate::specresolve::kernel_dir(&cfg.photon_tree, sub))?
+    } else if with_embedded {
         crate::specresolve::canister_kernel_dir_for(&cfg.photon_tree, sub, &cfg.canister_flavour)?
     } else {
         crate::specresolve::kernel_dir(&cfg.photon_tree, sub)?
@@ -2066,6 +2080,9 @@ mod tests {
         // only an equivalent build makes another flavour's canister
         let bad = IsoRequest { canister: "prebuilt".into(), ..r13.clone() };
         assert!(subrelease_cfg(&cfg, &bad).err().unwrap_or_default().contains("--flavour linux"));
+        // nor with a kernel profile, which builds the linux-esx canister only
+        let profiled = IsoRequest { kernel: Some("7.3".into()), subrelease: None, ..r13.clone() };
+        assert!(subrelease_cfg(&cfg, &profiled).err().unwrap_or_default().contains("--kernel 7.3"));
         let mut generic_prebuilt = row("r12");
         generic_prebuilt.flavour = "linux".into();
         assert_eq!(IsoRequest::for_row(&generic_prebuilt, &cfg).flavour, None, "prebuilt media serve both flavours");
@@ -2325,7 +2342,11 @@ mod tests {
             // it carries the canister73 series; without it, an error
             let mut gen = cfg.clone();
             gen.canister_flavour = "linux".into();
-            assert!(equivalent_kernel_nevr(&gen, &patch).is_err(), "vmware's 7.3.9 builds no canister");
+            // without git the pristine tree is read (no variant patch yet):
+            // the highest linux; the refusal of a generic kernel without a
+            // canister happens on the patched index
+            // (specresolve::the_canister_kernel_follows_the_flavour_at_93)
+            assert_eq!(equivalent_kernel_nevr(&gen, &patch).unwrap(), "7.3.9-1.ph5", "single={single}");
             fs::write(
                 tmp.join("SPECS/93/linux/linux.spec"),
                 "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 7.3.9\nRelease: 2%{?dist}\n%if 0%{?canister73_equivalent}\n%define fips_canister_version %{fips_canister73_override}\n%endif\n",
