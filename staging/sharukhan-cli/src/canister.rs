@@ -269,8 +269,15 @@ impl Specs {
     /// linux, as for linux-esx. Whether the kernel the build compiles can
     /// make a canister is decided on the patched tree
     /// (`build::equivalent_kernel_nevr`, `canister_kernel_dir_in_index_for`).
+    #[cfg(test)]
     pub fn under_for(tree: &Path, flavour: &str) -> Result<Specs, String> {
-        let sub = crate::specresolve::tree_subrelease(tree);
+        Specs::under_for_sub(tree, crate::specresolve::tree_subrelease(tree), flavour)
+    }
+
+    /// [`Specs::under_for`] at subrelease `sub`: a configuration pinned to a
+    /// subrelease reads its tree at that subrelease, whatever the tree's
+    /// build-config.json says (Config::build_subrelease).
+    pub fn under_for_sub(tree: &Path, sub: Option<u32>, flavour: &str) -> Result<Specs, String> {
         let k = crate::specresolve::kernel_dirs(tree, sub)?;
         if flavour == "linux" {
             let linux = match crate::specresolve::canister_kernel_dir_for(tree, sub, flavour) {
@@ -371,7 +378,9 @@ pub fn detect(cfg: &Config, arch: &str) -> Result<State, String> {
 /// being built. Whoever knows the real NEVR must pass it, or the decision is
 /// made about the wrong kernel.
 pub fn detect_for(cfg: &Config, arch: &str, kernel: Option<&str>) -> Result<State, String> {
-    let specs = Specs::under_for(&cfg.photon_tree, &cfg.canister_flavour)?;
+    // the subrelease the kernel NEVR was read at (Config::build_subrelease)
+    let sub = cfg.build_subrelease();
+    let specs = Specs::under_for_sub(&cfg.photon_tree, sub, &cfg.canister_flavour)?;
     let spec_dir = specs
         .linux
         .parent()
@@ -380,7 +389,7 @@ pub fn detect_for(cfg: &Config, arch: &str, kernel: Option<&str>) -> Result<Stat
     let linux = crate::specresolve::resolve(
         &crate::specresolve::dir_reader(&spec_dir),
         "linux.spec",
-        crate::specresolve::tree_subrelease(&cfg.photon_tree),
+        sub,
     )
     .ok_or_else(|| format!("{}: cannot read", specs.linux.display()))?;
 

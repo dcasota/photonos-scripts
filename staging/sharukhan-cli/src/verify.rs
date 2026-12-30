@@ -40,6 +40,23 @@ pub struct Verified {
     pub harvest: PathBuf,
 }
 
+/// The configuration a row's kernel and canister are read with: the row's
+/// subrelease build root (`Config::for_subrelease`), as its build read them,
+/// or - when that root is absent (a cached ISO verified on another host, a
+/// cleaned root) - the given tree pinned to the row's subrelease. `true` when
+/// the row's own root was used.
+pub(crate) fn row_tree_cfg(cfg: &Config, p: &Permutation) -> (Config, bool) {
+    let own = cfg.for_subrelease(p.subrelease);
+    if own.photon_tree.join("build-config.json").is_file() {
+        return (own, true);
+    }
+    let mut c = cfg.clone();
+    if p.subrelease.is_some() {
+        c.subrelease = p.subrelease;
+    }
+    (c, false)
+}
+
 pub fn run(
     cfg: &Config,
     p: &Permutation,
@@ -114,13 +131,27 @@ pub fn run(
     // "the guest-side assertion would then correctly fail". It did: c03 read
     // expected=6.12.107-3.ph5 against an actual of 6.12.107-4.ph5, marking a
     // correctly linked canister as a failure.
-    let patch = cfg.variant_patches.join(format!("poi-{}.patch", p.poi));
-    // A kernel profile names its NEVR itself; the 5.0 tree says nothing
-    // about it.
-    let kernel = match &cfg.kernel {
+    //
+    // And from the tree of the row's SUBRELEASE, as its build read it: `cfg`
+    // is the mainline one, whose generic linux at 92 is SPECS/92/linux, while
+    // a row pinned to 93 boots SPECS/93/linux. r13 (gate job 178) read
+    // expected=6.12.123-7.ph5 against the 7.3.9-2.ph5 it had built and
+    // booted. A kernel profile names its NEVR itself.
+    let (tree_cfg, own_root) = row_tree_cfg(cfg, p);
+    if !own_root {
+        c.check(
+            "meta.subrelease_tree",
+            Status::Info,
+            "",
+            &format!("{} at subrelease {}", tree_cfg.photon_tree.display(), p.subrelease.map_or("-".into(), |n| n.to_string())),
+            "the row's own build root is absent: its kernel and canister are read from the mainline tree at the row's subrelease",
+        );
+    }
+    let patch = tree_cfg.variant_patches.join(format!("poi-{}.patch", p.poi));
+    let kernel = match &tree_cfg.kernel {
         Some(k) => Ok(k.nevr.clone()),
-        None if p.canister == "equivalent" => crate::build::equivalent_kernel_nevr(cfg, &patch),
-        None => crate::build::kernel_nevr(cfg, &patch),
+        None if p.canister == "equivalent" => crate::build::equivalent_kernel_nevr(&tree_cfg, &patch),
+        None => crate::build::kernel_nevr(&tree_cfg, &patch),
     };
     if let Some(k) = &cfg.kernel {
         c.check(
@@ -138,7 +169,7 @@ pub fn run(
     // CMVP validated)" on 2026-09-27: a false caveat on a certified row, and
     // the same wording that must stay trustworthy on the rows it is true for.
     let origin = if p.canister == "prebuilt" {
-        match crate::build::spec_canister_pin(cfg) {
+        match crate::build::spec_canister_pin(&tree_cfg) {
             Some(pin) => format!("certified (the published linux-fips-canister-{pin}, linked as 5.0 ships it)"),
             None => "unknown (no fips_canister_version pin in the kernel spec)".to_string(),
         }
@@ -150,7 +181,7 @@ pub fn run(
                 q.release = k.userland.clone();
                 q
             }
-            None => cfg.clone(),
+            None => tree_cfg.clone(),
         };
         crate::canister::detect_for(&lookup, std::env::consts::ARCH, kernel.as_deref().ok())
         .map(|st| {
@@ -401,5 +432,57 @@ mod tests {
         let n05 = m.iter().find(|p| p.id == "n05").unwrap();
         assert_eq!(ssh_ready_budget(n05), 240);
         assert!(m.iter().filter(|p| p.id != "n05").all(|p| ssh_ready_budget(p) == 120));
+    }
+
+    /// A pinned row's kernel and canister are read at its subrelease: from
+    /// its own build root, or from the mainline tree pinned to it when that
+    /// root is absent - never from the mainline tree at the mainline
+    /// subrelease (r13, gate job 178: expected 6.12.123-7 for the 7.3.9-2 it
+    /// booted).
+    #[test]
+    fn a_pinned_row_is_verified_at_its_subrelease() {
+        let all = crate::matrix::parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let mut r13 = all.iter().find(|p| p.id == "r13").unwrap().clone();
+        let spec93 = "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 7.3.9\nRelease: 2%{?dist}\n\
+                      %if 0%{?canister73_equivalent}\n%define fips_canister_version %{fips_canister73_override}\n%endif\n";
+        let main = crate::specresolve::test_sr93_tree("vsub-main", false, 92);
+        std::fs::write(main.join("SPECS/93/linux/linux.spec"), spec93).unwrap();
+        let mut cfg = Config::for_test(&main);
+        cfg.canister_flavour = "linux".into();
+        cfg.work = crate::safepath::test_base().join(format!("shk-vsub-work-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg.work);
+        let patch = cfg.variant_patches.join("poi-2.8.patch");
+
+        // no sr93-root: the mainline tree, pinned to 93
+        let (t, own) = row_tree_cfg(&cfg, &r13);
+        assert!(!own);
+        assert_eq!(t.photon_tree, main);
+        assert_eq!(crate::build::equivalent_kernel_nevr(&t, &patch).unwrap(), "7.3.9-2.ph5");
+        let specs = crate::canister::Specs::under_for_sub(&t.photon_tree, t.build_subrelease(), &t.canister_flavour).unwrap();
+        assert!(specs.linux.ends_with("SPECS/93/linux/linux.spec"), "{}", specs.linux.display());
+        // the mainline tree at its own subrelease answers for the 6.12 kernel
+        assert_eq!(crate::build::equivalent_kernel_nevr(&cfg, &patch).unwrap(), "6.12.123-6.ph5");
+        let specs92 = crate::canister::Specs::under_for(&main, "linux").unwrap();
+        assert!(specs92.linux.ends_with("SPECS/92/linux/linux.spec"), "{}", specs92.linux.display());
+
+        // the row's own root, when it exists
+        let sr = crate::specresolve::test_sr93_tree("vsub-sr93", false, 93);
+        std::fs::write(sr.join("SPECS/93/linux/linux.spec"), spec93).unwrap();
+        std::fs::create_dir_all(cfg.work.join("sr93-root")).unwrap();
+        let own_tree = cfg.work.join("sr93-root").join(&cfg.release);
+        std::fs::rename(&sr, &own_tree).unwrap();
+        let (t, own) = row_tree_cfg(&cfg, &r13);
+        assert!(own);
+        assert_eq!(t.photon_tree, own_tree);
+        assert_eq!(crate::build::equivalent_kernel_nevr(&t, &patch).unwrap(), "7.3.9-2.ph5");
+
+        // an unpinned row stays on the given tree
+        r13.subrelease = None;
+        let (t, own) = row_tree_cfg(&cfg, &r13);
+        assert!(own);
+        assert_eq!(t.photon_tree, main);
+
+        let _ = std::fs::remove_dir_all(&cfg.work);
+        let _ = std::fs::remove_dir_all(&main);
     }
 }
