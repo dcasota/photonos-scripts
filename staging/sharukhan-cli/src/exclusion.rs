@@ -245,6 +245,45 @@ mod tests {
         crate::matrix::parse(tsv, "test").unwrap()
     }
 
+    /// verify takes a pinned row's expected kernel from the row's subrelease
+    /// tree, as its build did. From the mainline configuration (92) the
+    /// generic linux is SPECS/92/linux; r13 (gate job 178) expected that
+    /// 6.12.123-7 against the 7.3.9-2 it built from SPECS/93/linux and booted.
+    #[test]
+    fn a_pinned_row_reads_its_kernel_from_its_subrelease_tree() {
+        let all = crate::matrix::parse(include_str!("../config/permutations.tsv"), "builtin").unwrap();
+        let row = |id: &str| all.iter().find(|p| p.id == id).unwrap().clone();
+        let spec93 = "%global build_if %{photon_subrelease} >= 93\nName: linux\nVersion: 7.3.9\nRelease: 2%{?dist}\n\
+                      %if 0%{?canister73_equivalent}\n%define fips_canister_version %{fips_canister73_override}\n%endif\n";
+        let main = crate::specresolve::test_sr93_tree("rowk-main", false, 92);
+        let sr = crate::specresolve::test_sr93_tree("rowk-sr93", false, 93);
+        for t in [&main, &sr] {
+            std::fs::write(t.join("SPECS/93/linux/linux.spec"), spec93).unwrap();
+        }
+        let mut cfg = Config::for_test(&main);
+        cfg.work = crate::safepath::test_base().join(format!("shk-rowk-work-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg.work);
+        let root = cfg.work.join("sr93-root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::rename(&sr, root.join(&cfg.release)).unwrap();
+
+        let patch = cfg.variant_patches.join("poi-2.8.patch");
+        assert_eq!(row_kernel_nevr(&cfg, &row("r13")).unwrap(), "7.3.9-2.ph5");
+        // what the mainline configuration alone answers for r13: the mistake
+        let mut generic = cfg.clone();
+        generic.canister_flavour = "linux".into();
+        assert_eq!(crate::build::equivalent_kernel_nevr(&generic, &patch).unwrap(), "6.12.123-6.ph5");
+        // a linux-esx row at 93 (r11) is on SPECS/92/linux either way
+        assert_eq!(
+            row_kernel_nevr(&cfg, &row("r11")).unwrap(),
+            crate::build::equivalent_kernel_nevr(&cfg, &patch).unwrap(),
+            "r11 unchanged"
+        );
+
+        let _ = std::fs::remove_dir_all(&cfg.work);
+        let _ = std::fs::remove_dir_all(&main);
+    }
+
     fn excl(key: &str, until: Option<&str>) -> GroupExclusion {
         GroupExclusion {
             key: key.into(),
