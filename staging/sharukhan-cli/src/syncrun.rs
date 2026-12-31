@@ -737,11 +737,33 @@ pub fn porcelain_paths(text: &str) -> Vec<String> {
 
 /// A dirty path is explained when a patch names it or sharukhan writes it.
 pub fn unexplained(dirty: &[String], named: &[String]) -> Vec<String> {
-    dirty
-        .iter()
-        .filter(|d| !named.contains(d) && !SHARUKHAN_WRITES.iter().any(|w| if w.ends_with('/') { d.starts_with(w) } else { d == w }))
-        .cloned()
-        .collect()
+    dirty.iter().filter(|d| !named.contains(d) && !sharukhan_wrote(d)).cloned().collect()
+}
+
+/// Whether `path` is one sharukhan writes itself. A spec fixup writes every
+/// copy of its spec (`buildexec::spec_dirs`): `SPECS/sssd/sssd.spec` and the
+/// subrelease copies `SPECS/90/sssd/sssd.spec`. So a `SPECS/` entry also covers
+/// `SPECS/<subrelease>/<same path>`, only under a numeric subrelease directory,
+/// and for a directory entry only the `.spec` files directly in it: the
+/// fixups write nothing else there, and a hand edit of a patch or a
+/// signatures file in a subrelease copy must still stop the clean.
+fn sharukhan_wrote(path: &str) -> bool {
+    let hit = |p: &str| SHARUKHAN_WRITES.iter().any(|w| if w.ends_with('/') { p.starts_with(w) } else { p == *w });
+    if hit(path) {
+        return true;
+    }
+    let Some(unsub) = path.strip_prefix("SPECS/").and_then(|rest| {
+        let (dir, tail) = rest.split_once('/')?;
+        (!dir.is_empty() && dir.chars().all(|c| c.is_ascii_digit())).then(|| format!("SPECS/{tail}"))
+    }) else {
+        return false;
+    };
+    SHARUKHAN_WRITES.iter().filter(|w| w.starts_with("SPECS/")).any(|w| match w.strip_suffix('/') {
+        Some(_) => unsub
+            .strip_prefix(*w)
+            .is_some_and(|file| !file.contains('/') && file.ends_with(".spec")),
+        None => unsub == *w,
+    })
 }
 
 /// Untracked paths of `git status --porcelain` ("?? path").
@@ -2752,6 +2774,42 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(unexplained(&dirty, &named), vec!["SPECS/b/hand-edit.spec"]);
+    }
+
+    #[test]
+    fn a_spec_fixup_explains_its_subrelease_copies_and_nothing_else() {
+        // the copies spec_fixup and openjdk_wsl2 write in a pinned subrelease
+        let dirty: Vec<String> = [
+            "SPECS/90/openjdk/openjdk17.spec",
+            "SPECS/90/python3/python3.spec",
+            "SPECS/91/sssd/sssd.spec",
+            "SPECS/91/python3-setuptools/python3-setuptools.spec",
+            // negative controls: another file of the package, a non-numeric
+            // directory, a numeric directory outside SPECS, and a bare
+            // subrelease dir that names no spec
+            "SPECS/90/python3/python3.signatures.json",
+            "SPECS/90/openjdk/openjdk17-fix.patch",
+            "SPECS/91/python3-setuptools/python3-setuptools.signatures.json",
+            "SPECS/90/openjdk/sub/openjdk17.spec",
+            "SPECS/9x/sssd/sssd.spec",
+            "common/90/sssd/sssd.spec",
+            "SPECS/90/",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            unexplained(&dirty, &[]),
+            vec![
+                "SPECS/90/python3/python3.signatures.json",
+                "SPECS/90/openjdk/openjdk17-fix.patch",
+                "SPECS/91/python3-setuptools/python3-setuptools.signatures.json",
+                "SPECS/90/openjdk/sub/openjdk17.spec",
+                "SPECS/9x/sssd/sssd.spec",
+                "common/90/sssd/sssd.spec",
+                "SPECS/90/",
+            ]
+        );
     }
 
     #[test]
