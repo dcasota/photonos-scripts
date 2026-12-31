@@ -691,6 +691,25 @@ pub(crate) fn newest_date(text: &str) -> Option<&str> {
         .max_by_key(|d| date_key(d))
 }
 
+/// The author of a changelog header's rest, `<author> <version-release>`.
+fn entry_author(rest: &str) -> &str {
+    rest.rsplit_once(' ').map_or(rest, |(a, _)| a)
+}
+
+/// The change lines of the entry whose header is `header` in `text`: the
+/// lines under it up to the next entry header.
+fn entry_lines<'a>(text: &'a str, header: &str) -> Option<Vec<&'a str>> {
+    let mut lines = text.lines().skip_while(|l| *l != header);
+    lines.next()?;
+    Some(lines.take_while(|l| changelog_header(l).is_none()).collect())
+}
+
+/// `new` is the change line `old` as a stacked PR amends it: unchanged, or
+/// `old` extended by `; <addition>`. Anything else is a rewrite.
+fn amended_line(old: &str, new: &str) -> bool {
+    new == old || new.strip_prefix(old).and_then(|r| r.strip_prefix("; ")).is_some_and(|a| !a.trim().is_empty())
+}
+
 /// The embedded patch with each changelog header in its context (and in its
 /// removed lines) re-dated to the header the target tree carries for the same
 /// author and version-release. A sync re-dates the kernel stack's own entry on
@@ -698,13 +717,30 @@ pub(crate) fn newest_date(text: &str) -> Option<&str> {
 /// equivalent build stopped at the inject stage after each sync. Only the date
 /// moves: a header whose author or version-release differs is left alone, so a
 /// kernel that really moved still makes the patch fail to apply, as it must.
+///
+/// The change lines of the stack's shared entry follow the target too: a PR
+/// stacked on the kernel stack amends that entry's one line and keeps its
+/// Release (sync's rebase_changelog_include), so the line the compiled-in
+/// patch carries as context goes stale without the kernel moving. Aligned are
+/// only the context lines under a header whose author also wrote an entry this
+/// patch adds to the same file, only when the target's entry has exactly as
+/// many lines, and only where each target line is the compiled-in line itself
+/// or that line extended by `; <addition>` (amended_line). A rewrite of the
+/// line, a moved Release or another author's entry still stops the patch.
 /// `read` returns a file of the target tree by its path in the patch.
 pub fn align_changelog_context(patch: &str, read: &dyn Fn(&str) -> Option<String>) -> String {
+    let lines: Vec<&str> = patch.split_inclusive('\n').collect();
     let mut out = String::with_capacity(patch.len());
     let mut target: Option<String> = None;
-    for line in patch.split_inclusive('\n') {
+    // the authors of the entries this patch adds to the current file
+    let mut own: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
         if let Some(path) = line.strip_prefix("+++ b/") {
             target = read(path.trim_end());
+            own.clear();
             out.push_str(line);
             continue;
         }
@@ -712,10 +748,13 @@ pub fn align_changelog_context(patch: &str, read: &dyn Fn(&str) -> Option<String
         // which a rebase re-dates (an older one fails check_spec's date order)
         if let (Some(text), Some(added)) = (target.as_deref(), line.strip_prefix('+')) {
             let content = added.trim_end_matches('\n');
-            if let (Some((date, rest)), Some(newest)) = (changelog_header(content), newest_date(text)) {
-                if date_key(newest).is_some_and(|n| date_key(date).is_some_and(|d| d < n)) {
-                    out.push_str(&format!("+* {newest} {rest}\n"));
-                    continue;
+            if let Some((date, rest)) = changelog_header(content) {
+                own.push(entry_author(rest).to_string());
+                if let Some(newest) = newest_date(text) {
+                    if date_key(newest).is_some_and(|n| date_key(date).is_some_and(|d| d < n)) {
+                        out.push_str(&format!("+* {newest} {rest}\n"));
+                        continue;
+                    }
                 }
             }
             out.push_str(line);
@@ -734,16 +773,73 @@ pub fn align_changelog_context(patch: &str, read: &dyn Fn(&str) -> Option<String
             .lines()
             .filter(|l| changelog_header(l).is_some_and(|(d, r)| r == rest && d != date))
             .collect();
-        match found.as_slice() {
+        // the header as the target carries it, when it carries it once
+        let header: Option<&str> = match found.as_slice() {
             [one] if !text.lines().any(|l| l == content) => {
                 out.push(prefix);
                 out.push_str(one);
                 out.push('\n');
+                Some(one)
             }
-            _ => out.push_str(line),
+            _ => {
+                out.push_str(line);
+                text.lines().any(|l| l == content).then_some(content)
+            }
+        };
+        if prefix != ' ' || !own.iter().any(|a| a == entry_author(rest)) {
+            continue;
+        }
+        let Some(want) = header.and_then(|h| entry_lines(text, h)) else { continue };
+        // the context lines under the header, up to the next header or the hunk's end
+        let run = lines[i..]
+            .iter()
+            .take_while(|l| l.strip_prefix(' ').is_some_and(|c| changelog_header(c.trim_end_matches('\n')).is_none()))
+            .count();
+        let have: Vec<&str> = lines[i..i + run].iter().map(|l| l[1..].trim_end_matches('\n')).collect();
+        if run == want.len() && have.iter().zip(&want).all(|(h, w)| amended_line(h, w)) {
+            for w in &want {
+                out.push(' ');
+                out.push_str(w);
+                out.push('\n');
+            }
+            i += run;
         }
     }
     out
+}
+
+/// The context lines in which `a` and `b`, two patches of the same shape,
+/// differ, header dates aside: `<embedded> -> <regenerated>`.
+fn context_differences(a: &str, b: &str) -> Vec<String> {
+    let al: Vec<&str> = a.lines().collect();
+    let bl: Vec<&str> = b.lines().collect();
+    if al.len() != bl.len() {
+        return vec![format!("{} lines -> {} lines", al.len(), bl.len())];
+    }
+    let undated = |l: &str| match changelog_header(l.get(1..).unwrap_or("")) {
+        Some((_, rest)) => format!("{}* {rest}", l.get(..1).unwrap_or("")),
+        None => l.to_string(),
+    };
+    al.iter().zip(&bl).filter(|(x, y)| x.starts_with(' ') && undated(x) != undated(y)).map(|(x, y)| format!("'{}' -> '{}'", &x[1..], y.get(1..).unwrap_or(""))).collect()
+}
+
+/// Per file of `patch`, the lines of its old side (context and removed lines,
+/// hunk by hunk): what the files it was made from read where it touches them.
+fn old_side(patch: &str) -> std::collections::BTreeMap<String, String> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut cur: Option<String> = None;
+    let mut lines = patch.lines().peekable();
+    while let Some(l) = lines.next() {
+        if l.starts_with("--- ") && lines.peek().is_some_and(|n| n.starts_with("+++ b/")) {
+            cur = lines.next().and_then(|n| n.strip_prefix("+++ b/")).map(str::to_string);
+            continue;
+        }
+        let (Some(f), Some(c)) = (cur.as_ref(), l.strip_prefix(' ').or_else(|| l.strip_prefix('-'))) else { continue };
+        let text: &mut String = files.entry(f.clone()).or_default();
+        text.push_str(c);
+        text.push('\n');
+    }
+    files
 }
 
 pub struct Request<'a> {
@@ -914,6 +1010,38 @@ pub fn regenerate(r: &Request, log: &mut dyn FnMut(&str)) -> Result<String, Stri
     result
 }
 
+/// `canister-equivalent --check`: does the compiled-in patch equal the
+/// regeneration `patch`, header dates aside? Ok when it does. Otherwise STALE,
+/// with the differing context lines named when a build would still align them
+/// (an amended stack entry): a stale compiled-in copy is never reported up to date.
+fn check_embedded(patch: &str, embedded: &str) -> Result<(), String> {
+    // context and numbers, not the date nor the dates of context headers
+    let same = |a: &str| {
+        a.lines()
+            .filter(|l| !l.starts_with("+* "))
+            .map(|l| match (l.chars().next(), changelog_header(l.get(1..).unwrap_or(""))) {
+                (Some(p @ (' ' | '-')), Some((_, rest))) => format!("{p}* {rest}"),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if same(patch) == same(embedded) {
+        return Ok(());
+    }
+    let tree = old_side(patch);
+    let aligned = align_changelog_context(embedded, &|f: &str| tree.get(f).cloned());
+    if same(patch) == same(&aligned) {
+        let differ = context_differences(embedded, patch);
+        return Err(format!(
+            "STALE: the embedded patch differs from a regeneration only in {} amended stack changelog line(s), which a build aligns; regenerate it so the compiled-in copy matches:\n  {}",
+            differ.len(),
+            differ.join("\n  ")
+        ));
+    }
+    Err("STALE: the embedded patch does not match a regeneration".into())
+}
+
 pub fn cli(cfg: &crate::config::Config, args: &[String]) -> Result<(), String> {
     let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
     let check = args.iter().any(|a| a == "--check");
@@ -943,23 +1071,9 @@ pub fn cli(cfg: &crate::config::Config, args: &[String]) -> Result<(), String> {
     let req = Request { repo: &repo, base: &base, variant: &variant, common: &common, date: &date, author: &author };
     let patch = regenerate(&req, &mut |l| println!("{l}"))?;
     if check {
-        // the embedded copy of this binary; context and numbers, not the date
-        // nor the dates of context headers, which the build aligns (align_changelog_context)
-        let same = |a: &str| {
-            a.lines()
-                .filter(|l| !l.starts_with("+* "))
-                .map(|l| match (l.chars().next(), changelog_header(l.get(1..).unwrap_or(""))) {
-                    (Some(p @ (' ' | '-')), Some((_, rest))) => format!("{p}* {rest}"),
-                    _ => l.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        if same(&patch) == same(crate::buildmode::Embedded::CanisterEquivalent.patch()) {
-            println!("  up to date");
-            return Ok(());
-        }
-        return Err("STALE: the embedded patch does not match a regeneration".into());
+        check_embedded(&patch, crate::buildmode::Embedded::CanisterEquivalent.patch())?;
+        println!("  up to date");
+        return Ok(());
     }
     let out = flag("--out").ok_or("--out <file> (the source tree's src/embedded/canister-equivalent.patch), or --check")?;
     fs::write(&out, &patch).map_err(|e| format!("{out}: {e}"))?;
@@ -1149,6 +1263,87 @@ mod tests {
         let aligned = align_changelog_context(EMB, &|f: &str| fs::read_to_string(d.join(f)).ok());
         assert!(apply(&aligned), "{aligned}");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The stack's shared entry as a PR stacked on the kernel stack leaves it:
+    /// its one line amended, re-dated, the same Release.
+    fn amended() -> String {
+        CLOG_OLD
+            .replace("* Fri Oct 23 2026 A B <a@b> 6.12.113-6", "* Thu Dec 31 2026 A B <a@b> 6.12.113-6")
+            .replace("- Share the config\n", "- Share the config; fix nested loops\n")
+    }
+
+    #[test]
+    fn the_line_of_the_stacks_shared_entry_follows_a_stacked_amend() {
+        let target = amended();
+        let out = align_changelog_context(EMB, &|_: &str| Some(target.clone()));
+        assert!(out.contains("\n * Thu Dec 31 2026 A B <a@b> 6.12.113-6\n - Share the config; fix nested loops\n * Fri Oct 23 2026 C D <c@d> 6.12.113-5\n"), "{out}");
+        assert_eq!(out.lines().count(), EMB.lines().count());
+        // negative controls: a moved Release, an entry that grew a line, and
+        // an entry this patch's author did not write keep the compiled-in context
+        let bumped = target.replace("6.12.113-6", "6.12.113-8");
+        assert!(align_changelog_context(EMB, &|_: &str| Some(bumped.clone())).contains("\n - Share the config\n"));
+        let grown = target.replace("- Share the config; fix nested loops\n", "- Share the config\n- Fix nested loops\n");
+        assert!(align_changelog_context(EMB, &|_: &str| Some(grown.clone())).contains("\n - Share the config\n * Fri Oct 23 2026 C D"));
+        let foreign = EMB.replace("+* Wed Oct 28 2026 A B <a@b> 6.12.113-7", "+* Wed Oct 28 2026 E F <e@f> 6.12.113-7");
+        assert!(align_changelog_context(&foreign, &|_: &str| Some(target.clone())).contains("\n - Share the config\n"));
+    }
+
+    #[test]
+    fn the_aligned_patch_applies_after_a_stacked_amend() {
+        let d = crate::safepath::test_base().join(format!("shk-caneq-amend-{}-{}", std::process::id(), crate::job::stamp()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("SPECS/92/linux")).unwrap();
+        fs::write(d.join("SPECS/92/linux/linux-6.12-changelog.inc"), amended()).unwrap();
+        let apply = |patch: &str| {
+            fs::write(d.join("p.patch"), patch).unwrap();
+            Command::new("git").arg("apply").arg("--check").arg(d.join("p.patch")).current_dir(&d).status().unwrap().success()
+        };
+        let _ = Command::new("git").args(["init", "-q"]).current_dir(&d).status();
+        assert!(!apply(EMB), "the compiled-in context must not apply to the amended entry");
+        let aligned = align_changelog_context(EMB, &|f: &str| fs::read_to_string(d.join(f)).ok());
+        assert!(apply(&aligned), "{aligned}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rewrite_of_the_shared_line_is_not_aligned() {
+        // same author, same Release, same line count, but not `old; <addition>`
+        for line in ["- Something else entirely\n", "- Share the config differently\n", "- Share the config; \n", "- Share\n"] {
+            let target = amended().replace("- Share the config; fix nested loops\n", line);
+            let out = align_changelog_context(EMB, &|_: &str| Some(target.clone()));
+            assert!(out.contains("\n - Share the config\n * Fri Oct 23 2026 C D"), "{line:?} must keep the compiled-in line: {out}");
+        }
+        assert!(amended_line("- a", "- a") && amended_line("- a", "- a; b"));
+        assert!(!amended_line("- a", "- ab") && !amended_line("- a", "- a; ") && !amended_line("- a", "- b; a"));
+    }
+
+    #[test]
+    fn check_reports_a_differing_context_line_as_stale() {
+        let regen = EMB.replace(" * Fri Oct 23 2026 A B <a@b> 6.12.113-6\n - Share the config\n", " * Thu Dec 31 2026 A B <a@b> 6.12.113-6\n - Share the config; fix nested loops\n");
+        assert!(check_embedded(EMB, EMB).is_ok());
+        // only the header date differs: up to date
+        let redated = EMB.replace(" * Fri Oct 23 2026 A B <a@b> 6.12.113-6", " * Thu Dec 31 2026 A B <a@b> 6.12.113-6");
+        assert!(check_embedded(&redated, EMB).is_ok());
+        // an amend a build would align: still STALE, naming the line
+        let e = check_embedded(&regen, EMB).unwrap_err();
+        assert!(e.starts_with("STALE") && e.contains("1 amended") && e.contains("'- Share the config' -> '- Share the config; fix nested loops'"), "{e}");
+        // a rewrite: plain STALE
+        let rewrite = EMB.replace(" - Share the config\n", " - Something else entirely\n");
+        assert_eq!(check_embedded(&rewrite, EMB).unwrap_err(), "STALE: the embedded patch does not match a regeneration");
+    }
+
+    #[test]
+    fn the_old_side_of_a_patch_is_what_it_was_made_from() {
+        let old = old_side(EMB);
+        assert_eq!(old.len(), 1);
+        assert_eq!(old["SPECS/92/linux/linux-6.12-changelog.inc"], "%changelog\n* Fri Oct 23 2026 A B <a@b> 6.12.113-6\n- Share the config\n* Fri Oct 23 2026 C D <c@d> 6.12.113-5\n");
+        // a regeneration on the amended tree: the compiled-in patch aligned to it is the regeneration
+        let regen = EMB.replace(" * Fri Oct 23 2026 A B <a@b> 6.12.113-6\n - Share the config\n", " * Thu Dec 31 2026 A B <a@b> 6.12.113-6\n - Share the config; fix nested loops\n");
+        let tree = old_side(&regen);
+        let aligned = align_changelog_context(EMB, &|f: &str| tree.get(f).cloned());
+        assert_eq!(aligned.replace("+* Thu Dec 31 2026", "+* Wed Oct 28 2026"), regen);
+        assert_ne!(EMB, regen, "negative control: the compiled-in patch itself differs");
     }
 
     const PRE: &str = "%if 0%{?photon_subrelease} == 91\nRelease:        4%{?dist}\n%else\nRelease:        6%{?dist}\n%endif\n\
