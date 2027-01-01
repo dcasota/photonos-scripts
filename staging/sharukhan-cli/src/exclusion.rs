@@ -177,15 +177,23 @@ pub fn in_force<'a>(decisions: &'a [Decision], key: &str) -> Option<&'a Decision
     decisions.iter().find(|d| d.excl.key == key && d.excludes())
 }
 
-/// The kernel NEVR the ISO of row `p` builds to: a kernel profile's own, or
-/// the release tree's of the row's subrelease with the row's variant patch
-/// (and, for an equivalent row, the embedded canister patch) applied.
-pub fn row_kernel_nevr(cfg: &Config, p: &Permutation) -> Result<String, String> {
+/// The configuration the exclusion decisions of row `p` read its tree from:
+/// the row's subrelease root, with a generic equivalent row's canister
+/// flavour. `run`'s entry refresh fetches this tree too (runner::origin_refs_of).
+pub fn decision_cfg(cfg: &Config, p: &Permutation) -> Config {
     let mut c = cfg.for_subrelease(p.subrelease);
     // a generic equivalent row's kernel is the generic canister kernel (r13: 7.3.9)
     if let Some(f) = p.canister_flavour() {
         c.canister_flavour = f.to_string();
     }
+    c
+}
+
+/// The kernel NEVR the ISO of row `p` builds to: a kernel profile's own, or
+/// the release tree's of the row's subrelease with the row's variant patch
+/// (and, for an equivalent row, the embedded canister patch) applied.
+pub fn row_kernel_nevr(cfg: &Config, p: &Permutation) -> Result<String, String> {
+    let c = decision_cfg(cfg, p);
     if let Some(k) = &c.kernel {
         return Ok(k.nevr.clone());
     }
@@ -220,6 +228,118 @@ pub fn load_for_run(cfg: &Config, all: &[Permutation], selected: &[Permutation],
     let keys: Vec<String> = selected.iter().map(Permutation::iso_key).collect();
     let r = resolve(&vs.excluded_groups, all, &today, &|k| keys.iter().any(|x| x == k), &mut |p| row_kernel_nevr(cfg, p));
     for_run(r, &cfg.variants_file.label(), say)
+}
+
+/// The decision trees (and their release branch) of the exclusions with an
+/// `until` whose group is among `selected`: the trees that must be current
+/// before `until` is decided.
+pub fn until_trees(cfg: &Config, all: &[Permutation], selected: &[Permutation]) -> Result<Vec<(std::path::PathBuf, String)>, String> {
+    let vs = crate::variants::load_file(&cfg.variants_file)?;
+    let keys: Vec<String> = selected.iter().map(Permutation::iso_key).collect();
+    let mut out = Vec::new();
+    for e in vs.excluded_groups.iter().filter(|e| e.until.is_some() && keys.contains(&e.key)) {
+        if let Some(p) = all.iter().find(|p| p.iso_key() == e.key) {
+            let c = decision_cfg(cfg, p);
+            let r = (c.photon_tree, c.release);
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The decision trees of the `until`s phase 1 deferred (left undecided in
+/// `decisions`, the result of [`precheck_for_run`]): their remote head was
+/// known to differ from the local ref.
+pub fn deferred_trees(cfg: &Config, all: &[Permutation], decisions: &[Decision]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for d in decisions.iter().filter(|d| matches!(d.state, State::Undecided(_))) {
+        if let Some(p) = all.iter().find(|p| p.iso_key() == d.excl.key) {
+            let t = decision_cfg(cfg, p).photon_tree;
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// The decision tree and release of row `p`, and its local `origin/<release>`
+/// (None: absent), when a fetch could change its undecidable `until`: the
+/// tree is a git tree. Whatever the read's error (the read-tree of a missing
+/// ref, a kernel directory the stale base lacks, a patch made for a newer
+/// base), a refresh of that tree may repair it. No tree: no fetch helps.
+fn fetchable(cfg: &Config, p: &Permutation) -> Option<(std::path::PathBuf, String, Option<String>)> {
+    let c = decision_cfg(cfg, p);
+    if !c.photon_tree.join(".git").exists() {
+        return None;
+    }
+    Some((c.photon_tree.clone(), c.release.clone(), crate::build::origin_sha(&c.photon_tree, &c.release)))
+}
+
+/// `run`'s first, local pass over the exclusions: the same as
+/// [`load_for_run`], on the trees as they are (nothing fetched). Any problem
+/// stops the run, except an undecidable `until` that a fetch can change
+/// ([`fetchable`]: any failed read on an existing git tree whose
+/// `origin/<release>` is absent or differs from its remote's known head):
+/// it is named, kept as undecided (in force) and left to the
+/// authoritative [`load_for_run`] after the refresh. It says only the
+/// deferrals; the verdicts are the authoritative pass's to print.
+pub fn precheck_for_run(cfg: &Config, all: &[Permutation], selected: &[Permutation], say: &mut dyn FnMut(&str)) -> Result<Vec<Decision>, String> {
+    let vs = crate::variants::load_file(&cfg.variants_file)?;
+    let today: String = crate::job::now().chars().take(10).collect();
+    let keys: Vec<String> = selected.iter().map(Permutation::iso_key).collect();
+    let r = resolve(&vs.excluded_groups, all, &today, &|k| keys.iter().any(|x| x == k), &mut |p| row_kernel_nevr(cfg, p));
+    // the candidates: any failed read on an existing git tree
+    let cands: Vec<Option<(std::path::PathBuf, String, Option<String>)>> = r
+        .decisions
+        .iter()
+        .map(|d| match &d.state {
+            State::Undecided(_) => all.iter().find(|p| p.iso_key() == d.excl.key).and_then(|p| fetchable(cfg, p)),
+            _ => None,
+        })
+        .collect();
+    // ...deferred only if that ref is known to move: its remote's head is
+    // known and differs from it (an absent local ref differs). A current ref,
+    // or a remote that did not answer, fails now.
+    let refs: Vec<(std::path::PathBuf, String)> = cands.iter().flatten().map(|(t, b, _)| (t.clone(), b.clone())).collect();
+    let mut heads = crate::build::remote_heads(&refs).into_iter();
+    let mut undecided = Vec::new();
+    let mut decided = Vec::new();
+    for (mut d, c) in r.decisions.into_iter().zip(cands) {
+        match c {
+            Some((tree, branch, local)) => match heads.next().flatten() {
+                Some(head) if local.as_deref() != Some(head.as_str()) => undecided.push(d),
+                head => {
+                    if let State::Undecided(why) = &d.state {
+                        let more = match head {
+                            Some(_) if why.starts_with("git apply --cached ") => format!("origin/{branch} is current; the patch itself does not apply"),
+                            Some(_) => format!("origin/{branch} is current; a fetch cannot change this"),
+                            None => format!("the remote of {} did not answer, so a refresh cannot help now", tree.display()),
+                        };
+                        d.state = State::Undecided(format!("{why}; {more}"));
+                    }
+                    decided.push(d);
+                }
+            },
+            None => decided.push(d),
+        }
+    }
+    // problems stop the run; the verdicts (in force, ended, not selected)
+    // are phase 2's to print, from the refreshed trees - not said here
+    let mut out = for_run(Resolved { decisions: decided, problems: r.problems }, &cfg.variants_file.label(), &mut |_| {})?;
+    for d in &undecided {
+        if let State::Undecided(why) = &d.state {
+            say(&format!(
+                "  deferred {:<23} until={} cannot be decided from the local trees ({why}); decided again once they are refreshed",
+                d.excl.key,
+                until_text(&d.excl)
+            ));
+        }
+    }
+    out.extend(undecided);
+    Ok(out)
 }
 
 /// The exclusions for `report`, with its warnings. A variants file that

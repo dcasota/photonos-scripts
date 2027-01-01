@@ -103,6 +103,38 @@ pub fn start(
     Ok(conn.last_insert_rowid())
 }
 
+/// Claim the driver's slot: in one IMMEDIATE transaction, refuse when a job
+/// `live` accepts is still running, else record this one. Two drivers that
+/// both passed an earlier check cannot both claim.
+pub fn claim(
+    conn: &Connection,
+    kind: &str,
+    label: &str,
+    pid: i32,
+    log_path: &str,
+    live: &dyn Fn(&Job) -> bool,
+) -> Result<i64, String> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("claiming the job: {e}"))?;
+    let r = (|| {
+        if let Some(j) = list(conn, true)?.into_iter().find(|j| live(j)) {
+            return Err(format!(
+                "job {} ({} {}) is still running as pid {}; refusing to start a second one. \
+                 Watch it with `sharukhan watch --job {}` or end it with `sharukhan stop --job {}`",
+                j.id,
+                j.kind,
+                j.label,
+                j.pid.unwrap_or(0),
+                j.id,
+                j.id
+            ));
+        }
+        start(conn, kind, label, pid, log_path)
+    })();
+    let end = if r.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    conn.execute_batch(end).map_err(|e| format!("claiming the job: {e}"))?;
+    r
+}
+
 pub fn finish(conn: &Connection, id: i64, state: &str) -> Result<(), String> {
     conn.execute(
         "UPDATE job SET state = ?1, finished_at = ?2 WHERE id = ?3",
