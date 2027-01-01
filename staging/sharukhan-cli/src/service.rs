@@ -812,6 +812,9 @@ mod tests {
             "SHARUKHAN_LIVE_SPECS",
             // set by a job for the processes it starts, never by a person
             "SHARUKHAN_JOB",
+            // the operator's own ssh for git, only asked whether it is set
+            "GIT_SSH_COMMAND",
+            "GIT_SSH",
             // kernel config symbols read with Config::get, not the environment
             "HYPERV",
             "HYPERV_STORAGE",

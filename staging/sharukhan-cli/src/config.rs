@@ -308,6 +308,12 @@ impl Config {
         c
     }
 
+    /// The guest password of a test configuration (None: unset).
+    #[cfg(test)]
+    pub fn set_guest_password(&mut self, v: Option<&str>) {
+        self.guest_password = v.map(|v| Ok(v.to_string()));
+    }
+
     /// Every setting at its default, the environment ignored: for tests.
     #[cfg(test)]
     pub fn defaults() -> Self {

@@ -233,16 +233,8 @@ pub fn plan_explained(
     force: bool,
     allow_build: bool,
 ) -> Result<(Plan, Option<String>), String> {
-    let pinned = subrelease_cfg(cfg, req)?;
-    let cfg = &pinned;
-    if let Some(s) = &req.systemd {
-        let (sc, _, _) = crate::sdver::context(cfg, s, req.kernel.as_deref())?;
-        return plan_why(&sc, req, force, allow_build, None);
-    }
-    match kernel_context(cfg, req)? {
-        Some((kc, kb)) => plan_why(&kc, req, force, allow_build, Some(&kb)),
-        None => plan_why(cfg, req, force, allow_build, None),
-    }
+    let (c, kb, _) = build_context(cfg, req)?;
+    plan_why(&c, req, force, allow_build, kb.as_ref())
 }
 
 /// What a build of `req` would do in `cfg`, plus why a cached ISO that is
@@ -448,6 +440,402 @@ pub fn ensure_build_trees(cfg: &Config, log: &mut dyn FnMut(&str)) -> Result<(),
     Ok(())
 }
 
+/// How long `run`'s entry refresh may take, all trees together, before the
+/// fetches still running are stopped.
+pub const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// The grace `timeout -k` gives a stopped git between SIGTERM and SIGKILL.
+const KILL_GRACE_SECS: &str = "5";
+
+const SSH_BATCH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=10";
+
+/// How the deadline-bounded git of a tree (the entry fetch, ls-remote; never
+/// the build's own fetch, which is master's) runs ssh. It runs in a process
+/// group of its own (`timeout`), where an ssh that reads the terminal stops
+/// on SIGTTIN and hangs silently until the deadline: every ssh there runs in
+/// batch mode, the operator's own included.
+#[derive(Debug, PartialEq)]
+enum SshMode {
+    /// The remote is not reached over ssh (https, http, file, a local
+    /// path): no ssh setting is touched or refused.
+    NotSsh,
+    /// None set: sharukhan's batch-mode ssh.
+    Default,
+    /// `GIT_SSH_COMMAND`: theirs, in batch mode ([`with_batch_mode`]).
+    EnvCommand(String),
+    /// The tree's `core.sshCommand`: theirs in batch mode, for this
+    /// invocation only (`git -c`); their configuration is untouched.
+    CoreCommand(String),
+    /// Only `GIT_SSH` (a program): it cannot be made batch-safe.
+    Program,
+}
+
+const BATCH_OPT: &str = "-o BatchMode=yes";
+
+/// The operator's ssh command `cmd` in batch mode: `-o BatchMode=yes` right
+/// after its program word, before their own options (ssh takes the first
+/// value of an option, so it wins over a later `BatchMode=no`). Only for
+/// OpenSSH - a first word named `ssh` or `ssh.exe`; anything else (plink, a
+/// wrapper) cannot be made batch-safe: Err, the warning for `tree`.
+fn with_batch_mode(cmd: &str, tree: &Path) -> Result<String, String> {
+    let cmd = cmd.trim();
+    let end = cmd.find(char::is_whitespace).unwrap_or(cmd.len());
+    let prog = &cmd[..end];
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    if base == "ssh" || base == "ssh.exe" {
+        Ok(format!("{prog} {BATCH_OPT}{}", &cmd[end..]))
+    } else {
+        Err(format!("{cmd} is not OpenSSH; refresh {} yourself", tree.display()))
+    }
+}
+
+/// The [`SshMode`] for these settings (an empty one counts as unset).
+fn ssh_mode_of(env_cmd: Option<String>, env_ssh: Option<String>, core_cmd: Option<String>) -> SshMode {
+    let set = |v: Option<String>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(c) = set(env_cmd) {
+        SshMode::EnvCommand(c)
+    } else if let Some(c) = set(core_cmd) {
+        SshMode::CoreCommand(c)
+    } else if set(env_ssh).is_some() {
+        SshMode::Program
+    } else {
+        SshMode::Default
+    }
+}
+
+/// Whether git reaches remote `url` over ssh: `ssh://`, `git+ssh://`,
+/// `ssh+git://`, or scp-like `[user@]host:path` (no `://`, a `:` before any
+/// `/`, and not a one-letter drive such as `C:`).
+fn is_ssh_url(url: &str) -> bool {
+    let url = url.trim();
+    if ["ssh://", "git+ssh://", "ssh+git://"].iter().any(|p| url.starts_with(p)) {
+        return true;
+    }
+    if url.contains("://") {
+        return false;
+    }
+    match url.find(':') {
+        Some(i) => i > 1 && !url[..i].contains('/'),
+        None => false,
+    }
+}
+
+/// The [`SshMode`] of git in `tree`: from its origin URL (local, no network),
+/// and for an ssh remote from the environment and its config.
+fn ssh_mode(tree: &Path) -> SshMode {
+    let url = git(tree, &["remote", "get-url", "origin"]).unwrap_or_default();
+    if !is_ssh_url(&url) {
+        return SshMode::NotSsh;
+    }
+    let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    ssh_mode_of(env("GIT_SSH_COMMAND"), env("GIT_SSH"), git(tree, &["config", "--get", "core.sshCommand"]).ok())
+}
+
+/// The first executable `timeout` in the directories of `path` (a `PATH`).
+fn timeout_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path)
+        .map(|d| d.join("timeout"))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// coreutils `timeout` from `PATH`, looked up once; when it is missing a
+/// warning, once, and deadline-bounded commands run without their deadline.
+fn timeout_bin() -> Option<&'static Path> {
+    static BIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let b = std::env::var_os("PATH").and_then(|p| timeout_in(&p));
+        if b.is_none() {
+            eprintln!("[warn] coreutils `timeout` is not on PATH: git fetch and ls-remote run without their deadline");
+        }
+        b
+    })
+    .as_deref()
+}
+
+/// `prog` stopped after `limit` by `timeout -k 5`; plain `prog` when
+/// `timeout` is missing.
+///
+/// Without `--foreground`, `timeout` puts itself and `prog` in a process
+/// group of their own and signals that whole group at the deadline (SIGTERM,
+/// then SIGKILL 5 s later): helpers git started (ssh, upload-pack) end with
+/// it. The accepted trade-off: a Ctrl-C at the terminal reaches sharukhan's
+/// group, not that one, so sharukhan ends and the fetch or ls-remote runs on
+/// until its deadline at the latest - its lifetime stays bounded. No signal
+/// is forwarded.
+fn bounded(prog: &str, limit: std::time::Duration) -> Command {
+    match timeout_bin() {
+        Some(t) => {
+            let mut c = Command::new(t);
+            c.args(["-k", KILL_GRACE_SECS, &limit.as_secs().max(1).to_string(), prog]);
+            c
+        }
+        None => Command::new(prog),
+    }
+}
+
+/// `git` in `tree` that never waits on a person, stopped after `limit`.
+/// `low_speed` also aborts a stalled https transfer: for the read-only
+/// ls-remote only. Err (the warning) when only `GIT_SSH` is set: that tree
+/// is not asked, its local refs stand.
+fn git_unattended(tree: &Path, args: &[&str], low_speed: bool, limit: std::time::Duration) -> Result<Command, String> {
+    git_unattended_with(ssh_mode(tree), tree, args, low_speed, limit)
+}
+
+fn git_unattended_with(ssh: SshMode, tree: &Path, args: &[&str], low_speed: bool, limit: std::time::Duration) -> Result<Command, String> {
+    let mut c = bounded("git", limit);
+    if low_speed {
+        c.args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=10"]);
+    }
+    match ssh {
+        SshMode::NotSsh => {}
+        SshMode::Default => {
+            c.env("GIT_SSH_COMMAND", SSH_BATCH);
+        }
+        SshMode::EnvCommand(v) => {
+            c.env("GIT_SSH_COMMAND", with_batch_mode(&v, tree)?);
+        }
+        SshMode::CoreCommand(v) => {
+            c.arg("-c").arg(format!("core.sshCommand={}", with_batch_mode(&v, tree)?));
+        }
+        SshMode::Program => {
+            return Err(format!("GIT_SSH is set; refresh {} yourself or unset it", tree.display()));
+        }
+    }
+    c.arg("-C").arg(tree).args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null());
+    Ok(c)
+}
+
+/// Run `cmds` (each made by [`bounded`] with `limit`) at once and wait for
+/// all: each its stdout, or why not (its stderr, that `timeout` stopped it,
+/// or the Err it came as: not run). Output goes to private files, read after the exit: no pipe fills up,
+/// and a background process left holding the output cannot keep us waiting.
+fn run_all_within(cmds: Vec<Result<Command, String>>, limit: std::time::Duration) -> Vec<Result<String, String>> {
+    let dir = match crate::safepath::private_tmp("shk-git") {
+        Ok(d) => d,
+        Err(e) => return cmds.iter().map(|_| Err(format!("a scratch directory for git's output: {e}"))).collect(),
+    };
+    let timed = timeout_bin().is_some();
+    let files = |i: usize| (dir.join(format!("{i}.out")), dir.join(format!("{i}.err")));
+    let mut children: Vec<Result<std::process::Child, String>> = Vec::with_capacity(cmds.len());
+    for (i, c) in cmds.into_iter().enumerate() {
+        let (o, e) = files(i);
+        children.push((|| {
+            let mut c = c?;
+            let so = fs::File::create(&o).map_err(|x| format!("{}: {x}", o.display()))?;
+            let se = fs::File::create(&e).map_err(|x| format!("{}: {x}", e.display()))?;
+            c.stdout(so).stderr(se).spawn().map_err(|x| format!("running git: {x}"))
+        })());
+    }
+    let out = children
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let st = ch?.wait().map_err(|e| format!("waiting for git: {e}"))?;
+            let (o, e) = files(i);
+            if timed && matches!(st.code(), Some(124 | 137)) {
+                return Err(format!("stopped after {}s without an answer", limit.as_secs().max(1)));
+            }
+            if st.success() {
+                Ok(fs::read_to_string(&o).unwrap_or_default())
+            } else {
+                Err(format!("git failed ({st}): {}", fs::read_to_string(&e).unwrap_or_default().trim()))
+            }
+        })
+        .collect();
+    let _ = fs::remove_dir_all(&dir);
+    out
+}
+
+/// Lock files a stopped fetch can leave in `tree`: under
+/// `.git/refs/remotes/origin/`, and `.git/packed-refs.lock`.
+fn stale_git_locks(tree: &Path) -> Vec<PathBuf> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "lock") {
+                out.push(p);
+            }
+        }
+    }
+    let git = tree.join(".git");
+    let mut out = Vec::new();
+    walk(&git.join("refs/remotes/origin"), &mut out);
+    if git.join("packed-refs.lock").exists() {
+        out.push(git.join("packed-refs.lock"));
+    }
+    out.sort();
+    out
+}
+
+/// `git fetch -q origin` in each of `trees` for `run`'s entry refresh: in
+/// parallel, unattended, stopped after `limit` in all. Each its result, and
+/// the warnings on lock files a stopped fetch left.
+fn fetch_origin_entry(trees: &[PathBuf], limit: std::time::Duration) -> (Vec<Result<(), String>>, Vec<String>) {
+    let cmds = trees.iter().map(|t| git_unattended(t, &["fetch", "-q", "origin"], false, limit)).collect();
+    let res: Vec<Result<(), String>> = run_all_within(cmds, limit).into_iter().map(|r| r.map(|_| ())).collect();
+    let mut warn = Vec::new();
+    for (t, r) in trees.iter().zip(&res) {
+        if r.is_err() {
+            let locks = stale_git_locks(t);
+            if !locks.is_empty() {
+                let names: Vec<String> = locks.iter().map(|l| l.display().to_string()).collect();
+                warn.push(format!(
+                    "[warn] git lock present in {}: {} (a running git may hold it; if none does, the next fetch there fails until it is removed)",
+                    t.display(),
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    (res, warn)
+}
+
+/// The `(tree, branch)` pairs whose `origin/<branch>` a build of `cfg` reads:
+/// the release tree's release, the common tree's common.
+pub fn origin_refs(cfg: &Config) -> Vec<(PathBuf, String)> {
+    vec![
+        (cfg.photon_tree.clone(), cfg.release.clone()),
+        (cfg.build_root.join(&cfg.build_common), cfg.build_common.clone()),
+    ]
+}
+
+/// `git fetch -q origin` in each distinct tree of `refs` that exists, once
+/// each. A failed fetch is logged with the tree and the error and returned
+/// (tree, why - with the lock warning when a lock is present): the caller
+/// decides whether it may go on with that tree's local refs.
+pub fn refresh_trees(refs: &[(PathBuf, String)], log: &mut dyn FnMut(&str)) -> Vec<(PathBuf, String)> {
+    refresh_trees_within(refs, FETCH_TIMEOUT, log)
+}
+
+/// [`refresh_trees`], the fetches in parallel, each killed after `limit`.
+fn refresh_trees_within(refs: &[(PathBuf, String)], limit: std::time::Duration, log: &mut dyn FnMut(&str)) -> Vec<(PathBuf, String)> {
+    let mut trees: Vec<PathBuf> = Vec::new();
+    for (tree, _) in refs {
+        if !trees.contains(tree) && tree.join(".git").exists() {
+            trees.push(tree.clone());
+        }
+    }
+    let (res, locks) = fetch_origin_entry(&trees, limit);
+    let failed = trees
+        .iter()
+        .zip(&res)
+        .filter_map(|(t, r)| {
+            let e = r.as_ref().err()?;
+            let lock = locks.iter().find(|w| w.contains(&format!("git lock present in {}:", t.display())));
+            Some((t.clone(), match lock {
+                Some(w) => format!("{e}; {}", w.trim_start_matches("[warn] ")),
+                None => e.clone(),
+            }))
+        })
+        .collect();
+    log_refresh(&trees, res, locks, log);
+    failed
+}
+
+/// One warning per failed (or skipped) fetch of `trees`, then the lock warnings.
+fn log_refresh(trees: &[PathBuf], res: Vec<Result<(), String>>, locks: Vec<String>, log: &mut dyn FnMut(&str)) {
+    for (tree, r) in trees.iter().zip(res) {
+        if let Err(e) = r {
+            log(&format!("[warn] fetching origin in {}: {e}; continuing with the local refs", tree.display()));
+        }
+    }
+    for w in locks {
+        log(&w);
+    }
+}
+
+/// Read-only: one line for each `origin/<branch>` of `refs` that differs from
+/// its remote's branch (`git ls-remote`), for a dry run or doctor, which never
+/// fetch. The remotes are asked in parallel under one deadline; a remote that
+/// cannot be asked in time is skipped: nothing is known.
+pub fn stale_origin_notices(refs: &[(PathBuf, String)]) -> Vec<(PathBuf, String)> {
+    let asked: Vec<(PathBuf, String, String)> = refs
+        .iter()
+        .filter_map(|(t, b)| origin_sha(t, b).map(|l| (t.clone(), b.clone(), l)))
+        .collect();
+    let pairs: Vec<(PathBuf, String)> = asked.iter().map(|(t, b, _)| (t.clone(), b.clone())).collect();
+    let remote = remote_heads(&pairs);
+    let mut out = Vec::new();
+    for ((tree, branch, local), remote) in asked.iter().zip(remote) {
+        let Some(remote) = remote else { continue };
+        if *local != remote {
+            out.push((
+                tree.clone(),
+                format!(
+                    "origin/{branch} in {} is behind its remote ({} vs {}); a real run refreshes it first",
+                    tree.display(),
+                    &local[..local.len().min(10)],
+                    &remote[..remote.len().min(10)]
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// The `origin/<branch>` commits of a run's trees right after its entry
+/// refresh, or `None` for a tree that did not exist then. Report-only: at the
+/// end of the run [`EntrySnapshot::moved`] names the trees whose base moved
+/// while it ran; nothing is refused on it.
+#[derive(Clone, Debug, Default)]
+pub struct EntrySnapshot(Vec<(PathBuf, String, Option<String>)>);
+
+/// The local `origin/<branch>` of `tree`, if it is a git tree that has it.
+pub fn origin_sha(tree: &Path, branch: &str) -> Option<String> {
+    if !tree.join(".git").exists() {
+        return None;
+    }
+    git(tree, &["rev-parse", "-q", "--verify", &format!("refs/remotes/origin/{branch}")])
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+impl EntrySnapshot {
+    /// The current local `origin/<branch>` of each tree of `refs`, or absent.
+    pub fn take(refs: &[(PathBuf, String)]) -> Self {
+        EntrySnapshot(refs.iter().map(|(t, b)| (t.clone(), b.clone(), origin_sha(t, b))).collect())
+    }
+
+    /// Re-read locally (no fetch): `(tree, branch, entry, now)` for each tree
+    /// that existed at entry and has its `origin/<branch>` elsewhere now. A
+    /// tree absent at entry, or gone since, is not reported.
+    pub fn moved(&self) -> Vec<(PathBuf, String, String, String)> {
+        let mut out = Vec::new();
+        for (tree, branch, then) in &self.0 {
+            let (Some(then), Some(now)) = (then, origin_sha(tree, branch)) else { continue };
+            if *then != now {
+                out.push((tree.clone(), branch.clone(), then.clone(), now));
+            }
+        }
+        out
+    }
+}
+
+const LS_REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The remote's head of each `(tree, branch)` by `git ls-remote`, asked in
+/// parallel under one 20 s deadline; None where nothing is known.
+pub fn remote_heads(refs: &[(PathBuf, String)]) -> Vec<Option<String>> {
+    ls_remote_heads(refs, LS_REMOTE_TIMEOUT)
+}
+
+/// `git ls-remote origin refs/heads/<branch>` for each `(tree, branch)`, all
+/// at once and never longer than `limit` in all: None for any that fails or
+/// is still running at the deadline (killed). No prompt, ssh in batch mode
+/// with a connect timeout, https aborted when it stalls: a read-only notice
+/// must not hang doctor or a dry run on a remote that is down.
+fn ls_remote_heads(refs: &[(PathBuf, String)], limit: std::time::Duration) -> Vec<Option<String>> {
+    let cmds = refs.iter().map(|(t, b)| git_unattended(t, &["ls-remote", "origin", &format!("refs/heads/{b}")], true, limit)).collect();
+    run_all_within(cmds, limit)
+        .into_iter()
+        .map(|r| r.ok().and_then(|o| o.split_whitespace().next().map(str::to_string)))
+        .collect()
+}
+
 /// `git fetch origin` in the trees `build_inputs` reads. A failed fetch is
 /// logged, not fatal: offline, the sync stage builds against local state too,
 /// and the record then names what is local.
@@ -630,22 +1018,37 @@ pub fn resolve(
     allow_build: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<PathBuf, String> {
+    let (c, kb, notes) = build_context(cfg, req)?;
+    for n in &notes {
+        log(n);
+    }
+    resolve_in(&c, req, force, allow_build, kb.as_ref(), log)
+}
+
+/// The configuration `req` is planned and built under - its subrelease root
+/// (`subrelease_cfg`), then a systemd or kernel profile's own tree - with the
+/// kernel build and the lines saying which. The one resolution the build, the
+/// plan and a run's entry refresh and recorded bases all use.
+pub fn build_context(
+    cfg: &Config,
+    req: &IsoRequest,
+) -> Result<(Config, Option<crate::kbuild::KernelBuild>, Vec<String>), String> {
     let pinned = subrelease_cfg(cfg, req)?;
-    let cfg = &pinned;
+    let mut notes = Vec::new();
     if let Some(n) = req.subrelease {
-        log(&format!("subrelease {n}: build root {}", cfg.build_root.display()));
+        notes.push(format!("subrelease {n}: build root {}", pinned.build_root.display()));
     }
     if let Some(s) = &req.systemd {
-        let (sc, p, source) = crate::sdver::context(cfg, s, req.kernel.as_deref())?;
-        log(&format!("systemd profile {}: {source} (branch {})", p.systemd, p.branch));
-        return resolve_in(&sc, req, force, allow_build, None, log);
+        let (sc, p, source) = crate::sdver::context(&pinned, s, req.kernel.as_deref())?;
+        notes.push(format!("systemd profile {}: {source} (branch {})", p.systemd, p.branch));
+        return Ok((sc, None, notes));
     }
-    match kernel_context(cfg, req)? {
+    match kernel_context(&pinned, req)? {
         Some((kc, kb)) => {
-            log(&format!("kernel profile {}: {}", kb.name, kb.profile_source));
-            resolve_in(&kc, req, force, allow_build, Some(&kb), log)
+            notes.push(format!("kernel profile {}: {}", kb.name, kb.profile_source));
+            Ok((kc, Some(kb), notes))
         }
-        None => resolve_in(cfg, req, force, allow_build, None, log),
+        None => Ok((pinned, None, notes)),
     }
 }
 
@@ -1349,11 +1752,15 @@ pub fn patched_files(patch: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// `git -C <dir> <args>`, nothing else set: the command [`git`] runs.
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(args);
+    c
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+    let out = git_cmd(dir, args)
         .output()
         .map_err(|e| format!("running git {}: {e}", args.join(" ")))?;
     if !out.status.success() {
@@ -1902,7 +2309,7 @@ mod sd_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2462,6 +2869,407 @@ mod tests {
         fs::write(tmp.join("build-config.json"), build_config(90)).unwrap();
         assert_eq!(kernel_nevr(&cfg, &patch).unwrap(), "6.1.183-3.ph5");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// `tree`'s HEAD becomes `branch` of a new bare `remote`, its origin, and
+    /// origin/<branch> is fetched: a build root cloned from the gate repo.
+    fn give_origin(tree: &Path, remote: &Path, branch: &str) {
+        let o = Command::new("git").args(["init", "-q", "--bare"]).arg(remote).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        git_ok(tree, &["remote", "add", "origin", &remote.to_string_lossy()]);
+        git_ok(tree, &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")]);
+        git_ok(tree, &["fetch", "-q", "origin"]);
+    }
+
+    /// A build root whose origin/5.0 is at base A (Release 4) while its
+    /// remote's 5.0 has moved to base B (Release 6), and a variant patch made
+    /// for B (6 -> 7): sync run 59's subrelease roots after PREPARE moved the
+    /// gate repo's 5.0.
+    pub(crate) fn stale_origin_root(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let tmp = crate::safepath::test_base().join(format!("shk-nevr-{name}-{}", std::process::id()));
+        let remote = tmp.with_extension("remote.git");
+        let other = tmp.with_extension("other");
+        for d in [&tmp, &remote, &other] {
+            let _ = fs::remove_dir_all(d);
+        }
+        fs::create_dir_all(tmp.join("SPECS/linux")).unwrap();
+        let spec = |rel: u32| format!("Name:           linux\nVersion:        6.12.109\nRelease:        {rel}%{{?dist}}\n");
+        fs::write(tmp.join("SPECS/linux/linux.spec"), spec(4)).unwrap();
+        crate::specresolve::test_release_config(&tmp, 92);
+        git_ok(&tmp, &["init", "-q", "-b", "5.0"]);
+        git_ok(&tmp, &["add", "-A"]);
+        git_ok(&tmp, &["commit", "-q", "-m", "base A"]);
+        give_origin(&tmp, &remote, "5.0");
+        // the gate repo moves on without this root fetching
+        let o = Command::new("git").args(["clone", "-q", "-b", "5.0"]).arg(&remote).arg(&other).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        fs::write(other.join("SPECS/linux/linux.spec"), spec(6)).unwrap();
+        git_ok(&other, &["commit", "-q", "-am", "base B"]);
+        git_ok(&other, &["push", "-q", "origin", "5.0"]);
+        let lines = [
+            "--- a/SPECS/linux/linux.spec",
+            "+++ b/SPECS/linux/linux.spec",
+            "@@ -3 +3 @@",
+            "-Release:        6%{?dist}",
+            "+Release:        7%{?dist}",
+        ];
+        fs::write(patch_of(&tmp), lines.join("\n") + "\n").unwrap();
+        (tmp, remote, other)
+    }
+
+    pub(crate) fn rm_all(ds: &[&PathBuf]) {
+        for d in ds {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// The NEVR read is a pure read of the local ref: it never fetches, so a
+    /// verify after the build (or a dry run) answers for the base the ISO was
+    /// built from, not the remote's newer one.
+    #[test]
+    fn the_kernel_nevr_read_never_moves_a_ref() {
+        let (tmp, remote, other) = stale_origin_root("pure");
+        let before = git(&tmp, &["rev-parse", "origin/5.0"]).unwrap();
+        let cfg = Config::for_test(&tmp);
+        // the patch for B does not apply to the local (stale) A
+        assert!(kernel_nevr(&cfg, &patch_of(&tmp)).is_err());
+        assert_eq!(kernel_nevr(&cfg, &tmp.join("no-such.patch")).unwrap(), "6.12.109-4.ph5");
+        assert_eq!(before, git(&tmp, &["rev-parse", "origin/5.0"]).unwrap(), "the read moved origin/5.0");
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// After the refresh a real run does before its selection-time decisions,
+    /// a stale root yields the new base's NEVR.
+    #[test]
+    fn a_refreshed_stale_root_yields_the_new_bases_nevr() {
+        let (tmp, remote, other) = stale_origin_root("refresh");
+        let mut cfg = Config::for_test(&tmp);
+        cfg.build_root = tmp.join("no-build-root");
+        let mut said = Vec::new();
+        refresh_trees(&origin_refs(&cfg), &mut |m| said.push(m.to_string()));
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(git(&tmp, &["rev-parse", "origin/5.0"]).unwrap(), git(&remote, &["rev-parse", "5.0"]).unwrap());
+        assert_eq!(kernel_nevr(&cfg, &patch_of(&tmp)).unwrap(), "6.12.109-7.ph5");
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// A fetch that fails warns, naming the tree, and the decisions go on with
+    /// the local refs - what the build itself does offline.
+    #[test]
+    fn a_failed_refresh_warns_and_the_nevr_is_the_local_refs() {
+        let (tmp, remote, other) = stale_origin_root("nofetch");
+        let lines = [
+            "--- a/SPECS/linux/linux.spec",
+            "+++ b/SPECS/linux/linux.spec",
+            "@@ -3 +3 @@",
+            "-Release:        4%{?dist}",
+            "+Release:        5%{?dist}",
+        ];
+        fs::write(patch_of(&tmp), lines.join("\n") + "\n").unwrap();
+        git_ok(&tmp, &["remote", "set-url", "origin", &remote.with_extension("gone").to_string_lossy()]);
+        let mut cfg = Config::for_test(&tmp);
+        cfg.build_root = tmp.join("no-build-root");
+        let mut said = Vec::new();
+        refresh_trees(&origin_refs(&cfg), &mut |m| said.push(m.to_string()));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("[warn] fetching origin in") && said[0].contains(&tmp.display().to_string()), "{said:?}");
+        assert_eq!(kernel_nevr(&cfg, &patch_of(&tmp)).unwrap(), "6.12.109-5.ph5");
+        // nothing to compare with: no notice
+        assert!(stale_origin_notices(&origin_refs(&cfg)).is_empty());
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// A dry run never fetches; it names a stale ref and leaves it where it is.
+    #[test]
+    fn a_stale_ref_is_named_read_only() {
+        let (tmp, remote, other) = stale_origin_root("notice");
+        let before = git(&tmp, &["rev-parse", "origin/5.0"]).unwrap();
+        let mut cfg = Config::for_test(&tmp);
+        cfg.build_root = tmp.join("no-build-root");
+        let n: Vec<String> = stale_origin_notices(&origin_refs(&cfg)).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].starts_with("origin/5.0 in ") && n[0].contains("is behind its remote") && n[0].contains("a real run refreshes it first"), "{n:?}");
+        assert_eq!(before, git(&tmp, &["rev-parse", "origin/5.0"]).unwrap());
+        // once refreshed, nothing to say
+        refresh_trees(&origin_refs(&cfg), &mut |_| {});
+        assert!(stale_origin_notices(&origin_refs(&cfg)).is_empty());
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// Remotes that do not answer leave the notice silent within ONE
+    /// deadline, asked in parallel: three of them take about the deadline,
+    /// not three times it.
+    #[test]
+    fn unanswering_remotes_are_skipped_within_one_deadline() {
+        let roots: Vec<_> = ["hang1", "hang2", "hang3"].iter().map(|n| stale_origin_root(n)).collect();
+        for (tmp, _, _) in &roots {
+            git_ok(tmp, &["config", "remote.origin.uploadpack", "sleep 30; git-upload-pack"]);
+        }
+        let refs: Vec<(PathBuf, String)> = roots.iter().map(|(t, _, _)| (t.clone(), "5.0".to_string())).collect();
+        let t0 = std::time::Instant::now();
+        assert_eq!(ls_remote_heads(&refs, std::time::Duration::from_secs(2)), vec![None, None, None]);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+        // answering again: each its remote's head
+        for (tmp, _, _) in &roots {
+            git_ok(tmp, &["config", "--unset", "remote.origin.uploadpack"]);
+        }
+        let got = ls_remote_heads(&refs, std::time::Duration::from_secs(20));
+        for ((_, remote, _), g) in roots.iter().zip(&got) {
+            assert_eq!(g.as_deref(), Some(git(remote, &["rev-parse", "5.0"]).unwrap().trim()));
+        }
+        for (tmp, remote, other) in &roots {
+            rm_all(&[tmp, remote, other]);
+        }
+    }
+
+    /// A fetch from a remote that stalls is killed at its deadline: a
+    /// warning, and the local refs stay what they were.
+    #[test]
+    fn a_stalled_fetch_is_killed_at_its_deadline_and_the_local_refs_stay() {
+        let (tmp, remote, other) = stale_origin_root("stallfetch");
+        git_ok(&tmp, &["config", "remote.origin.uploadpack", "sleep 30; git-upload-pack"]);
+        let before = git(&tmp, &["rev-parse", "origin/5.0"]).unwrap();
+        let mut said = Vec::new();
+        let t0 = std::time::Instant::now();
+        refresh_trees_within(&[(tmp.clone(), "5.0".into())], std::time::Duration::from_secs(2), &mut |m| said.push(m.to_string()));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(8), "{:?}", t0.elapsed());
+        assert!(said.len() == 1 && said[0].contains("stopped after 2s") && said[0].contains("continuing with the local refs"), "{said:?}");
+        assert_eq!(before, git(&tmp, &["rev-parse", "origin/5.0"]).unwrap());
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// The build's fetch (`refresh_origins`) is master's command: `git -C
+    /// <tree> fetch -q origin` with nothing set - no environment, stdin
+    /// untouched, no deadline. The entry refresh has its own overall deadline
+    /// of 900 s, through `timeout -k 5` (not `--foreground`).
+    #[test]
+    fn the_build_fetch_is_plain_and_the_entry_refresh_has_900s() {
+        let c = git_cmd(Path::new("/x"), &["fetch", "-q", "origin"]);
+        assert_eq!(c.get_program(), "git");
+        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["-C", "/x", "fetch", "-q", "origin"]);
+        assert_eq!(c.get_envs().count(), 0, "{:?}", envs_of(&c));
+        assert_eq!(c.get_current_dir(), None);
+        assert_eq!(FETCH_TIMEOUT, std::time::Duration::from_secs(900));
+        let e = git_unattended_with(SshMode::Default, Path::new("/x"), &["fetch", "-q", "origin"], false, FETCH_TIMEOUT).unwrap();
+        let ea: Vec<String> = e.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!ea.iter().any(|a| a.contains("lowSpeed")), "the entry fetch has no lowSpeed options");
+        assert!(e.get_program().to_string_lossy().ends_with("timeout"), "{:?}", e.get_program());
+        assert_eq!(ea[..4], ["-k", "5", "900", "git"], "{ea:?}");
+        assert!(!ea.iter().any(|a| a == "--foreground"), "{ea:?}");
+        let l = git_unattended_with(SshMode::Default, Path::new("/x"), &["ls-remote"], true, LS_REMOTE_TIMEOUT).unwrap();
+        assert!(l.get_args().any(|a| a.to_string_lossy().contains("http.lowSpeedLimit=1000")));
+    }
+
+    fn envs_of(c: &Command) -> Vec<(String, String)> {
+        c.get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned()))).collect()
+    }
+
+    /// Every ssh of the deadline-bounded git runs in batch mode, the
+    /// operator's own included: GIT_SSH_COMMAND gets `-o BatchMode=yes`
+    /// appended, a tree's core.sshCommand too (by `git -c`, its config left
+    /// as it is), none set gets sharukhan's; a bare GIT_SSH program is not
+    /// run at all, with the warning.
+    #[test]
+    fn every_ssh_of_a_bounded_git_runs_in_batch_mode() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(ssh_mode_of(None, None, None), SshMode::Default);
+        assert_eq!(ssh_mode_of(s(""), s(" "), s("")), SshMode::Default, "empty counts as unset");
+        assert_eq!(ssh_mode_of(s("ssh -i /k"), s("/bin/myssh"), s("ssh -F c")), SshMode::EnvCommand("ssh -i /k".into()));
+        assert_eq!(ssh_mode_of(None, s("/bin/myssh"), s("ssh -F c")), SshMode::CoreCommand("ssh -F c".into()));
+        assert_eq!(ssh_mode_of(None, s("/bin/myssh"), None), SshMode::Program);
+
+        let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let ssh_env = |c: &Command| envs_of(c).into_iter().find(|(k, _)| k == "GIT_SSH_COMMAND").map(|(_, v)| v);
+        let t = Path::new("/x");
+        let lim = LS_REMOTE_TIMEOUT;
+        let d = git_unattended_with(SshMode::Default, t, &["ls-remote"], true, lim).unwrap();
+        assert_eq!(ssh_env(&d).as_deref(), Some(SSH_BATCH));
+        let e = git_unattended_with(SshMode::EnvCommand("ssh -i /k".into()), t, &["ls-remote"], true, lim).unwrap();
+        assert_eq!(ssh_env(&e).as_deref(), Some("ssh -o BatchMode=yes -i /k"));
+        assert!(!args(&e).iter().any(|a| a.starts_with("core.sshCommand")));
+        let c = git_unattended_with(SshMode::CoreCommand("ssh -F c".into()), t, &["fetch"], false, lim).unwrap();
+        assert_eq!(ssh_env(&c), None, "theirs is kept: no GIT_SSH_COMMAND over it");
+        let a = args(&c);
+        let i = a.iter().position(|x| x == "core.sshCommand=ssh -o BatchMode=yes -F c").expect("the -c value");
+        assert_eq!(a[i - 1], "-c");
+        assert!(i < a.iter().position(|x| x == "-C").unwrap(), "a git option, before -C: {a:?}");
+        for c in [&d, &e, &c] {
+            assert!(envs_of(c).contains(&("GIT_TERMINAL_PROMPT".into(), "0".into())));
+        }
+        // OpenSSH only, the option first so it wins over theirs; else skipped
+        assert_eq!(with_batch_mode("ssh -i k", t).unwrap(), "ssh -o BatchMode=yes -i k");
+        assert_eq!(with_batch_mode("ssh -o BatchMode=no", t).unwrap(), "ssh -o BatchMode=yes -o BatchMode=no");
+        assert_eq!(with_batch_mode("/usr/bin/ssh", t).unwrap(), "/usr/bin/ssh -o BatchMode=yes");
+        assert_eq!(with_batch_mode("C:\\OpenSSH\\ssh.exe -v", t).unwrap(), "C:\\OpenSSH\\ssh.exe -o BatchMode=yes -v");
+        assert_eq!(with_batch_mode("plink -i k", t).unwrap_err(), "plink -i k is not OpenSSH; refresh /x yourself");
+        assert_eq!(with_batch_mode("sshwrap", t).unwrap_err(), "sshwrap is not OpenSSH; refresh /x yourself");
+        for m in [SshMode::EnvCommand("plink -i k".into()), SshMode::CoreCommand("plink -i k".into())] {
+            assert_eq!(git_unattended_with(m, t, &["fetch"], false, lim).unwrap_err(), "plink -i k is not OpenSSH; refresh /x yourself");
+        }
+        let p = git_unattended_with(SshMode::Program, t, &["fetch"], false, lim).unwrap_err();
+        assert_eq!(p, "GIT_SSH is set; refresh /x yourself or unset it");
+
+        // a real tree's core.sshCommand is read, and its config not changed
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+            let (tmp, remote, other) = stale_origin_root("sshcmd");
+            git_ok(&tmp, &["remote", "set-url", "origin", "git@example.invalid:photon.git"]);
+            assert_eq!(ssh_mode(&tmp), SshMode::Default, "negative control");
+            git_ok(&tmp, &["config", "core.sshCommand", "ssh -i /operator/key"]);
+            assert_eq!(ssh_mode(&tmp), SshMode::CoreCommand("ssh -i /operator/key".into()));
+            let _ = git_unattended(&tmp, &["fetch"], false, FETCH_TIMEOUT).unwrap();
+            assert_eq!(git(&tmp, &["config", "--get", "core.sshCommand"]).unwrap().trim(), "ssh -i /operator/key");
+            rm_all(&[&tmp, &remote, &other]);
+        }
+    }
+
+    /// The ssh handling applies to ssh remotes only: an https, http, file or
+    /// local-path origin gets no ssh setting and no refusal - GIT_SSH set or
+    /// a plink core.sshCommand there changes nothing, and the fetch runs.
+    #[test]
+    fn only_ssh_remotes_get_the_ssh_handling() {
+        for u in ["git@github.com:vmware/photon.git", "host:repo", "ssh://h/r", "git+ssh://h/r", "ssh+git://h/r", "user@10.0.0.1:/srv/r.git"] {
+            assert!(is_ssh_url(u), "{u}");
+        }
+        for u in ["https://github.com/vmware/photon.git", "http://h/r", "file:///srv/r.git", "/srv/r.git", "./r.git", "../x:y/r", "C:\\r.git", "C:/r.git", ""] {
+            assert!(!is_ssh_url(u), "{u}");
+        }
+        // a file remote with a plink core.sshCommand: not refused, fetched
+        let (tmp, remote, other) = stale_origin_root("nonssh");
+        git_ok(&tmp, &["config", "core.sshCommand", "plink -i k"]);
+        assert_eq!(ssh_mode(&tmp), SshMode::NotSsh);
+        let c = git_unattended(&tmp, &["fetch", "-q", "origin"], false, LS_REMOTE_TIMEOUT).unwrap();
+        assert!(!envs_of(&c).iter().any(|(k, _)| k == "GIT_SSH_COMMAND"), "{:?}", envs_of(&c));
+        assert!(!c.get_args().any(|a| a.to_string_lossy().starts_with("core.sshCommand")));
+        assert!(envs_of(&c).contains(&("GIT_TERMINAL_PROMPT".into(), "0".into())));
+        let before = git(&tmp, &["rev-parse", "origin/5.0"]).unwrap();
+        assert!(run_all_within(vec![Ok(c)], LS_REMOTE_TIMEOUT)[0].is_ok());
+        assert_ne!(before, git(&tmp, &["rev-parse", "origin/5.0"]).unwrap(), "fetched normally");
+        // GIT_SSH set (as the mode says) on an https or file remote: not refused
+        assert_eq!(ssh_mode_of(None, Some("/bin/myssh".into()), None), SshMode::Program, "the ssh case is still refused");
+        assert!(git_unattended_with(SshMode::Program, &tmp, &["fetch"], false, LS_REMOTE_TIMEOUT).is_err());
+        assert!(git_unattended_with(SshMode::NotSsh, &tmp, &["fetch"], false, LS_REMOTE_TIMEOUT).is_ok());
+        // and an ssh origin on the same tree brings the refusal back
+        git_ok(&tmp, &["remote", "set-url", "origin", "git@example.invalid:photon.git"]);
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            assert_eq!(ssh_mode(&tmp), SshMode::CoreCommand("plink -i k".into()));
+            assert!(git_unattended(&tmp, &["fetch"], false, LS_REMOTE_TIMEOUT).unwrap_err().contains("is not OpenSSH"));
+        }
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// A tree that cannot be asked (only GIT_SSH set) is skipped by the entry
+    /// refresh with the one warning, not run: its local refs stand.
+    #[test]
+    fn a_git_ssh_program_tree_is_skipped_with_a_warning() {
+        let r = run_all_within(vec![Err("GIT_SSH is set; refresh /x yourself or unset it".into())], std::time::Duration::from_secs(2));
+        assert_eq!(r, vec![Err("GIT_SSH is set; refresh /x yourself or unset it".to_string())]);
+        let mut said = Vec::new();
+        log_refresh(&[PathBuf::from("/x")], r.into_iter().map(|x| x.map(|_| ())).collect(), Vec::new(), &mut |m| said.push(m.to_string()));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("[warn] ") && said[0].contains("GIT_SSH is set; refresh /x yourself or unset it") && said[0].contains("local refs"), "{said:?}");
+    }
+
+    /// Processes whose command line holds `marker` as one argument.
+    fn procs_with_arg(marker: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(cl) = fs::read(e.path().join("cmdline")) else { continue };
+            if cl.split(|b| *b == 0).any(|a| a == marker.as_bytes()) {
+                out.push(format!("{}: {}", e.file_name().to_string_lossy(), String::from_utf8_lossy(&cl).replace('\0', " ")));
+            }
+        }
+        out
+    }
+
+    /// At the deadline `timeout` signals git's whole process group: the
+    /// upload-pack helper of a stalled fetch (`sleep 30.<marker>`) is gone 2 s
+    /// after it, not left running.
+    #[test]
+    fn a_stalled_fetch_leaves_no_helper_running_after_its_deadline() {
+        let (tmp, remote, other) = stale_origin_root("orphan");
+        let secs = format!("30.{}1", std::process::id());
+        git_ok(&tmp, &["config", "remote.origin.uploadpack", &format!("sleep {secs}; git-upload-pack")]);
+        let mut said = Vec::new();
+        refresh_trees_within(&[(tmp.clone(), "5.0".into())], std::time::Duration::from_secs(2), &mut |m| said.push(m.to_string()));
+        assert!(said.iter().any(|m| m.contains("stopped after 2s")), "{said:?}");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let left = procs_with_arg(&secs);
+        assert!(left.is_empty(), "helpers still running: {left:?}");
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// A child writing far more than a pipe holds to stderr still finishes
+    /// normally within its deadline, and its output is read in full.
+    #[test]
+    fn a_child_with_much_stderr_exits_normally_within_the_deadline() {
+        let mut c = bounded("sh", std::time::Duration::from_secs(20));
+        c.args(["-c", "head -c 300000 /dev/zero | tr '\\0' x >&2; echo done"]);
+        let t0 = std::time::Instant::now();
+        let r = run_all_within(vec![Ok(c)], std::time::Duration::from_secs(20));
+        assert_eq!(r[0].as_deref(), Ok("done\n"), "{:?}", r[0].as_ref().map_err(|e| e.len()));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}", t0.elapsed());
+        // and a failing one hands its (long) stderr back
+        let mut f = bounded("sh", std::time::Duration::from_secs(20));
+        f.args(["-c", "head -c 300000 /dev/zero | tr '\\0' y >&2; exit 3"]);
+        let r = run_all_within(vec![Ok(f)], std::time::Duration::from_secs(20));
+        let e = r[0].as_ref().unwrap_err();
+        assert!(e.contains("exit status: 3") && e.matches('y').count() >= 300000, "{}", &e[..e.len().min(80)]);
+    }
+
+    /// A background process left holding the child's stdout does not keep
+    /// the runner waiting: it returns when the child exits.
+    #[test]
+    fn a_background_holder_of_the_output_does_not_delay_the_runner() {
+        let mut c = bounded("sh", std::time::Duration::from_secs(3));
+        c.args(["-c", "sleep 20 & echo started"]);
+        let t0 = std::time::Instant::now();
+        let r = run_all_within(vec![Ok(c)], std::time::Duration::from_secs(3));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3), "{:?}", t0.elapsed());
+        assert_eq!(r[0].as_deref(), Ok("started\n"));
+    }
+
+    /// `timeout` is found on a PATH only where it is, and executable.
+    #[test]
+    fn timeout_is_looked_up_on_path() {
+        assert!(timeout_in(std::ffi::OsStr::new("/nonexistent-dir")).is_none());
+        let d = crate::safepath::test_base().join(format!("shk-tmo-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("timeout"), "").unwrap();
+        assert!(timeout_in(d.as_os_str()).is_none(), "a non-executable file is not it");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(d.join("timeout"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(timeout_in(d.as_os_str()), Some(d.join("timeout")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A lock file a stopped fetch left is named, not removed.
+    #[test]
+    fn a_stale_lock_after_a_stopped_fetch_is_warned_and_kept() {
+        let (tmp, remote, other) = stale_origin_root("lockwarn");
+        git_ok(&tmp, &["config", "remote.origin.uploadpack", "sleep 30; git-upload-pack"]);
+        let lock = tmp.join(".git/refs/remotes/origin/5.0.lock");
+        fs::write(&lock, "").unwrap();
+        let mut said = Vec::new();
+        refresh_trees_within(&[(tmp.clone(), "5.0".into())], std::time::Duration::from_secs(1), &mut |m| said.push(m.to_string()));
+        assert!(said.iter().any(|m| m.contains("git lock present in") && m.contains("5.0.lock") && m.contains("a running git may hold it; if none does, the next fetch there fails until it is removed")), "{said:?}");
+        assert!(lock.exists(), "the lock is not removed");
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    pub(crate) fn patch_of(tree: &Path) -> PathBuf {
+        tree.join("poi-2.8.patch")
     }
 
     /// The purge that keeps a stale installer off the ISO has to look where

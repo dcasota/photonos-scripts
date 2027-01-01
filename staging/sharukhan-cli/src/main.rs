@@ -1207,6 +1207,17 @@ fn mark(ok: bool) -> &'static str {
 /// It prints MEASURED values, never a bare OK/FAIL. "tool missing" and "tool
 /// present but not executable by this user" need different fixes and are
 /// indistinguishable in a boolean.
+/// Doctor's `[info]` line on origin/<release> of the release tree. Not a
+/// `check`: it never counts towards doctor's failures.
+fn release_ref_line(cfg: &config::Config) -> String {
+    let stale = build::stale_origin_notices(&[(cfg.photon_tree.clone(), cfg.release.clone())]);
+    let detail = stale
+        .first()
+        .map(|(_, l)| l.clone())
+        .unwrap_or_else(|| format!("origin/{} matches its remote (or it cannot be asked)", cfg.release));
+    format!("  [info] {:<22} {}", "release ref current", detail)
+}
+
 fn cmd_doctor(cfg: &config::Config) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let mut bad = 0;
@@ -1311,6 +1322,12 @@ fn cmd_doctor(cfg: &config::Config) -> Result<(), String> {
         t,
         format!("{} ({head})", cfg.photon_tree.display()),
     );
+    // The checks below read origin/<release>, the base the next build merges;
+    // doctor only reads, so a ref behind its remote is named - informational,
+    // never a failure: a real run refreshes it before it decides anything.
+    if t {
+        println!("{}", release_ref_line(cfg));
+    }
     // What a build actually applies is a PER-VARIANT patch: the cascade
     // injects variant-patches/poi-<variant>.patch into the release tree.
     //
@@ -2467,6 +2484,24 @@ fn cmd_ingest(cfg: &config::Config) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A release ref behind its remote is an `[info]` line, never a FAIL:
+    /// doctor's result does not depend on it.
+    #[test]
+    fn a_stale_release_ref_is_information_not_a_doctor_failure() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("doctor");
+        let cfg = config::Config::for_test(&tmp);
+        let line = release_ref_line(&cfg);
+        assert!(line.starts_with("  [info] ") && line.contains("is behind its remote"), "{line}");
+        assert!(!line.contains("FAIL"), "{line}");
+        let mut fresh = cfg.clone();
+        fresh.build_root = tmp.join("no-build-root");
+        build::refresh_trees(&build::origin_refs(&fresh), &mut |_| {});
+        assert!(release_ref_line(&cfg).starts_with("  [info] "));
+        assert!(release_ref_line(&cfg).contains("matches its remote"));
+        rm_all(&[&tmp, &remote, &other]);
+    }
     use super::*;
 
     fn args(v: &[&str]) -> Args {

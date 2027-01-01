@@ -76,14 +76,277 @@ struct Group {
     would_build: bool,
 }
 
+/// Each row's `(tree, branch)` refs: the tree its exclusion decisions read
+/// (`exclusion::decision_cfg`, kept even when the build's context cannot be
+/// resolved) and the trees it is built from (`build::build_context`: the
+/// subrelease root, then a kernel or systemd profile's own tree), each with
+/// its common. Resolved once per row. `build_context` only reads profile
+/// files and `build-config.json` - it clones, fetches and writes nothing.
+fn row_refs_of(cfg: &Config, rows: &[Permutation]) -> Vec<(String, Vec<(PathBuf, String)>)> {
+    rows.iter()
+        .map(|p| {
+            let mut refs = build::origin_refs(&crate::exclusion::decision_cfg(cfg, p));
+            if let Ok((c, _, _)) = build::build_context(cfg, &build::IsoRequest::for_row(p, cfg)) {
+                for r in build::origin_refs(&c) {
+                    if !refs.contains(&r) {
+                        refs.push(r);
+                    }
+                }
+            }
+            (p.id.clone(), refs)
+        })
+        .collect()
+}
+
+/// The distinct refs of [`row_refs_of`].
+fn distinct_refs(row_refs: &[(String, Vec<(PathBuf, String)>)]) -> Vec<(PathBuf, String)> {
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    for (_, refs) in row_refs {
+        for r in refs {
+            if !out.contains(r) {
+                out.push(r.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The distinct `(tree, branch)` refs the rows are decided and built from.
+#[cfg(test)]
+fn origin_refs_of(cfg: &Config, rows: &[Permutation]) -> Vec<(PathBuf, String)> {
+    distinct_refs(&row_refs_of(cfg, rows))
+}
+
+/// What the entry refresh leaves for the end of the run: the bases, and each
+/// row's `(tree, branch)` refs as resolved then.
+pub(crate) struct Entry {
+    snapshot: build::EntrySnapshot,
+    row_refs: Vec<(String, Vec<(PathBuf, String)>)>,
+    /// Dry run: the trees whose ref is behind its remote.
+    stale: Vec<PathBuf>,
+    /// Real run: the trees whose fetch failed, and why.
+    failed: Vec<(PathBuf, String)>,
+}
+
+/// How many times the entry refresh resolves the rows' trees again: a kernel
+/// or systemd profile read from a tree the refresh just moved can name
+/// another tree.
+const REFRESH_ROUNDS: usize = 3;
+
+/// Fetch each tree `resolve` names, once; resolve again after each round and
+/// fetch what is new, until nothing is, at most [`REFRESH_ROUNDS`] rounds.
+/// Returns every tree named, the last resolution (row id -> refs), and the
+/// trees whose fetch failed (why).
+#[allow(clippy::type_complexity)]
+fn refresh_until_stable(
+    resolve: &mut dyn FnMut() -> Vec<(String, Vec<(PathBuf, String)>)>,
+    say: &mut dyn FnMut(&str),
+) -> (Vec<(PathBuf, String)>, Vec<(String, Vec<(PathBuf, String)>)>, Vec<(PathBuf, String)>) {
+    let mut seen: Vec<(PathBuf, String)> = Vec::new();
+    let mut last = Vec::new();
+    let mut failed = Vec::new();
+    for round in 0..=REFRESH_ROUNDS {
+        last = resolve();
+        let new: Vec<(PathBuf, String)> = distinct_refs(&last).into_iter().filter(|r| !seen.contains(r)).collect();
+        if new.is_empty() {
+            break;
+        }
+        if round == REFRESH_ROUNDS {
+            let names: Vec<String> = new.iter().map(|(t, b)| format!("origin/{b} in {}", t.display())).collect();
+            say(&format!(
+                "[warn] the rows' trees still changed after {REFRESH_ROUNDS} refresh rounds; not fetched: {}",
+                names.join(", ")
+            ));
+            // never fetched: as failed, so an until tree among them stops the run
+            for (t, _) in &new {
+                if !failed.iter().any(|(f, _): &(PathBuf, String)| f == t) {
+                    failed.push((t.clone(), format!("not fetched: still changed after {REFRESH_ROUNDS} refresh rounds")));
+                }
+            }
+            seen.extend(new);
+            break;
+        }
+        failed.extend(crate::build::refresh_trees(&new, say));
+        seen.extend(new);
+    }
+    (seen, last, failed)
+}
+
+/// Before `run`'s selection-time decisions: fetch each distinct tree of
+/// `rows` once (warn-only, as the build), or, for a dry run, only name the
+/// refs that are behind their remote. Returns the bases the decisions read
+/// and each row's refs.
+fn refresh_for_run(cfg: &Config, rows: &[Permutation], dry_run: bool, say: &mut dyn FnMut(&str)) -> Entry {
+    let mut stale = Vec::new();
+    let mut failed = Vec::new();
+    let (refs, row_refs) = if dry_run {
+        let row_refs = row_refs_of(cfg, rows);
+        let refs = distinct_refs(&row_refs);
+        for (t, n) in crate::build::stale_origin_notices(&refs) {
+            say(&format!("  warning {n}"));
+            stale.push(t);
+        }
+        (refs, row_refs)
+    } else {
+        let (refs, row_refs, f) = refresh_until_stable(&mut || row_refs_of(cfg, rows), say);
+        failed = f;
+        (refs, row_refs)
+    };
+    Entry { snapshot: build::EntrySnapshot::take(&refs), row_refs, stale, failed }
+}
+
+/// Never decide on refs that may be stale: an `until` tree (`until`: tree,
+/// branch) whose phase-2 fetch failed (`failed`: error, lock, deadline, an
+/// ssh that cannot run unattended, not fetched at the round cap) stops the
+/// run, naming each such tree, why, and the remedy - unless its local ref is
+/// shown current: phase 1 did not defer it (`deferred`: its remote head was
+/// known to differ), and one bounded ls-remote now (`heads`) gives a remote
+/// head equal to the local `origin/<branch>`. Then one warning (`say`) and
+/// the decision goes on. No answer, a skipped tree or a different head
+/// stops. A failed fetch of any other tree only warned.
+fn stale_decision_trees(
+    failed: &[(PathBuf, String)],
+    until: &[(PathBuf, String)],
+    deferred: &[PathBuf],
+    heads: &dyn Fn(&[(PathBuf, String)]) -> Vec<Option<String>>,
+    say: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let hits: Vec<(&PathBuf, &String, &String)> = failed
+        .iter()
+        .filter_map(|(t, why)| until.iter().find(|(u, _)| u == t).map(|(_, b)| (t, b, why)))
+        .collect();
+    // the ones phase 1 did not defer: is the local ref current after all?
+    let ask: Vec<(PathBuf, String)> = hits.iter().filter(|(t, _, _)| !deferred.contains(t)).map(|(t, b, _)| ((*t).clone(), (*b).clone())).collect();
+    let answers = if ask.is_empty() { Vec::new() } else { heads(&ask) };
+    let mut stop = Vec::new();
+    for (t, b, why) in hits {
+        let current = ask
+            .iter()
+            .position(|(a, _)| a == t)
+            .and_then(|i| answers.get(i).cloned().flatten())
+            .is_some_and(|head| crate::build::origin_sha(t, b).as_deref() == Some(head.as_str()));
+        if current {
+            say(&format!("[warn] fetch of {} failed ({why}), but origin/{b} equals the remote head; deciding on it", t.display()));
+        } else {
+            stop.push(format!(
+                "origin of {} could not be refreshed ({why}), and an exclusion's until is decided from it: refresh {} yourself (git -C {} fetch origin) and rerun",
+                t.display(),
+                t.display(),
+                t.display()
+            ));
+        }
+    }
+    if stop.is_empty() {
+        Ok(())
+    } else {
+        Err(stop.join("; "))
+    }
+}
+
+/// Close the claimed `job` as failed with `e`, in its log when there is one.
+fn fail_job(conn: &rusqlite::Connection, job: &Option<(i64, i32, String, PathBuf)>, jlog: Option<&mut File>, e: &str) -> Result<(), String> {
+    if let Some((job_id, _, _, _)) = job {
+        if let Some(f) = jlog {
+            say(f, &format!("job {job_id} failed before any row ran: {e}"));
+        }
+        job::finish(conn, *job_id, job::FAILED)?;
+    }
+    Ok(())
+}
+
+/// One warning per tree whose `origin/<branch>` moved while the run ran
+/// (read locally, no fetch), naming the rows whose refs at entry include it.
+/// Report-only.
+fn moved_warnings(entry: &Entry) -> Vec<String> {
+    let short = |s: &str| s.chars().take(10).collect::<String>();
+    entry
+        .snapshot
+        .moved()
+        .into_iter()
+        .map(|(tree, branch, then, now)| {
+            let ids: Vec<&str> = entry
+                .row_refs
+                .iter()
+                .filter(|(_, refs)| refs.iter().any(|(t, b)| *t == tree && *b == branch))
+                .map(|(id, _)| id.as_str())
+                .collect();
+            format!(
+                "WARNING origin/{branch} in {} moved during the run ({} -> {}): rows decided before the move may have been built on the newer base: {}",
+                tree.display(),
+                short(&then),
+                short(&now),
+                ids.join(",")
+            )
+        })
+        .collect()
+}
+
+/// Print and log `lines`; the run's result is returned unchanged.
+fn report_moved(result: Result<(), String>, lines: &[String], out: &mut dyn FnMut(&str)) -> Result<(), String> {
+    for l in lines {
+        out(l);
+    }
+    result
+}
+
+/// What a real run records at its entry refresh for the end-of-run check.
+struct RunEntry {
+    entry: Entry,
+    log: Option<PathBuf>,
+}
+
+/// The two waits a run passes before its authoritative decisions: foreign
+/// build/install work going idle, and disk admission. Injectable for tests.
+struct Gates<'a> {
+    idle: &'a mut dyn FnMut() -> Result<(), String>,
+    disk: &'a mut dyn FnMut() -> Result<(), String>,
+    /// Whether a recorded job is live (`job::Job::is_live`).
+    live: &'a dyn Fn(&job::Job) -> bool,
+}
+
 pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
+    let mut idle = || wait_for_idle(o.wait_idle);
+    let mut disk = || {
+        let vmstore = cfg.vm_root.to_str().unwrap_or("/");
+        println!("\ndisk");
+        match disk::admit(&disk::VM_RUN, "/", vmstore) {
+            disk::Verdict::Admit => {
+                let r = disk::space("/").map(|s| s.avail_gb).unwrap_or(0);
+                let v = disk::space(vmstore).map(|s| s.avail_gb).unwrap_or(0);
+                println!("  ok      / {r}G free, VM store {v}G free");
+                Ok(())
+            }
+            disk::Verdict::Refuse(why) => Err(why),
+        }
+    };
+    run_gated(cfg, o, &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live })
+}
+
+fn run_gated(cfg: &Config, o: &RunOpts, gates: &mut Gates) -> Result<(), String> {
+    let mut entry: Option<RunEntry> = None;
+    let result = run_body(cfg, o, gates, &mut entry);
+    // Success or failure: the bases the run decided on, read again. A move
+    // is named once per tree; it never changes a verdict or the exit code.
+    let Some(e) = entry else { return result };
+    let lines = moved_warnings(&e.entry);
+    let mut logf = e.log.as_ref().and_then(|p| OpenOptions::new().append(true).open(p).ok());
+    report_moved(result, &lines, &mut |l| {
+        println!("\n{l}");
+        if let Some(f) = logf.as_mut() {
+            say(f, l);
+        }
+    })
+}
+
+fn run_body(cfg: &Config, o: &RunOpts, gates: &mut Gates, entry: &mut Option<RunEntry>) -> Result<(), String> {
     if !o.all && o.only.is_none() {
         return Err("run needs --only <ids> or --all; it will not guess a selection".into());
     }
     let all_rows = matrix::rows(cfg)?;
     let sel = matrix::select(&all_rows, o.only.as_deref())?;
     // Before anything else: a malformed or stale exclusion stops the run
-    // here, checked against the whole matrix.
+    // here, checked against the whole matrix. Local only - no `until` is
+    // decided and no tree is read, so it needs no fetch and claims no job.
     crate::exclusion::check_config(cfg, &all_rows)?;
 
     // --- what this host and this harness can actually drive ----------------
@@ -92,10 +355,6 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     if runnable.is_empty() {
         return Err("nothing in the selection can be run autonomously on this host".into());
     }
-    // `until` is decided for the groups of rows that would run, and an
-    // undecidable one among them stops the run; a row this host refuses
-    // anyway reads no tree for it.
-    let exclusions = crate::exclusion::load_for_run(cfg, &all_rows, &runnable, &mut |m| println!("{m}"))?;
     println!("  {} row(s) can run autonomously", runnable.len());
 
     // --- serialisation -----------------------------------------------------
@@ -107,7 +366,7 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     let mut stale = Vec::new();
     let mut live = Vec::new();
     for j in job::list(&conn, true)? {
-        if j.is_live() {
+        if (gates.live)(&j) {
             live.push(j);
         } else {
             stale.push(j);
@@ -135,49 +394,79 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
         ));
     }
     println!("  ok      no sharukhan job is running");
-    wait_for_idle(o.wait_idle)?;
 
-    // --- disk, before anything starts --------------------------------------
-    let vmstore = cfg.vm_root.to_str().unwrap_or("/");
-    println!("\ndisk");
-    match disk::admit(&disk::VM_RUN, "/", vmstore) {
-        disk::Verdict::Admit => {
-            let r = disk::space("/").map(|s| s.avail_gb).unwrap_or(0);
-            let v = disk::space(vmstore).map(|s| s.avail_gb).unwrap_or(0);
-            println!("  ok      / {r}G free, VM store {v}G free");
-        }
-        disk::Verdict::Refuse(why) => return Err(why),
+    // --- decisions, phase 1: local ---------------------------------------
+    // `until` is decided for the groups of rows that would run, and an
+    // undecidable one among them stops the run; a row this host refuses
+    // anyway reads no tree for it. First on the trees as they are, in
+    // seconds and before any wait: every problem stops a real run here but
+    // an undecidable `until` a fetch can change (a patch that does not apply
+    // to an existing origin/<b> whose remote head differs or is unknown),
+    // which is deferred to phase 2; a current ref, a missing tree or any
+    // other error is not. A dry run never fetches: it names the
+    // refs behind their remote (read-only) and decides here for good, an
+    // undecidable `until` stopping it as always.
+    println!("\ndecisions");
+    let mut exclusions = if o.dry_run {
+        let at = refresh_for_run(cfg, &runnable, true, &mut |m| println!("{m}"));
+        crate::exclusion::load_for_run(cfg, &all_rows, &runnable, &mut |m| println!("{m}")).map_err(|e| {
+            let hints: Vec<String> = at.stale.iter().map(|t| format!("a real run refreshes {} first and decides again", t.display())).collect();
+            if hints.is_empty() {
+                e
+            } else {
+                format!("{e} ({})", hints.join("; "))
+            }
+        })?
+    } else {
+        crate::exclusion::precheck_for_run(cfg, &all_rows, &runnable, &mut |m| println!("{m}"))?
+    };
+    if !o.dry_run {
+        // Local too, so before any wait, claim or fetch: every autonomous row
+        // authenticates with this key; a run that generates kickstarts without
+        // one installs guests nothing can log into. A dry run checks neither,
+        // as on master.
+        phases::ensure_ssh_key(cfg, &mut |m| println!("  {m}"))?;
+        cfg.guest_password()?;
     }
+
+    (gates.idle)()?;
+    // --- disk, before anything starts --------------------------------------
+    (gates.disk)()?;
+    let vmstore = cfg.vm_root.to_str().unwrap_or("/");
 
     let job = if o.dry_run {
         None
     } else {
         // --- the job, before anything slow -------------------------------------
-        // Opened BEFORE the media phase: with --allow-build that phase is where the
-        // hours go, and a job recorded only after it left every ISO build of a run
-        // invisible to `watch` and unreachable by `stop`. A dry run records none.
+        // Claimed BEFORE the refresh and the media phase: with --allow-build
+        // that phase is where the hours go, and a job recorded only after it
+        // left every ISO build of a run invisible to `watch` and unreachable
+        // by `stop`. The claim checks again, atomically, that no other job is
+        // live: a second run that passed the check above during this one's
+        // idle wait is refused here. A dry run records none.
         let stamp = job::stamp();
         let log_path = match &o.log {
             Some(p) => PathBuf::from(p),
             None => cfg.run_log_dir.join(format!("run-{stamp}.log")),
         };
-        if let Some(dir) = log_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-
-        // Every autonomous row authenticates with this key; a run that generates
-        // kickstarts without one installs guests nothing can log into.
-        phases::ensure_ssh_key(cfg, &mut |m| println!("  {m}"))?;
-        cfg.guest_password()?;
-
         let label = runnable
             .iter()
             .map(|p| p.id.as_str())
             .collect::<Vec<_>>()
             .join(",");
         let pid = std::process::id() as i32;
-        let job_id = job::start(&conn, "run", &label, pid, &log_path.to_string_lossy())?;
+        let job_id = job::claim(&conn, "run", &label, pid, &log_path.to_string_lossy(), gates.live)?;
+        // The log is created (truncated) only once the claim holds: a run
+        // refused at the claim touches no log, not even one of the same name
+        // a live job writes to.
+        let created = log_path
+            .parent()
+            .map_or(Ok(()), |dir| std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display())))
+            .and_then(|()| File::create(&log_path).map(drop).map_err(|e| format!("the job log {}: {e}", log_path.display())));
+        if let Err(e) = created {
+            fail_job(&conn, &Some((job_id, pid, label, log_path)), None, &e)?;
+            return Err(e);
+        }
         // every container this job starts is labelled with it (builder::JOB_LABEL)
         std::env::set_var("SHARUKHAN_JOB", job_id.to_string());
         println!("\njob {job_id} (pid {pid}) -> {}", log_path.display());
@@ -186,22 +475,62 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
         Some((job_id, pid, label, log_path))
     };
 
+    // The job log, opened once: a log that cannot be opened after the claim
+    // stops the run and closes the job as failed (there is no log to say it in).
     let mut jlog = match &job {
-        Some((_, _, _, log_path)) => Some(
-            OpenOptions::new()
-                .append(true)
-                .open(log_path)
-                .map_err(|e| format!("{}: {e}", log_path.display()))?,
-        ),
+        Some((_, _, _, log_path)) => match OpenOptions::new().append(true).open(log_path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                let e = format!("the job log {}: {e}", log_path.display());
+                fail_job(&conn, &job, None, &e)?;
+                return Err(e);
+            }
+        },
         None => None,
     };
+
+    // --- decisions, phase 2: authoritative ---------------------------------
+    // The decisions read origin/<branch> of the rows' trees, which each build
+    // fetches again right before it compiles. Once the host is idle, the disk
+    // admitted - a long wait lets a base move, and foreign builds may be
+    // reading these trees meanwhile - and the job claimed, a real run
+    // refreshes every tree once (sync run 59 stopped on subrelease roots still
+    // at the previous base) and decides again. A stop here closes the job as
+    // failed. If a base moves while the run goes
+    // on, the end of the run names it (report-only).
+    if job.is_some() {
+        // everything phase 2 says (refresh, lock and round-cap warnings, the
+        // verdicts) goes to the output and the job log alike
+        let mut tee = |m: &str| {
+            println!("{m}");
+            if let Some(f) = jlog.as_mut() {
+                say(f, m);
+            }
+        };
+        let phase2 = (|| -> Result<Vec<crate::exclusion::Decision>, String> {
+            println!();
+            tee("decisions on the refreshed trees");
+            let at_entry = refresh_for_run(cfg, &runnable, false, &mut tee);
+            let until = crate::exclusion::until_trees(cfg, &all_rows, &runnable)?;
+            let deferred = crate::exclusion::deferred_trees(cfg, &all_rows, &exclusions);
+            let stop = stale_decision_trees(&at_entry.failed, &until, &deferred, &crate::build::remote_heads, &mut tee);
+            *entry = Some(RunEntry { entry: at_entry, log: job.as_ref().map(|j| j.3.clone()) });
+            stop?;
+            crate::exclusion::load_for_run(cfg, &all_rows, &runnable, &mut tee)
+        })();
+        match phase2 {
+            Ok(x) => exclusions = x,
+            Err(e) => {
+                fail_job(&conn, &job, jlog.as_mut(), &e)?;
+                return Err(e);
+            }
+        }
+    }
+
     let (groups, admissible) = match prepare_media(cfg, o, &runnable, &exclusions, jlog.as_mut()) {
         Ok(v) => v,
         Err(e) => {
-            if let (Some((job_id, _, _, _)), Some(f)) = (&job, jlog.as_mut()) {
-                say(f, &format!("job {job_id} failed before any row ran: {e}"));
-                job::finish(&conn, *job_id, job::FAILED)?;
-            }
+            fail_job(&conn, &job, jlog.as_mut(), &e)?;
             return Err(e);
         }
     };
@@ -237,10 +566,12 @@ pub fn cmd_run(cfg: &Config, o: &RunOpts) -> Result<(), String> {
     // --- execute -----------------------------------------------------------
     let (job_id, pid, label, log_path) = job.expect("a real run opened its job before the media phase");
 
-    let mut logf = OpenOptions::new()
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| format!("{}: {e}", log_path.display()))?;
+    // the job log opened after the claim; a real run always has it
+    let Some(mut logf) = jlog else {
+        let e = format!("the job log {} is not open", log_path.display());
+        fail_job(&conn, &Some((job_id, pid, label, log_path)), None, &e)?;
+        return Err(e);
+    };
     say(
         &mut logf,
         &format!("job {job_id} pid {pid} selection {label}"),
@@ -1094,6 +1425,891 @@ fn drain(log: &Path, from: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// (6) A base that moves while the run goes on is named once, with the
+    /// rows built from that tree; the run's result is unchanged.
+    #[test]
+    fn a_base_moved_during_the_run_is_named_once_and_changes_no_verdict() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("movedwarn");
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 90\n\
+                   m04 full 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 90\n";
+        let rows = crate::matrix::parse(tsv, "test").unwrap();
+        let mut cfg = Config::for_test(&tmp);
+        cfg.subrelease = Some(90);
+        cfg.build_root = tmp.join("no-build-root");
+        let at_entry = refresh_for_run(&cfg, &rows, false, &mut |_| {});
+        assert!(moved_warnings(&at_entry).is_empty());
+        // from here on the row-to-tree mapping is what the entry recorded:
+        // a config that resolves elsewhere now does not change the warning
+        cfg.photon_tree = tmp.join("elsewhere");
+        // a build's own fetch picks up a newer base while the run goes on
+        std::fs::write(other.join("SPECS/linux/linux.spec"), "Name: linux\nVersion: 6.12.109\nRelease: 8%{?dist}\n").unwrap();
+        let g = |d: &std::path::Path, a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(a).status().unwrap().success());
+        g(&other, &["commit", "-q", "-am", "base C"]);
+        g(&other, &["push", "-q", "origin", "5.0"]);
+        g(&tmp, &["fetch", "-q", "origin"]);
+        let w = moved_warnings(&at_entry);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("WARNING origin/5.0 in ") && w[0].contains(&tmp.display().to_string()), "{w:?}");
+        assert!(w[0].contains("moved during the run") && w[0].ends_with(": m03,m04"), "{w:?}");
+        let mut out = Vec::new();
+        assert_eq!(report_moved(Ok(()), &w, &mut |l| out.push(l.to_string())), Ok(()));
+        assert_eq!(report_moved(Err("1 row(s) failed: m03".into()), &w, &mut |_| {}), Err("1 row(s) failed: m03".into()));
+        assert_eq!(out, w);
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// (7) A tree absent at entry and created later (a fresh sr<n>-root), or
+    /// one that vanished, gets no warning.
+    #[test]
+    fn a_tree_absent_at_entry_and_created_later_gets_no_warning() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("absentwarn");
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 91\n";
+        let rows = crate::matrix::parse(tsv, "test").unwrap();
+        let mut cfg = Config::for_test(&tmp);
+        cfg.build_root = tmp.join("no-build-root");
+        cfg.work = tmp.join("work");
+        let root = cfg.for_subrelease(Some(91)).photon_tree;
+        assert!(!root.exists());
+        let at_entry = refresh_for_run(&cfg, &rows, false, &mut |_| {});
+        // the row's build creates its root
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        assert!(std::process::Command::new("git").args(["clone", "-q", "-b", "5.0"]).arg(&remote).arg(&root).status().unwrap().success());
+        assert!(moved_warnings(&at_entry).is_empty());
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// (3) A tree named only once the first refresh has moved the refs (a
+    /// profile read from the refreshed tree) is fetched in a second round; a
+    /// mapping that never settles stops after the cap, with a warning.
+    #[test]
+    fn a_tree_named_after_the_first_refresh_is_fetched_too() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (a, ar, ao) = stale_origin_root("round-a");
+        let (b, br, bo) = stale_origin_root("round-b");
+        let rev = |t: &std::path::Path, r: &str| {
+            let o = std::process::Command::new("git").arg("-C").arg(t).args(["rev-parse", r]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let (a_remote, b_stale) = (rev(&ar, "5.0"), rev(&b, "origin/5.0"));
+        // B is named only once A's origin/5.0 is at its remote's head
+        let mut resolve = || {
+            let mut v = vec![(a.clone(), "5.0".to_string())];
+            if rev(&a, "origin/5.0") == a_remote {
+                v.push((b.clone(), "5.0".to_string()));
+            }
+            vec![("r01".to_string(), v)]
+        };
+        let mut said = Vec::new();
+        let (all, last, _) = refresh_until_stable(&mut resolve, &mut |m| said.push(m.to_string()));
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(last[0].1.len(), 2, "the row refs are the last resolution: {last:?}");
+        assert_ne!(rev(&b, "origin/5.0"), b_stale, "the tree named in round 2 was fetched");
+        assert_eq!(rev(&b, "origin/5.0"), rev(&br, "5.0"));
+        assert!(said.is_empty(), "{said:?}");
+        // a mapping that names a new tree every time: capped, warned
+        let mut n = 0;
+        let mut endless = || {
+            n += 1;
+            vec![("r01".to_string(), vec![(a.join(format!("nowhere-{n}")), "5.0".to_string())])]
+        };
+        let mut said = Vec::new();
+        let _ = refresh_until_stable(&mut endless, &mut |m| said.push(m.to_string()));
+        assert!(said.len() == 1 && said[0].contains("still changed after 3 refresh rounds"), "{said:?}");
+        rm_all(&[&a, &ar, &ao, &b, &br, &bo]);
+    }
+
+    /// (2) A malformed exclusion stops `run` at its local-only pre-check
+    /// (`exclusion::check_config`, which decides no `until` and reads no
+    /// tree): before the job is claimed and before any ref moves.
+    #[test]
+    fn a_malformed_exclusion_stops_before_any_fetch_or_job() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("badexcl");
+        let d = tmp.with_extension("cfgdir");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("m.tsv"), "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n").unwrap();
+        std::fs::write(
+            d.join("v.conf"),
+            "[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\nminimal/9.9/prebuilt decided=2026-12-27 # no such group\n",
+        )
+        .unwrap();
+        let db = d.join("memory.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(include_str!("../schema/memory.sql")).unwrap();
+        let mut cfg = Config::for_test(&tmp);
+        cfg.build_root = tmp.join("no-build-root");
+        cfg.matrix_tsv = crate::config::DataFile::file("SHARUKHAN_MATRIX", "permutations.tsv", d.join("m.tsv"));
+        cfg.variants_file = crate::config::DataFile::file("SHARUKHAN_VARIANTS", "variants.conf", d.join("v.conf"));
+        cfg.memory_db = db;
+        let rev = || {
+            let o = std::process::Command::new("git").arg("-C").arg(&tmp).args(["rev-parse", "origin/5.0"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let before = rev();
+        let mut waited = false;
+        let mut idle = || {
+            waited = true;
+            Ok(())
+        };
+        let mut disk = || Ok(());
+        let e = run_gated(&cfg, &opts(false), &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(!waited, "phase 1 stops it before the idle gate");
+        assert!(e.contains("is no ISO group of the matrix"), "{e}");
+        assert_eq!(before, rev(), "a run stopped by its configuration moved origin/5.0");
+        assert!(job::list(&c, false).unwrap().is_empty(), "no job is recorded");
+        rm_all(&[&tmp, &remote, &other, &d]);
+    }
+
+    /// (2) A failure after the job is claimed closes the job as FAILED even
+    /// without a job log to write to.
+    #[test]
+    fn a_failure_after_the_claim_finishes_the_job_without_a_log() {
+        let d = crate::safepath::test_base().join(format!("shk-failjob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let c = rusqlite::Connection::open(d.join("memory.db")).unwrap();
+        c.execute_batch(include_str!("../schema/memory.sql")).unwrap();
+        let id = job::start(&c, "run", "m03", std::process::id() as i32, "/dev/null").unwrap();
+        let j = Some((id, std::process::id() as i32, "m03".to_string(), d.join("run.log")));
+        fail_job(&c, &j, None, "every ISO group was refused").unwrap();
+        assert_eq!(job::get(&c, id).unwrap().unwrap().state, job::FAILED);
+        // no job claimed: nothing to finish
+        fail_job(&c, &None, None, "x").unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (3) The refresh set holds the tree the exclusion decisions read
+    /// (`exclusion::decision_cfg`), also for a systemd-profile run, whose
+    /// build resolves to the port's own tree.
+    #[test]
+    fn the_decision_tree_of_a_systemd_row_is_refreshed() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("sdrow");
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let rows = crate::matrix::parse(tsv, "test").unwrap();
+        let mut cfg = Config::for_test(&tmp);
+        cfg.build_root = tmp.join("no-build-root");
+        cfg.work = tmp.join("work");
+        cfg.systemd = Some(crate::config::SystemdAxis {
+            name: "999.9".into(),
+            nevr: "999.9-1.ph5".into(),
+            profile_sha256: "0".repeat(64),
+            base_release: "5.0".into(),
+            gate_stage: tmp.join("stage"),
+        });
+        let refs = origin_refs_of(&cfg, &rows);
+        assert!(refs.contains(&(tmp.clone(), "5.0".to_string())), "{refs:?}");
+        let rev = |r: &std::path::Path, x: &str| {
+            let o = std::process::Command::new("git").arg("-C").arg(r).args(["rev-parse", x]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let _ = refresh_for_run(&cfg, &rows, false, &mut |_| {});
+        assert_eq!(rev(&tmp, "origin/5.0"), rev(&remote, "5.0"), "the base release tree was fetched");
+        rm_all(&[&tmp, &remote, &other]);
+    }
+
+    /// (4) A row whose build context cannot be resolved (a configuration
+    /// pinned to subrelease 90, a row of 91) still has its decision tree -
+    /// the sr91-root - refreshed.
+    #[test]
+    fn a_row_whose_build_context_fails_keeps_its_decision_tree() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("pinned");
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 91\n";
+        let rows = crate::matrix::parse(tsv, "test").unwrap();
+        let work = tmp.with_extension("work");
+        let _ = std::fs::remove_dir_all(&work);
+        let sr91 = work.join("sr91-root").join("5.0");
+        std::fs::create_dir_all(sr91.parent().unwrap()).unwrap();
+        // the sr91-root: a clone of the remote, then left behind as it moves
+        assert!(std::process::Command::new("git").args(["clone", "-q", "-b", "5.0"]).arg(&remote).arg(&sr91).status().unwrap().success());
+        let rev = |r: &std::path::Path, x: &str| {
+            let o = std::process::Command::new("git").arg("-C").arg(r).args(["rev-parse", x]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        std::fs::write(other.join("SPECS/linux/linux.spec"), "Name: linux\nVersion: 6.12.109\nRelease: 8%{?dist}\n").unwrap();
+        let g = |d: &std::path::Path, a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(a).status().unwrap().success());
+        g(&other, &["commit", "-q", "-am", "base C"]);
+        g(&other, &["push", "-q", "origin", "5.0"]);
+        let before = rev(&sr91, "origin/5.0");
+        let mut cfg = Config::for_test(&tmp);
+        cfg.subrelease = Some(90);
+        cfg.work = work.clone();
+        cfg.build_root = tmp.join("no-build-root");
+        assert!(build::build_context(&cfg, &build::IsoRequest::for_row(&rows[0], &cfg)).is_err());
+        let refs = origin_refs_of(&cfg, &rows);
+        assert!(refs.contains(&(sr91.clone(), "5.0".to_string())), "{refs:?}");
+        let _ = refresh_for_run(&cfg, &rows, false, &mut |_| {});
+        assert_ne!(before, rev(&sr91, "origin/5.0"));
+        assert_eq!(rev(&sr91, "origin/5.0"), rev(&remote, "5.0"));
+        rm_all(&[&tmp, &remote, &other, &work]);
+    }
+
+    /// A matrix, variants file and empty memory database for a whole `run`.
+    const NO_BASE_PATCH: &str = "diff --git a/no-such-file b/no-such-file\n--- a/no-such-file\n+++ b/no-such-file\n@@ -1 +1 @@\n-x\n+y\n";
+
+    fn run_fixture(d: &std::path::Path, tsv: &str, variants: &str, tree: &std::path::Path) -> (Config, rusqlite::Connection) {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("m.tsv"), tsv).unwrap();
+        std::fs::write(d.join("v.conf"), variants).unwrap();
+        let db = d.join("memory.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(include_str!("../schema/memory.sql")).unwrap();
+        let mut cfg = Config::for_test(tree);
+        cfg.build_root = d.join("no-build-root");
+        cfg.work = d.join("work");
+        cfg.variant_patches = d.join("patches");
+        cfg.matrix_tsv = crate::config::DataFile::file("SHARUKHAN_MATRIX", "permutations.tsv", d.join("m.tsv"));
+        cfg.variants_file = crate::config::DataFile::file("SHARUKHAN_VARIANTS", "variants.conf", d.join("v.conf"));
+        cfg.memory_db = db;
+        cfg.run_log_dir = d.join("logs");
+        cfg.ssh_key_dir = d.join("ssh");
+        cfg.set_guest_password(Some("test-only"));
+        // a patch that applies to no base: an `until` on tree's group is
+        // deferred in phase 1 (when the tree exists) and still undecidable in
+        // phase 2
+        std::fs::create_dir_all(&cfg.variant_patches).unwrap();
+        std::fs::write(cfg.variant_patches.join("poi-2.8.patch"), NO_BASE_PATCH).unwrap();
+        (cfg, c)
+    }
+
+    /// (a) An undecidable `until` whose decision tree is missing is no case
+    /// a fetch can change: it stops the run in phase 1, before the idle and
+    /// disk gates, with no job and no fetch.
+    #[test]
+    fn an_undecidable_until_on_a_missing_tree_stops_in_phase_1() {
+        let d = crate::safepath::test_base().join(format!("shk-undecided-{}", std::process::id()));
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (cfg, c) = run_fixture(&d, tsv, &v, &d.join("no-tree"));
+        let (mut idled, mut admitted) = (0, 0);
+        let mut idle = || {
+            idled += 1;
+            Ok(())
+        };
+        let mut disk = || {
+            admitted += 1;
+            Ok(())
+        };
+        let e = run_gated(&cfg, &opts(false), &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(e.contains("cannot be decided"), "{e}");
+        assert_eq!((idled, admitted), (0, 0), "phase 1 stopped it");
+        assert!(job::list(&c, false).unwrap().is_empty(), "no job");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A patch that does not apply to a CURRENT tree is no case a fetch can
+    /// change: phase 1 asks the remote, finds origin/5.0 current and stops
+    /// at once - no wait, no job, no fetch. (A stale tree is deferred:
+    /// the_authoritative_fetch_comes_after_the_idle_gate and
+    /// the_run_entry_refresh_makes_a_stale_root_answer_for_the_new_base.)
+    #[test]
+    fn a_broken_patch_on_a_current_tree_stops_in_phase_1() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("curtree");
+        assert!(std::process::Command::new("git").arg("-C").arg(&tmp).args(["fetch", "-q", "origin"]).status().unwrap().success());
+        let d = tmp.with_extension("cfgdir");
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (cfg, c) = run_fixture(&d, tsv, &v, &tmp);
+        let fetch_head = tmp.join(".git/FETCH_HEAD");
+        let stamp = std::fs::metadata(&fetch_head).unwrap().modified().unwrap();
+        let mut waited = false;
+        let mut idle = || {
+            waited = true;
+            Ok(())
+        };
+        let mut disk = || Ok(());
+        let e = run_gated(&cfg, &opts(false), &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(e.contains("cannot be decided") && e.contains("origin/5.0 is current; the patch itself does not apply"), "{e}");
+        assert!(!waited, "it waited");
+        assert!(job::list(&c, false).unwrap().is_empty(), "no job");
+        assert_eq!(std::fs::metadata(&fetch_head).unwrap().modified().unwrap(), stamp, "it fetched");
+        rm_all(&[&tmp, &remote, &other, &d]);
+    }
+
+    /// A stale clone for phase 1 tests: `stale_origin_root` with the
+    /// exclusion `until=kernel:6.12.109-7.ph5` (base B plus its patch) on m03,
+    /// built from the root as subrelease 90.
+    fn stale_sr90(name: &str) -> (PathBuf, PathBuf, PathBuf, Config, Vec<crate::matrix::Permutation>, PathBuf) {
+        use crate::build::tests::{patch_of, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root(name);
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 90\n";
+        let rows = crate::matrix::parse(tsv, "test").unwrap();
+        let mut cfg = Config::for_test(&tmp);
+        cfg.subrelease = Some(90);
+        cfg.build_root = tmp.join("no-build-root");
+        cfg.variant_patches = patch_of(&tmp).parent().unwrap().to_path_buf();
+        let vfile = tmp.with_extension("v.conf");
+        std::fs::write(
+            &vfile,
+            format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{} decided=2026-12-27 until=kernel:6.12.109-7.ph5 # owner decision\n", rows[0].iso_key()),
+        )
+        .unwrap();
+        cfg.variants_file = crate::config::DataFile::file("SHARUKHAN_VARIANTS", "variants.conf", vfile.clone());
+        (tmp, remote, other, cfg, rows, vfile)
+    }
+
+    fn git_in(t: &std::path::Path, a: &[&str]) {
+        let o = std::process::Command::new("git").arg("-C").arg(t).args(a).output().unwrap();
+        assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn precheck(cfg: &Config, rows: &[crate::matrix::Permutation]) -> (Result<Vec<crate::exclusion::Decision>, String>, Vec<String>) {
+        let mut said = Vec::new();
+        let r = crate::exclusion::precheck_for_run(cfg, rows, rows, &mut |m| said.push(m.to_string()));
+        (r, said)
+    }
+
+    /// (12a) A read-tree failure - the clone has no origin/5.0 at all while
+    /// its remote has 5.0 - is deferred in phase 1 and decided once the
+    /// refresh fetched the ref.
+    #[test]
+    fn a_missing_origin_ref_is_deferred_and_decided_after_the_refresh() {
+        let (tmp, remote, other, cfg, rows, vfile) = stale_sr90("noref");
+        git_in(&tmp, &["update-ref", "-d", "refs/remotes/origin/5.0"]);
+        let e = crate::exclusion::row_kernel_nevr(&cfg, &rows[0]).unwrap_err();
+        assert!(e.contains("read-tree"), "{e}");
+        let (r, said) = precheck(&cfg, &rows);
+        let pre = r.unwrap();
+        assert!(matches!(pre[0].state, crate::exclusion::State::Undecided(_)), "{:?}", pre[0].state);
+        assert!(said.iter().any(|m| m.contains("deferred")), "{said:?}");
+        let _ = refresh_for_run(&cfg, &rows, false, &mut |_| {});
+        let after = crate::exclusion::load_for_run(&cfg, &rows, &rows, &mut |_| {}).unwrap();
+        assert_eq!(after[0].state, crate::exclusion::State::InForce);
+        crate::build::tests::rm_all(&[&tmp, &remote, &other]);
+        let _ = std::fs::remove_file(&vfile);
+    }
+
+    /// A stale base without the kernel directory: origin/5.0 at a commit
+    /// with no SPECS/linux (not a patch error).
+    fn drop_the_kernel_locally(tmp: &std::path::Path) {
+        git_in(tmp, &["rm", "-q", "-r", "SPECS/linux"]);
+        git_in(tmp, &["commit", "-q", "-m", "no kernel"]);
+        git_in(tmp, &["update-ref", "refs/remotes/origin/5.0", "HEAD"]);
+    }
+
+    /// (12b) A kernel-directory error on a stale tree is deferred too.
+    #[test]
+    fn a_kernel_dir_error_on_a_stale_tree_is_deferred() {
+        let (tmp, remote, other, mut cfg, rows, vfile) = stale_sr90("nokdir");
+        cfg.variant_patches = tmp.join("no-patches");
+        drop_the_kernel_locally(&tmp);
+        let e = crate::exclusion::row_kernel_nevr(&cfg, &rows[0]).unwrap_err();
+        assert!(!e.starts_with("git apply") && !e.contains("read-tree"), "{e}");
+        let (r, said) = precheck(&cfg, &rows);
+        assert!(matches!(r.unwrap()[0].state, crate::exclusion::State::Undecided(_)));
+        assert!(said.iter().any(|m| m.contains("deferred")), "{said:?}");
+        crate::build::tests::rm_all(&[&tmp, &remote, &other]);
+        let _ = std::fs::remove_file(&vfile);
+    }
+
+    /// (12c) The same error on a CURRENT tree (its remote is at that commit
+    /// too) stops phase 1: a fetch cannot change it.
+    #[test]
+    fn a_kernel_dir_error_on_a_current_tree_stops_in_phase_1() {
+        let (tmp, remote, other, mut cfg, rows, vfile) = stale_sr90("curkdir");
+        cfg.variant_patches = tmp.join("no-patches");
+        drop_the_kernel_locally(&tmp);
+        git_in(&tmp, &["push", "-q", "-f", "origin", "HEAD:5.0"]);
+        git_in(&tmp, &["fetch", "-q", "origin"]);
+        let (r, said) = precheck(&cfg, &rows);
+        let e = r.unwrap_err();
+        assert!(e.contains("cannot be decided") && e.contains("origin/5.0 is current; a fetch cannot change this"), "{e}");
+        assert!(!said.iter().any(|m| m.contains("deferred")), "{said:?}");
+        crate::build::tests::rm_all(&[&tmp, &remote, &other]);
+        let _ = std::fs::remove_file(&vfile);
+    }
+
+    /// (12-3) Phase 1 says only problems and deferrals; the verdicts (in
+    /// force, ended) come from the authoritative pass.
+    #[test]
+    fn phase_1_prints_no_verdicts_and_phase_2_does() {
+        let (tmp, remote, other, mut cfg, rows, vfile) = stale_sr90("quiet");
+        git_in(&tmp, &["fetch", "-q", "origin"]);
+        // one in force (no until), one ended (the kernel is not 6.0.0-1)
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 90\n\
+                   m04 full 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 90\n";
+        let rows2 = crate::matrix::parse(tsv, "test").unwrap();
+        std::fs::write(
+            &vfile,
+            format!(
+                "[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{} decided=2026-12-27 # owner decision\n{} decided=2026-12-27 until=kernel:6.0.0-1.ph5 # owner decision\n",
+                rows2[0].iso_key(),
+                rows2[1].iso_key()
+            ),
+        )
+        .unwrap();
+        cfg.variants_file = crate::config::DataFile::file("SHARUKHAN_VARIANTS", "variants.conf", vfile.clone());
+        let _ = rows;
+        let (r, said) = precheck(&cfg, &rows2);
+        r.unwrap();
+        assert!(!said.iter().any(|m| m.contains("excluded") || m.contains("has ended")), "{said:?}");
+        let mut said2 = Vec::new();
+        crate::exclusion::load_for_run(&cfg, &rows2, &rows2, &mut |m| said2.push(m.to_string())).unwrap();
+        assert!(said2.iter().any(|m| m.contains("excluded")) && said2.iter().any(|m| m.contains("has ended")), "{said2:?}");
+        crate::build::tests::rm_all(&[&tmp, &remote, &other]);
+        let _ = std::fs::remove_file(&vfile);
+    }
+
+    /// (13-1, 13-2, 12-4) The phase-2 fetch of an `until`'s decision tree
+    /// fails (a lock there; its remote answers ls-remote, so phase 1
+    /// deferred): the run stops before the decision, naming the tree, why
+    /// (the lock warning included) and the remedy; the job is FAILED, and the
+    /// fetch warning reached the job log (phase 2's output is teed there).
+    #[test]
+    fn a_failed_decision_tree_fetch_stops_the_run() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("teelog");
+        std::fs::write(tmp.join(".git/refs/remotes/origin/5.0.lock"), "").unwrap();
+        let d = tmp.with_extension("cfgdir");
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (cfg, c) = run_fixture(&d, tsv, &v, &tmp);
+        let log = d.join("run.log");
+        let mut o = opts(false);
+        o.log = Some(log.to_string_lossy().into_owned());
+        let (mut idle, mut disk) = (|| Ok(()), || Ok(()));
+        let e = run_gated(&cfg, &o, &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        let t = tmp.display().to_string();
+        assert!(e.contains(&format!("origin of {t} could not be refreshed")), "{e}");
+        assert!(e.contains("git lock present in") && e.contains("5.0.lock"), "{e}");
+        assert!(e.contains(&format!("refresh {t} yourself (git -C {t} fetch origin) and rerun")), "{e}");
+        assert!(!e.contains("cannot be decided"), "it decided on the stale ref: {e}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("[warn] fetching origin in") && text.contains("decisions on the refreshed trees"), "{text}");
+        assert!(text.contains("could not be refreshed"), "{text}");
+        let jobs = job::list(&c, false).unwrap();
+        assert!(jobs.len() == 1 && jobs[0].state == job::FAILED);
+        rm_all(&[&tmp, &remote, &other, &d]);
+    }
+
+    /// (14-2) An until tree first named in the last round is never fetched:
+    /// it counts as failed with that reason, and stops the run.
+    #[test]
+    fn an_until_tree_first_named_at_the_round_cap_stops_the_run() {
+        let base = crate::safepath::test_base().join(format!("shk-roundcap-{}", std::process::id()));
+        let tree = |i: usize| base.join(format!("t{i}"));
+        let mut round = 0;
+        let mut resolve = || {
+            round += 1;
+            vec![("m03".to_string(), (0..round).map(|i| (tree(i), "5.0".to_string())).collect())]
+        };
+        let (_, _, failed) = refresh_until_stable(&mut resolve, &mut |_| {});
+        let last = tree(REFRESH_ROUNDS);
+        assert_eq!(failed, vec![(last.clone(), "not fetched: still changed after 3 refresh rounds".to_string())]);
+        let heads = crate::build::remote_heads;
+        let e = stale_decision_trees(&failed, &[(last.clone(), "5.0".into())], &[], &heads, &mut |_| {}).unwrap_err();
+        assert!(e.contains(&format!("origin of {} could not be refreshed (not fetched: still changed after 3 refresh rounds)", last.display())), "{e}");
+        assert!(stale_decision_trees(&failed, &[(tree(0), "5.0".into())], &[], &heads, &mut |_| {}).is_ok(), "a tree fetched in time does not stop it");
+    }
+
+    /// (15) A failed fetch of an until tree phase 1 did not defer:
+    /// one ls-remote decides. Current - one warning and the decision goes
+    /// on; stale (the remote moved since), or no answer - the run stops; a
+    /// tree phase 1 deferred stops without asking.
+    #[test]
+    fn a_failed_fetch_on_a_current_until_tree_continues_only_when_shown_current() {
+        use crate::build::tests::rm_all;
+        let (tmp, remote, other, cfg, rows, vfile) = stale_sr90("curfail");
+        git_in(&tmp, &["fetch", "-q", "origin"]);
+        // every fetch fails (it cannot write FETCH_HEAD); ls-remote still answers
+        std::fs::remove_file(tmp.join(".git/FETCH_HEAD")).unwrap();
+        std::fs::create_dir(tmp.join(".git/FETCH_HEAD")).unwrap();
+        let until = vec![(tmp.clone(), "5.0".to_string())];
+        let heads = crate::build::remote_heads;
+        let fetch = || crate::build::refresh_trees(&until, &mut |_| {});
+        // current: the warning, then the decision
+        let failed = fetch();
+        assert_eq!(failed.len(), 1, "the fetch fails");
+        let mut said = Vec::new();
+        stale_decision_trees(&failed, &until, &[], &heads, &mut |m| said.push(m.to_string())).unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with(&format!("[warn] fetch of {} failed (", tmp.display())) && said[0].ends_with("but origin/5.0 equals the remote head; deciding on it"), "{said:?}");
+        let x = crate::exclusion::load_for_run(&cfg, &rows, &rows, &mut |_| {}).unwrap();
+        assert_eq!(x[0].state, crate::exclusion::State::InForce);
+        // deferred by phase 1: stops without asking
+        let never = |_: &[(PathBuf, String)]| -> Vec<Option<String>> { panic!("asked the remote") };
+        assert!(stale_decision_trees(&failed, &until, &[tmp.clone()], &never, &mut |_| {}).unwrap_err().contains("could not be refreshed"));
+        // stale: the remote moved after the last fetch
+        std::fs::write(other.join("SPECS/linux/linux.spec"), "Name: linux\nVersion: 6.12.110\nRelease: 1%{?dist}\n").unwrap();
+        git_in(&other, &["commit", "-q", "-am", "base C"]);
+        git_in(&other, &["push", "-q", "origin", "5.0"]);
+        let failed = fetch();
+        let mut said = Vec::new();
+        let e = stale_decision_trees(&failed, &until, &[], &heads, &mut |m| said.push(m.to_string())).unwrap_err();
+        assert!(e.contains(&format!("refresh {} yourself", tmp.display())) && said.is_empty(), "{e} {said:?}");
+        // no answer: stops
+        git_in(&tmp, &["config", "remote.origin.url", &tmp.with_extension("gone.git").to_string_lossy()]);
+        let failed = fetch();
+        assert!(stale_decision_trees(&failed, &until, &[], &heads, &mut |_| {}).unwrap_err().contains("could not be refreshed"));
+        rm_all(&[&tmp, &remote, &other]);
+        let _ = std::fs::remove_file(&vfile);
+    }
+
+    /// (13-1) A failed fetch of a tree no `until` depends on (the common
+    /// tree) only warns: the run goes on to the decision (which then stops
+    /// on its own, undecidable patch).
+    #[test]
+    fn a_failed_fetch_of_a_non_decision_tree_only_warns() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("nondec");
+        let (ctree, cremote, cother) = stale_origin_root("nondec-common");
+        std::fs::write(ctree.join(".git/refs/remotes/origin/5.0.lock"), "").unwrap();
+        let d = tmp.with_extension("cfgdir");
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (mut cfg, c) = run_fixture(&d, tsv, &v, &tmp);
+        cfg.build_root = ctree.parent().unwrap().to_path_buf();
+        cfg.build_common = ctree.file_name().unwrap().to_string_lossy().into_owned();
+        let rows = crate::matrix::parse(tsv, "test").unwrap();
+        assert!(origin_refs_of(&cfg, &rows).iter().any(|(t, _)| *t == ctree), "the common tree is refreshed");
+        let log = d.join("run.log");
+        let mut o = opts(false);
+        o.log = Some(log.to_string_lossy().into_owned());
+        let (mut idle, mut disk) = (|| Ok(()), || Ok(()));
+        let e = run_gated(&cfg, &o, &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(e.contains("cannot be decided") && !e.contains("could not be refreshed"), "{e}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains(&format!("[warn] fetching origin in {}", ctree.display())), "{text}");
+        assert!(job::list(&c, false).unwrap()[0].state == job::FAILED);
+        rm_all(&[&tmp, &remote, &other, &ctree, &cremote, &cother, &d]);
+    }
+
+    /// (13-3) A remote that does not answer is no reason to defer: phase 1
+    /// stops at once - no wait, no job, no fetch.
+    #[test]
+    fn an_unreachable_remote_stops_in_phase_1() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("unreach");
+        git_in(&tmp, &["config", "remote.origin.url", &tmp.with_extension("gone.git").to_string_lossy()]);
+        let d = tmp.with_extension("cfgdir");
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (cfg, c) = run_fixture(&d, tsv, &v, &tmp);
+        let fh = tmp.join(".git/FETCH_HEAD");
+        let stamp = std::fs::metadata(&fh).unwrap().modified().unwrap();
+        let mut waited = false;
+        let mut idle = || {
+            waited = true;
+            Ok(())
+        };
+        let mut disk = || Ok(());
+        let e = run_gated(&cfg, &opts(false), &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(e.contains("cannot be decided") && e.contains(&format!("the remote of {} did not answer, so a refresh cannot help now", tmp.display())), "{e}");
+        assert!(!waited, "it waited");
+        assert!(job::list(&c, false).unwrap().is_empty(), "no job");
+        assert_eq!(std::fs::metadata(&fh).unwrap().modified().unwrap(), stamp, "it fetched");
+        rm_all(&[&tmp, &remote, &other, &d]);
+    }
+
+    /// A missing guest password stops a real run in phase 1: no wait, no
+    /// fetch, no job.
+    #[test]
+    fn a_missing_guest_password_stops_in_phase_1() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("nopw");
+        let d = tmp.with_extension("cfgdir");
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let (mut cfg, c) = run_fixture(&d, tsv, "[variant 2.8]\nfix/poi-a\n[common]\n", &tmp);
+        cfg.set_guest_password(None);
+        let rev = || {
+            let o = std::process::Command::new("git").arg("-C").arg(&tmp).args(["rev-parse", "origin/5.0"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let before = rev();
+        let mut waited = false;
+        let mut idle = || {
+            waited = true;
+            Ok(())
+        };
+        let mut disk = || Ok(());
+        let e = run_gated(&cfg, &opts(false), &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(e.contains("MC_GUEST_PASSWORD is not set"), "{e}");
+        assert!(!waited, "it waited before the check");
+        assert_eq!(before, rev(), "it fetched");
+        assert!(job::list(&c, false).unwrap().is_empty(), "no job");
+        rm_all(&[&tmp, &remote, &other, &d]);
+    }
+
+    /// A job log that cannot be created once the job is claimed stops the run
+    /// with the reason and leaves the job FAILED, not running. A directory
+    /// takes the log's path from inside the liveness checks of a dead job
+    /// already on the books.
+    #[test]
+    fn an_unopenable_log_after_the_claim_leaves_the_job_failed() {
+        let d = crate::safepath::test_base().join(format!("shk-nolog-{}", std::process::id()));
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let (cfg, c) = run_fixture(&d, tsv, "[variant 2.8]\nfix/poi-a\n[common]\n", &d.join("no-tree"));
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead.id() as i32;
+        dead.wait().unwrap();
+        let stale = job::start(&c, "run", "old", dead_pid, "/dev/null").unwrap();
+        let log = d.join("run.log");
+        let mut o = opts(false);
+        o.log = Some(log.to_string_lossy().into_owned());
+        // a directory where the log goes: its creation after the claim fails
+        let live = |_: &job::Job| {
+            let _ = std::fs::create_dir(&log);
+            false
+        };
+        let (mut idle, mut disk) = (|| Ok(()), || Ok(()));
+        let e = run_gated(&cfg, &o, &mut Gates { idle: &mut idle, disk: &mut disk, live: &live }).unwrap_err();
+        assert!(e.contains("the job log") && e.contains("run.log"), "{e}");
+        let ours: Vec<_> = job::list(&c, false).unwrap().into_iter().filter(|j| j.id != stale).collect();
+        assert!(ours.len() == 1 && ours[0].state == job::FAILED, "{:?}", ours.iter().map(|j| &j.state).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (c) Phase 2's fetch comes after the idle gate: no ref has moved while
+    /// the run waits, and the tree is refreshed once it has.
+    #[test]
+    fn the_authoritative_fetch_comes_after_the_idle_gate() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("afteridle");
+        let d = tmp.with_extension("cfgdir");
+        // m03's until reads the stale root with a patch that applies to no
+        // base: deferred in phase 1, still undecidable in phase 2 after its fetch
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (cfg, c) = run_fixture(&d, tsv, &v, &tmp);
+        let rev = || {
+            let o = std::process::Command::new("git").arg("-C").arg(&tmp).args(["rev-parse", "origin/5.0"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let before = rev();
+        let mut at_idle = None;
+        let mut idle = || {
+            at_idle = Some(rev());
+            Ok(())
+        };
+        let mut disk = || Ok(());
+        let e = run_gated(&cfg, &opts(false), &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(e.contains("cannot be decided"), "{e}");
+        assert_eq!(at_idle.as_deref(), Some(before.as_str()), "a ref moved before the idle gate returned");
+        let o = std::process::Command::new("git").arg("-C").arg(&remote).args(["rev-parse", "5.0"]).output().unwrap();
+        assert_eq!(rev(), String::from_utf8_lossy(&o.stdout).trim(), "phase 2 refreshed the tree");
+        assert!(job::list(&c, true).unwrap().is_empty(), "no job stays running");
+        rm_all(&[&tmp, &remote, &other, &d]);
+    }
+
+    /// A dry run decides for good on the local trees: an undecidable `until`
+    /// fails it, as always, with no wait and no job.
+    #[test]
+    fn a_dry_run_fails_on_an_undecidable_until() {
+        let d = crate::safepath::test_base().join(format!("shk-dryundec-{}", std::process::id()));
+        let tsv = "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (cfg, c) = run_fixture(&d, tsv, &v, &d.join("no-tree"));
+        let mut waited = false;
+        let mut idle = || {
+            waited = true;
+            Ok(())
+        };
+        let mut disk = || Ok(());
+        let e = run_gated(&cfg, &opts(true), &mut Gates { idle: &mut idle, disk: &mut disk, live: &job::Job::is_live }).unwrap_err();
+        assert!(e.contains("cannot be decided"), "{e}");
+        assert!(!waited);
+        assert!(job::list(&c, false).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A second run that passes the live-job check while the first waits in
+    /// its idle gate is refused by the claim: the first claims before it
+    /// refreshes, and the second's claim re-checks atomically. The second
+    /// moves no ref.
+    #[test]
+    fn a_run_started_during_anothers_idle_wait_is_refused_at_the_claim() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (ta, ra, oa) = stale_origin_root("claim-a");
+        let (tb, rb, ob) = stale_origin_root("claim-b");
+        // A's fetch takes a few seconds, so its job is running while B claims
+        let g = |d: &std::path::Path, a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(a).status().unwrap().success());
+        g(&ta, &["config", "remote.origin.uploadpack", "sleep 4; git-upload-pack"]);
+        let d = ta.with_extension("cfgdir");
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n";
+        let key = crate::matrix::parse(tsv, "test").unwrap()[0].iso_key();
+        let v = format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{key} decided=2026-12-27 until=kernel:6.1.196-3.ph5 # owner decision\n");
+        let (cfg_a, c) = run_fixture(&d, tsv, &v, &ta);
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.photon_tree = tb.clone();
+        cfg_b.work = d.join("work-b");
+        let rev = |t: &std::path::Path| {
+            let o = std::process::Command::new("git").arg("-C").arg(t).args(["rev-parse", "origin/5.0"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let b_before = rev(&tb);
+        // a job of this process counts as live: both runs are in this process
+        let live = |j: &job::Job| j.pid.is_some_and(|p| crate::proc::alive(p as i32));
+        let db = cfg_a.memory_db.clone();
+        // both runs name the same log: B, refused at the claim, must not
+        // truncate the one A created
+        let log = d.join("shared.log");
+        let mut o = opts(false);
+        o.log = Some(log.to_string_lossy().into_owned());
+        let log_b = log.clone();
+        let mut b_thread = None;
+        let mut idle_a = || {
+            // B starts now: it passes the live-job check (A has not claimed)
+            // and waits in its own idle gate until A's job exists
+            let cfg_b = cfg_b.clone();
+            let db = db.clone();
+            let log_b = log_b.clone();
+            b_thread = Some(std::thread::spawn(move || {
+                let mut idle_b = || {
+                    let c = job::open_rw(&db).unwrap();
+                    for _ in 0..200 {
+                        if !job::list(&c, true).unwrap().is_empty() && log_b.is_file() {
+                            use std::io::Write;
+                            let mut f = std::fs::OpenOptions::new().append(true).open(&log_b).unwrap();
+                            writeln!(f, "A-WROTE-THIS").unwrap();
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err("A never claimed".to_string())
+                };
+                let mut disk_b = || Ok(());
+                let live = |j: &job::Job| j.pid.is_some_and(|p| crate::proc::alive(p as i32));
+                let mut o_b = opts(false);
+                o_b.log = Some(log_b.to_string_lossy().into_owned());
+                run_gated(&cfg_b, &o_b, &mut Gates { idle: &mut idle_b, disk: &mut disk_b, live: &live })
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(())
+        };
+        let mut disk_a = || Ok(());
+        let ea = run_gated(&cfg_a, &o, &mut Gates { idle: &mut idle_a, disk: &mut disk_a, live: &live }).unwrap_err();
+        let eb = b_thread.take().unwrap().join().unwrap().unwrap_err();
+        assert!(eb.contains("is still running") && eb.contains("refusing to start a second one"), "{eb}");
+        assert_eq!(b_before, rev(&tb), "B moved a ref");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("A-WROTE-THIS") && text.contains("failed before any row ran"), "B truncated A's log: {text}");
+        assert!(ea.contains("cannot be decided"), "{ea}");
+        let jobs = job::list(&c, false).unwrap();
+        assert!(jobs.len() == 1 && jobs[0].state == job::FAILED, "only A claimed, and it is closed: {}", jobs.len());
+        rm_all(&[&ta, &ra, &oa, &tb, &rb, &ob, &d]);
+    }
+
+    fn opts(dry_run: bool) -> RunOpts {
+        RunOpts {
+            only: None,
+            all: true,
+            dry_run,
+            keep: false,
+            settle: 0,
+            wait_idle: 0,
+            log: None,
+            allow_build: true,
+            lifecycle: None,
+            reuse_since: None,
+        }
+    }
+
+    /// A second `run` while a job is live is refused before it fetches
+    /// anything: its refresh would move the refs under the live job's builds.
+    #[test]
+    fn a_run_refused_for_a_live_job_moves_no_ref() {
+        use crate::build::tests::{rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("livejob");
+        let d = tmp.with_extension("cfgdir");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("m.tsv"), "m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi\n").unwrap();
+        std::fs::write(d.join("v.conf"), "[variant 2.8]\nfix/poi-a\n[common]\n").unwrap();
+        let db = d.join("memory.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(include_str!("../schema/memory.sql")).unwrap();
+        // a live sharukhan: argv[0] is what `proc::looks_like_sharukhan` reads
+        let mut live = std::process::Command::new("bash").args(["-c", "exec -a sharukhan sleep 60"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        job::start(&c, "run", "other", live.id() as i32, "/dev/null").unwrap();
+        drop(c);
+        let mut cfg = Config::for_test(&tmp);
+        cfg.build_root = tmp.join("no-build-root");
+        cfg.matrix_tsv = crate::config::DataFile::file("SHARUKHAN_MATRIX", "permutations.tsv", d.join("m.tsv"));
+        cfg.variants_file = crate::config::DataFile::file("SHARUKHAN_VARIANTS", "variants.conf", d.join("v.conf"));
+        cfg.memory_db = db;
+        let rev = || {
+            let o = std::process::Command::new("git").arg("-C").arg(&tmp).args(["rev-parse", "origin/5.0"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let before = rev();
+        let e = cmd_run(&cfg, &opts(false)).unwrap_err();
+        let _ = live.kill();
+        let _ = live.wait();
+        assert!(e.contains("is still running") && e.contains("refusing to start a second one"), "{e}");
+        assert_eq!(before, rev(), "a refused run moved origin/5.0");
+        rm_all(&[&tmp, &remote, &other, &d]);
+    }
+
+    /// `run`'s entry refresh: a row's stale root is fetched once before the
+    /// exclusions are decided, so its NEVR is the new base's; a dry run only
+    /// names the stale ref and leaves it.
+    #[test]
+    fn the_run_entry_refresh_makes_a_stale_root_answer_for_the_new_base() {
+        use crate::build::tests::{patch_of, rm_all, stale_origin_root};
+        let (tmp, remote, other) = stale_origin_root("runentry");
+        let tsv = "# id iso poi stig fs mode variant doc expect canister net firmware subrelease\n\
+                   m03 minimal 2.8 no ext4 ks none pass pass prebuilt v4-dhcp-untag efi 90\n";
+        let rows = crate::matrix::parse(tsv, "test").unwrap();
+        let mut cfg = Config::for_test(&tmp);
+        cfg.subrelease = Some(90);
+        cfg.build_root = tmp.join("no-build-root");
+        cfg.variant_patches = patch_of(&tmp).parent().unwrap().to_path_buf();
+        let rev = || {
+            let o = std::process::Command::new("git").arg("-C").arg(&tmp).args(["rev-parse", "origin/5.0"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let before = rev();
+        assert!(crate::exclusion::row_kernel_nevr(&cfg, &rows[0]).is_err(), "the patch for B must not apply to stale A");
+        // phase 1 defers the until on the stale, existing root; phase 2
+        // decides it after the refresh
+        let vfile = tmp.with_extension("v.conf");
+        std::fs::write(
+            &vfile,
+            format!("[variant 2.8]\nfix/poi-a\n[common]\n[excluded groups]\n{} decided=2026-12-27 until=kernel:6.12.109-7.ph5 # owner decision\n", rows[0].iso_key()),
+        )
+        .unwrap();
+        cfg.variants_file = crate::config::DataFile::file("SHARUKHAN_VARIANTS", "variants.conf", vfile.clone());
+        let mut notes = Vec::new();
+        let pre = crate::exclusion::precheck_for_run(&cfg, &rows, &rows, &mut |m| notes.push(m.to_string())).unwrap();
+        assert!(matches!(pre[0].state, crate::exclusion::State::Undecided(_)), "{:?}", pre[0].state);
+        assert!(notes.iter().any(|m| m.contains("deferred")), "{notes:?}");
+        let mut said = Vec::new();
+        let _ = refresh_for_run(&cfg, &rows, true, &mut |m| said.push(m.to_string()));
+        assert!(said.len() == 1 && said[0].contains("is behind its remote"), "{said:?}");
+        assert_eq!(before, rev(), "a dry run moved the ref");
+        said.clear();
+        let _ = refresh_for_run(&cfg, &rows, false, &mut |m| said.push(m.to_string()));
+        assert!(said.is_empty(), "{said:?}");
+        assert_ne!(before, rev());
+        assert_eq!(crate::exclusion::row_kernel_nevr(&cfg, &rows[0]).unwrap(), "6.12.109-7.ph5");
+        let after = crate::exclusion::load_for_run(&cfg, &rows, &rows, &mut |_| {}).unwrap();
+        assert_eq!(after[0].state, crate::exclusion::State::InForce);
+        rm_all(&[&tmp, &remote, &other]);
+        let _ = std::fs::remove_file(&vfile);
+    }
     use super::*;
 
     #[test]
