@@ -4178,16 +4178,40 @@ fn merged_params(common: &serde_json::Value, release: &serde_json::Value) -> ser
 /// a file by its bytes, a directory by its sorted relative paths and their
 /// bytes; relative to the common tree, or absolute as it is), and the
 /// toolchain lists. None only when one of them cannot be read.
-fn builder_code_hash(common: &Path, params: &serde_json::Value) -> Option<String> {
-    let pb = common.join("support/package-builder");
-    let mut files: Vec<(String, PathBuf)> = crate::build::find_files_rec(&pb, "", "")
-        .into_iter()
-        .filter_map(|f| {
+fn builder_code_hash(common: &Path, release: &Path, params: &serde_json::Value) -> Option<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    // the package builder and the spec checker build.py imports
+    for dir in ["support/package-builder", "support/spec-checker"] {
+        let d = common.join(dir);
+        files.extend(crate::build::find_files_rec(&d, "", "").into_iter().filter_map(|f| {
             let r = f.strip_prefix(common).ok()?.to_string_lossy().into_owned();
-            let in_pb = f.strip_prefix(&pb).ok()?.to_string_lossy().into_owned();
-            (!in_pb.contains("__pycache__") && !in_pb.ends_with(".pyc") && !in_pb.starts_with("tests/")).then_some((r, f))
-        })
-        .collect();
+            let inner = f.strip_prefix(&d).ok()?.to_string_lossy().into_owned();
+            (!inner.contains("__pycache__") && !inner.ends_with(".pyc") && !inner.starts_with("tests/")).then_some((r, f))
+        }));
+    }
+    // The build driver: build.py, the Makefile that runs it, the configs it
+    // merges, and its data. build.py reads common/data by globs and
+    // configurable names (packages_*.json, pkg-build-options, the OSS and
+    // distributed-build files, ...) and the release's common/data
+    // (kernel-deps.json): every file of both data directories is keyed.
+    for (tree, label, name) in [
+        (common, "common", "build.py"),
+        (common, "common", "Makefile"),
+        (common, "common", "build-config.json"),
+        (release, "release", "Makefile"),
+        (release, "release", "build-config.json"),
+    ] {
+        files.push((format!("{label}:{name}"), tree.join(name)));
+    }
+    for (tree, label) in [(common, "common"), (release, "release")] {
+        let d = tree.join("common/data");
+        if d.is_dir() {
+            for f in crate::build::find_files_rec(&d, "", "") {
+                let r = f.strip_prefix(tree).ok()?.to_string_lossy().into_owned();
+                files.push((format!("{label}:{r}"), f));
+            }
+        }
+    }
     if let Some(m) = params["copy-to-sandbox"].as_object() {
         for v in m.values() {
             let src = v["src"].as_str()?;
@@ -4270,7 +4294,7 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
     if let Some(m) = rparams.as_object_mut() {
         m.remove("photon-subrelease");
     }
-    let Some(builder_code) = builder_code_hash(&common, &merged_params(cp, rp)) else {
+    let Some(builder_code) = builder_code_hash(&common, release, &merged_params(cp, rp)) else {
         c.say("  package store: not used - the package builder's code cannot be read");
         return None;
     };
@@ -5278,6 +5302,14 @@ mod tests {
         std::fs::create_dir_all(common.join("common/data")).unwrap();
         std::fs::write(common.join("support/package-builder/constants.py"), "x").unwrap();
         std::fs::write(common.join("common/data/builder-pkg-preq.json"), "{}").unwrap();
+        for f in ["build.py", "Makefile", "build-config.json"] {
+            std::fs::write(common.join(f), f).unwrap();
+        }
+        let rel = t.join("release");
+        std::fs::create_dir_all(rel.join("common/data")).unwrap();
+        for f in ["Makefile", "build-config.json", "common/data/kernel-deps.json"] {
+            std::fs::write(rel.join(f), f).unwrap();
+        }
         std::fs::create_dir_all(common.join("tools/dir/sub")).unwrap();
         std::fs::write(common.join("tools/dir/a"), "a").unwrap();
         std::fs::write(common.join("tools/dir/sub/b"), "b").unwrap();
@@ -5285,14 +5317,14 @@ mod tests {
         std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
         std::fs::write(&abs, "1").unwrap();
         let cp = serde_json::json!({"copy-to-sandbox": {"d": {"src": "tools/dir"}, "h": {"src": abs.to_str().unwrap()}}});
-        let base = builder_code_hash(&common, &merged_params(&cp, &serde_json::json!({}))).expect("a directory and an absolute path are keyed");
+        let base = builder_code_hash(&common, &rel, &merged_params(&cp, &serde_json::json!({}))).expect("a directory and an absolute path are keyed");
         // a file inside the directory
         std::fs::write(common.join("tools/dir/sub/b"), "B").unwrap();
-        let dir_changed = builder_code_hash(&common, &cp).unwrap();
+        let dir_changed = builder_code_hash(&common, &rel, &cp).unwrap();
         assert_ne!(dir_changed, base);
         // the absolute file
         std::fs::write(&abs, "2").unwrap();
-        let abs_changed = builder_code_hash(&common, &cp).unwrap();
+        let abs_changed = builder_code_hash(&common, &rel, &cp).unwrap();
         assert_ne!(abs_changed, dir_changed);
         // the release config's entries merge into the common ones (build.py's
         // merge_dicts: a dict recursively), and one it names again wins
@@ -5300,13 +5332,13 @@ mod tests {
         let rp = serde_json::json!({"copy-to-sandbox": {"o": {"src": "tools/other"}}});
         let merged = merged_params(&cp, &rp);
         assert_eq!(merged["copy-to-sandbox"].as_object().unwrap().len(), 3, "{merged}");
-        let over = builder_code_hash(&common, &merged).unwrap();
+        let over = builder_code_hash(&common, &rel, &merged).unwrap();
         assert_ne!(over, abs_changed);
         std::fs::write(common.join("tools/other"), "O").unwrap();
-        let over2 = builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap();
+        let over2 = builder_code_hash(&common, &rel, &merged_params(&cp, &rp)).unwrap();
         assert_ne!(over2, over, "the release's own entry is keyed");
         std::fs::write(common.join("tools/dir/a"), "A").unwrap();
-        assert_ne!(builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap(), over2, "and the common ones still are");
+        assert_ne!(builder_code_hash(&common, &rel, &merged_params(&cp, &rp)).unwrap(), over2, "and the common ones still are");
         let swap = merged_params(&cp, &serde_json::json!({"copy-to-sandbox": {"d": {"src": "tools/other"}}}));
         assert_eq!(swap["copy-to-sandbox"]["d"]["src"], "tools/other", "a named entry is replaced");
         // a list replaces, as merge_dicts does
@@ -5314,12 +5346,60 @@ mod tests {
         assert_eq!(lists, serde_json::json!({"l": [3], "x": {"a": 1, "b": 3}}));
         // unreadable: no key
         let gone = serde_json::json!({"copy-to-sandbox": {"x": {"src": "tools/missing"}}});
-        assert!(builder_code_hash(&common, &gone).is_none());
+        assert!(builder_code_hash(&common, &rel, &gone).is_none());
+        // the build driver: a byte of build.py, the Makefiles, the configs,
+        // any data file of either tree (one build.py reads by glob too)
+        let now = builder_code_hash(&common, &rel, &cp).unwrap();
+        let mut seen = vec![now.clone()];
+        for (tree, f) in [(&common, "build.py"), (&common, "Makefile"), (&common, "build-config.json"), (&common, "common/data/packages_new.json"), (&rel, "Makefile"), (&rel, "build-config.json"), (&rel, "common/data/kernel-deps.json")] {
+            std::fs::write(tree.join(f), format!("{f} changed")).unwrap();
+            let k = builder_code_hash(&common, &rel, &cp).unwrap();
+            assert!(!seen.contains(&k), "{f} is keyed");
+            seen.push(k);
+        }
+        // a build driver file that cannot be read: no key
+        std::fs::remove_file(common.join("build.py")).unwrap();
+        assert!(builder_code_hash(&common, &rel, &cp).is_none());
         let _ = std::fs::remove_dir_all(&t);
     }
 
     /// The plan driver over a stand-in package builder: what it reports
     /// for a build config, a release override and make variables.
+    /// Source and debuginfo RPMs turn the store off, each switch read as
+    /// build.py reads it: a make variable through strtobool, else int() of
+    /// the merged config value; a value build.py fails on counts as on.
+    #[test]
+    fn source_or_debuginfo_rpms_turn_the_store_off() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-srcdbg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let msg = "source/debuginfo RPMs requested";
+        let off = |rp: serde_json::Value, env: &[(&str, &str)]| plan_driver_out(&t, rp, env).off.iter().any(|o| o == msg);
+        assert!(!off(serde_json::json!({}), &[]), "both off, no list");
+        assert!(!off(serde_json::json!({}), &[("BUILD_SRC_RPM", "0"), ("BUILD_DBGINFO_RPM", "no")]));
+        assert!(!off(serde_json::json!({}), &[("BUILD_SRC_RPM", "")]), "an empty make variable is skipped");
+        for rp in [
+            serde_json::json!({"build-src-rpm": true}),
+            serde_json::json!({"build-src-rpm": 1}),
+            serde_json::json!({"build-src-rpm": "1"}),
+            serde_json::json!({"build-dbginfo-rpm": true}),
+            serde_json::json!({"build-dbginfo-rpm-list": ["glibc"]}),
+            serde_json::json!({"build-src-rpm": "true"}), // int() fails in build.py
+            serde_json::json!({"build-src-rpm": null}),
+        ] {
+            assert!(off(rp.clone(), &[]), "{rp}");
+        }
+        for env in [("BUILD_SRC_RPM", "yes"), ("BUILD_SRC_RPM", "enable"), ("BUILD_DBGINFO_RPM", "1"), ("BUILD_DBGINFO_RPM", "On"), ("BUILD_SRC_RPM", "bogus")] {
+            assert!(off(serde_json::json!({}), &[env]), "{env:?}");
+        }
+        // a make variable wins over the config, as in build.py
+        assert!(!off(serde_json::json!({"build-src-rpm": true}), &[("BUILD_SRC_RPM", "false")]));
+        let mut ctx = crate::pkgstore::KeyCtx::default();
+        let out = plan_driver_out(&t, serde_json::json!({"build-dbginfo-rpm": true}), &[]);
+        let vars = ("5.0".to_string(), "x86_64".to_string(), String::new());
+        assert_eq!(apply_plan(&mut ctx, "base", &vars, &out).unwrap_err(), msg);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
     fn plan_driver_out(t: &Path, release_params: serde_json::Value, env: &[(&str, &str)]) -> crate::pkgstore::PlanOut {
         let pb = t.join("common/support/package-builder");
         std::fs::create_dir_all(&pb).unwrap();
@@ -5330,7 +5410,7 @@ mod tests {
         if !pb.join("PackageManager.py").exists() {
             std::fs::write(pb.join("PackageManager.py"), "class PackageManager:\n    def _createBuildImage(self, overwrite=False):\n        self._createSandboxBase(\n            overwrite=overwrite,\n            packagesToInstall=[\n                \"coreutils-selinux\",\n                \"shadow\",\n                \"rpm-build\",\n            ],\n        )\n").unwrap();
         }
-        std::fs::write(t.join("common/build-config.json"), serde_json::json!({"photon-build-param": {"pkg-build-options": "opts-a.json", "package-repo-url": "https://repo/$releasever/common"}}).to_string()).unwrap();
+        std::fs::write(t.join("common/build-config.json"), serde_json::json!({"photon-build-param": {"pkg-build-options": "opts-a.json", "package-repo-url": "https://repo/$releasever/common", "build-src-rpm": false, "build-dbginfo-rpm": 0, "build-dbginfo-rpm-list": []}}).to_string()).unwrap();
         std::fs::write(t.join("common/common/data/opts-a.json"), r#"{"llvm": {"macros": ["a"]}}"#).unwrap();
         std::fs::write(t.join("common/common/data/opts-b.json"), r#"{"llvm": {"macros": ["b"]}}"#).unwrap();
         let mut rp = serde_json::json!({"photon-dist-tag": ".ph5", "photon-release-version": "5.0", "photon-subrelease": "93"});

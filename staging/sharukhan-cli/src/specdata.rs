@@ -193,6 +193,7 @@ params = json.load(open(common_cfg)).get("photon-build-param", {}) if os.path.is
 params = merge_dicts(params, c["photon-build-param"])
 if os.environ.get("PHOTON_SUBRELEASE"):
     params["photon-subrelease"] = os.environ["PHOTON_SUBRELEASE"]
+pre = dict(params)
 for k, v in {"KAT_BUILD": "kat-build", "CANISTER_BUILD": "canister-build", "ACVP_BUILD": "acvp-build",
              "BUILD_SRC_RPM": "build-src-rpm", "BUILD_DBGINFO_RPM": "build-dbginfo-rpm", "RPMCHECK": "rpm-check-flag",
              "RESUME_BUILD": "resume-build", "REBUILD": "rebuild", "PKG_BUILD_OPTIONS": "pkg-build-options",
@@ -213,6 +214,26 @@ for k, why in (("bootstrap-repo-path", "a bootstrap repository is enabled"), ("p
                ("resume-build", "resume-build reuses half-built trees"), ("rebuild", "rebuild mode"), ("toolchain-bootstrap", "toolchain bootstrap mode")):
     if params.get(k) and str(params.get(k)).strip().lower() not in ("0", "false", "no", ""):
         print("OFF " + why)
+# source and debuginfo RPMs: the store carries neither the SRPM nor the
+# choice of debuginfo outputs. Read as build.py reads them: a non-empty
+# make variable through CommandUtils.strtobool, else int() of the config
+# value; anything build.py would fail on counts as requested.
+def build_py_flag(env, key):
+    v = os.environ.get(env)
+    if v:
+        s = v.lower()
+        if s in ("y", "yes", "t", "true", "on", "1", "enable"):
+            return 1
+        if s in ("n", "no", "f", "false", "off", "0", "disable"):
+            return 0
+        raise ValueError(v)
+    return int(pre[key])
+try:
+    srcdbg = build_py_flag("BUILD_SRC_RPM", "build-src-rpm") or build_py_flag("BUILD_DBGINFO_RPM", "build-dbginfo-rpm") or bool(pre.get("build-dbginfo-rpm-list"))
+except Exception:
+    srcdbg = True
+if srcdbg:
+    print("OFF source/debuginfo RPMs requested")
 if any(k.startswith("srp-signing") for k in params):
     print("OFF signing is configured (signing_* macros)")
 for k in sorted(params):
