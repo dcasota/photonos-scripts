@@ -1188,6 +1188,7 @@ fn spec_fixup(c: &mut Ctx, f: Fixup) -> Result<(), String> {
         ),
         Fixup::OpenJdkWsl2 => return openjdk_wsl2(c),
         Fixup::SpecBlankLines => return spec_blank_lines(c),
+        Fixup::PackageBuilderInputsAtInfo => return builder_inputs_at_info(c),
     };
     // A spec fixup applies to every copy of the spec: the subrelease copies
     // (SPECS/90/python3) are what a pinned subrelease builds, and a fixup
@@ -1225,6 +1226,126 @@ fn spec_fixup(c: &mut Ctx, f: Fixup) -> Result<(), String> {
     }
     if fixed == 0 {
         c.skip(f.as_str(), "already correct in this tree");
+    }
+    Ok(())
+}
+
+/// The package builder's file that lists each build's installed set.
+pub(crate) const INPUTS_RECORD_FILE: &str = "support/package-builder/PackageBuilder.py";
+/// The line [`Fixup::PackageBuilderInputsAtInfo`] adds (after its indent).
+const INPUTS_RECORD_LINE: &str = "self.logger.info(response)  # sharukhan: package-builder-inputs-at-info";
+
+/// Where the package builder's final-build-inputs record stands in a
+/// PackageBuilder.py.
+#[derive(Debug, PartialEq)]
+pub(crate) enum InputsRecord {
+    /// the info record follows the listing
+    AtInfo,
+    /// the listing is there, unrecorded at info: the text with the record
+    Fixable(String),
+    /// the expected code is not there (or not exactly once)
+    NotFound,
+}
+
+/// Find, by content, PackageBuilder's one listing of the sandbox's
+/// installed set:
+///
+/// ```text
+/// response = tdnf.run(
+///     args=["list", "--installed", "--disablerepo=*", "-j"],
+///     errMsg="Listing final build inputs",
+/// )
+/// inputRPMS = tdnf.processInstalled(response)
+/// ```
+///
+/// TDNF.run logs that output at debug only (`logfn`: `self.logger.debug`).
+/// The fixup adds one `self.logger.info(response)` right after it, at the
+/// same indent, into the same per-build logger: the same text, at info.
+pub(crate) fn inputs_record(text: &str) -> InputsRecord {
+    const SHAPE: [&str; 5] = [
+        "response = tdnf.run(",
+        "args=[\"list\", \"--installed\", \"--disablerepo=*\", \"-j\"],",
+        "errMsg=\"Listing final build inputs\",",
+        ")",
+        "inputRPMS = tdnf.processInstalled(response)",
+    ];
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at: Vec<usize> = (0..lines.len().saturating_sub(SHAPE.len() - 1))
+        .filter(|&i| SHAPE.iter().enumerate().all(|(k, s)| lines[i + k].trim() == *s))
+        .collect();
+    let [i] = at[..] else {
+        return InputsRecord::NotFound;
+    };
+    let last = i + SHAPE.len() - 1;
+    if lines.get(last + 1).map(|l| l.trim()) == Some(INPUTS_RECORD_LINE) {
+        return InputsRecord::AtInfo;
+    }
+    // the rest of the file must not carry the record elsewhere
+    if text.contains(INPUTS_RECORD_LINE) {
+        return InputsRecord::NotFound;
+    }
+    let l = lines[last];
+    let indent = &l[..l.len() - l.trim_start().len()];
+    let mut out = String::with_capacity(text.len() + 100);
+    for (k, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if k == last {
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{indent}{INPUTS_RECORD_LINE}\n"));
+        }
+    }
+    InputsRecord::Fixable(out)
+}
+
+/// The text before [`Fixup::PackageBuilderInputsAtInfo`]: `text` with its
+/// record line taken out, when that is exactly what the fixup added (the
+/// fixup applied to the result gives `text` back). None otherwise.
+pub(crate) fn undo_inputs_fixup(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].trim() == INPUTS_RECORD_LINE).collect();
+    let [i] = at[..] else { return None };
+    let undone: String = lines.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, l)| *l).collect();
+    match inputs_record(&undone) {
+        InputsRecord::Fixable(again) if again == text => Some(undone),
+        _ => None,
+    }
+}
+
+/// Whether the tree's PackageBuilder.py differs from HEAD by the inputs
+/// fixup and nothing else: the fixup undone in memory is HEAD's blob.
+pub(crate) fn inputs_fixup_only(tree: &Path) -> bool {
+    let Ok(now) = fs::read_to_string(tree.join(INPUTS_RECORD_FILE)) else { return false };
+    let Some(undone) = undo_inputs_fixup(&now) else { return false };
+    let head = Command::new("git").arg("-C").arg(tree).args(["show", &format!("HEAD:{INPUTS_RECORD_FILE}")]).output();
+    matches!(head, Ok(o) if o.status.success() && o.stdout == undone.as_bytes())
+}
+
+/// [`Fixup::PackageBuilderInputsAtInfo`]: logging only; no build input
+/// changes. Without it (pattern not found) the package store is off for
+/// the build ([`pkgstore_open`] checks the tree as the build runs it).
+fn builder_inputs_at_info(c: &mut Ctx) -> Result<(), String> {
+    let name = crate::buildmode::Fixup::PackageBuilderInputsAtInfo.as_str();
+    let path = c.spec.tree(Tree::Common).join(INPUTS_RECORD_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        c.skip(name, "PackageBuilder.py not in this tree; the package store is off for this build");
+        return Ok(());
+    };
+    match inputs_record(&text) {
+        InputsRecord::AtInfo => c.skip(name, "already at info"),
+        InputsRecord::NotFound => c.skip(
+            name,
+            "pattern not found (PackageBuilder's \"Listing final build inputs\" listing); the package store is off for this build",
+        ),
+        InputsRecord::Fixable(out) => {
+            if c.dry {
+                c.say(&format!("  would fix {INPUTS_RECORD_FILE}: log the final build inputs at info"));
+            } else {
+                fs::write(&path, out).map_err(|e| format!("{}: {e}", path.display()))?;
+                c.say(&format!("  fixed {INPUTS_RECORD_FILE}: log the final build inputs at info (logging only)"));
+            }
+        }
     }
     Ok(())
 }
@@ -3903,6 +4024,11 @@ restored from the kernel store or left by an earlier phase A",
     let _ = fs::write(&marker, "");
     let (mut prev_rc, mut prev_progress) = (i32::MIN, u64::MAX);
     let mut attempt_start = std::time::SystemTime::now();
+    // The package store files what this build made in any attempt: a
+    // package built in a failed attempt and skipped by the next is filed
+    // too. Each spec is still judged by its own build start (its LOGS dir).
+    let build_start = attempt_start;
+    let mut pkgstore = if target == "image" { pkgstore_open(c, &release) } else { None };
 
     for attempt in 1..=MAKE_ATTEMPTS {
         if attempt > 1 {
@@ -3940,6 +4066,9 @@ restored from the kernel store or left by an earlier phase A",
             ));
             let mut prc = 0;
             for p in &prebuild {
+                if let Some(ps) = pkgstore.as_mut() {
+                    pkgstore_lookup(c, ps, &release, &stage, std::slice::from_ref(p));
+                }
                 prc = crate::builder::make_command(&release, &[&jflag, p.as_str(), &threads], &mut |l| c.say(l))?
                     .status()
                     .map_err(|e| format!("running the pre-build of {p}: {e}"))?
@@ -3951,6 +4080,9 @@ restored from the kernel store or left by an earlier phase A",
                 }
             }
             if prc == 0 {
+                if let Some(ps) = pkgstore.as_mut() {
+                    pkgstore_file(c, ps, &release, &stage, build_start);
+                }
                 let left = crate::bootstrap::retire(&stage, &mut |l| c.say(l))?;
                 if !left.is_empty() {
                     return Err(format!(
@@ -3974,6 +4106,10 @@ restored from the kernel store or left by an earlier phase A",
                 prev_progress = progress;
                 continue;
             }
+        }
+        if let Some(ps) = pkgstore.as_mut() {
+            let names = image_make_targets(&c.spec.tree(Tree::Common), c.spec.img);
+            pkgstore_lookup(c, ps, &release, &stage, &names);
         }
         let img = format!("IMG_NAME={}", c.spec.img.as_str());
         let mut args: Vec<&str> = vec!["make", &jflag, target];
@@ -4023,6 +4159,9 @@ restored from the kernel store or left by an earlier phase A",
 
         if let Some(iso) = find_iso(&stage, &common_stage, &marker) {
             c.say(&format!("  built ISO: {}", iso.display()));
+            if let Some(ps) = pkgstore.as_mut() {
+                pkgstore_file(c, ps, &release, &stage, build_start);
+            }
             // The Azure variant: the installed system's console is the
             // target's serial port (azure.rs), set on the composed media.
             let azure = c.spec.injections.iter().find_map(|i| match i {
@@ -4055,6 +4194,600 @@ restored from the kernel store or left by an earlier phase A",
     Err("exhausted all 10 attempts without producing an ISO".into())
 }
 
+// ---------------------------------------------------------------------------
+// the package store (see pkgstore.rs)
+// ---------------------------------------------------------------------------
+
+/// What one build keeps for the package store between its makes.
+struct PkgStore {
+    session: crate::pkgstore::Session,
+    ctx: crate::pkgstore::KeyCtx,
+    store: PathBuf,
+    remote: Option<crate::pkgstore::Remote>,
+    repo_url: String,
+    snapshot_url: String,
+    /// the same with the consumed release's $releasever (ExtraBuildRequires)
+    repo_url_c: String,
+    snapshot_url_c: String,
+    filed: std::collections::BTreeSet<String>,
+    /// the parameters read from the config files; the plan driver's
+    /// effective ones (the make variables included) are hashed over them
+    base_params: String,
+    /// where the plan driver's package-builder logs go: outside the stage,
+    /// so a lookup is never mistaken for build progress (count_newer)
+    plan_logs: PathBuf,
+    /// $releasever, $basearch and SUBRELEASE in the repository URLs
+    url_vars: (String, String, String),
+    /// the published side as this build's first make began (see note_stamp)
+    make_stamp: Option<Result<String, String>>,
+    /// how the published side is read (tests inject their own)
+    stamp_fn: fn(&Path, &str, &str) -> Result<String, String>,
+    fetch_fn: fn(&Path, &str, &str) -> crate::pkgstore::Remote,
+    /// the stage as each make of this build began (after its lookups)
+    marks: Vec<crate::pkgstore::MakeMark>,
+}
+
+impl PkgStore {
+    fn cache(&self) -> PathBuf {
+        self.store.join(".remote")
+    }
+
+    fn consume_differs(&self) -> bool {
+        (&self.repo_url_c, &self.snapshot_url_c) != (&self.repo_url, &self.snapshot_url)
+    }
+
+    fn stamp_now(&self) -> Result<String, String> {
+        let a = (self.stamp_fn)(&self.cache(), &self.repo_url, &self.snapshot_url)?;
+        if !self.consume_differs() {
+            return Ok(a);
+        }
+        let b = (self.stamp_fn)(&self.cache(), &self.repo_url_c, &self.snapshot_url_c)?;
+        Ok(format!("{a}+{b}"))
+    }
+
+    /// Record the published side as a make begins: the build's first make
+    /// sets it, and any later one that reads otherwise spoils it for the rest
+    /// of the build (what is filed may come from any attempt).
+    fn note_stamp(&mut self, now: Result<String, String>) {
+        self.make_stamp = match self.make_stamp.take() {
+            None => Some(now),
+            Some(Ok(a)) if now.as_ref() == Ok(&a) => Some(Ok(a)),
+            Some(_) => Some(Err("it changed between this build's makes".into())),
+        };
+        // the cached candidates must be the ones the make begins with
+        if let (Some(r), Some(Ok(s))) = (&self.remote, &self.make_stamp) {
+            if r.stamp.as_ref() != Some(s) {
+                self.remote = None;
+            }
+        }
+    }
+}
+
+/// Whether the build runs the packages' %check (build.py: the build
+/// config's rpm-check-flag, or the make variable RPMCHECK). Those builds
+/// differ by more than a macro, and their results are not shared.
+///
+/// The package builder tests the flag by Python truth, and build.py stores
+/// a non-empty RPMCHECK that strtobool does not read as true as that very
+/// string - "0" included, which is truthy. So any non-empty RPMCHECK is check
+/// mode, and a config value is on when Python would call it true.
+fn rpm_check_on(common_params: &serde_json::Value, release_params: &serde_json::Value, env: Option<&str>) -> bool {
+    if env.is_some_and(|e| !e.is_empty()) {
+        return true;
+    }
+    let truthy = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Number(n) => n.as_f64().unwrap_or(1.0) != 0.0,
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+    };
+    // the release config's value replaces the common one (build.py merges)
+    match release_params.get("rpm-check-flag") {
+        Some(v) => truthy(v),
+        None => truthy(&common_params["rpm-check-flag"]),
+    }
+}
+
+fn json_file(p: &Path) -> serde_json::Value {
+    fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
+}
+
+/// build.py's merge_dicts: the release config's values over the common
+/// ones, a dict merged into a dict recursively, anything else (a list
+/// included) replacing what was there. The two are the values of one key
+/// (`photon-build-param`): one the release config lacks (Null) leaves the
+/// common value; a release dict over a common value that is not a dict
+/// (or missing) merges into {}, as merge_dicts replaces it with that dict.
+fn merged_params(common: &serde_json::Value, release: &serde_json::Value) -> serde_json::Value {
+    let r = match release {
+        serde_json::Value::Null => return common.clone(),
+        serde_json::Value::Object(r) => r,
+        other => return other.clone(),
+    };
+    let mut m = common.as_object().cloned().unwrap_or_default();
+    for (k, v) in r {
+        let next = match m.get(k) {
+            Some(old) if old.is_object() && v.is_object() => merged_params(old, v),
+            _ => v.clone(),
+        };
+        m.insert(k.clone(), next);
+    }
+    serde_json::Value::Object(m)
+}
+
+/// The build parameters that do not reach a package build: the ISO
+/// composer's (`poi-image`, `target`), the thread count, the log level, the
+/// scheduler server; `photon-subrelease` is keyed as the builder's
+/// `photon_subrelease` macro, and `pkg-build-options` by the content of the
+/// file in effect, per spec (its path is this root's). The plan driver skips the same names
+/// (specdata::PLAN_DRIVER).
+pub(crate) const PARAMS_NOT_KEYED: &[&str] = &["poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server", "pkg-build-options"];
+
+/// The build-config.json values that reach a package build: the common
+/// `photon-build-param` with the release's merged over it (build.py's
+/// merge_dicts), without [`PARAMS_NOT_KEYED`]. The files' other keys are
+/// paths of this root (photon-path, stage-path, ...) and are not keyed.
+fn config_params_key(cp: &serde_json::Value, rp: &serde_json::Value) -> String {
+    let mut m = merged_params(cp, rp);
+    if let Some(o) = m.as_object_mut() {
+        for k in PARAMS_NOT_KEYED {
+            o.remove(*k);
+        }
+    }
+    sha256::bytes(serde_json::to_string(&m).unwrap_or_default().as_bytes())
+}
+
+/// The package builder's own code, as it reaches a package build: every file
+/// of support/package-builder (no byte-code caches, no tests), what it
+/// copies into each sandbox (`copy-to-sandbox` of the merged parameters:
+/// a file by its bytes, a directory by its sorted relative paths and their
+/// bytes; relative to the common tree, or absolute as it is), and the
+/// toolchain lists. The build driver is keyed as code (build.py and the
+/// Makefiles); of the data, only what a package build reads (see below).
+/// build-config.json is not: its values reach the key as the merged,
+/// filtered parameters ([`config_params_key`] and the plan driver's
+/// PARAM lines). None only when one of them cannot be read.
+fn builder_code_hash(common: &Path, release: &Path, params: &serde_json::Value) -> Option<String> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    // the package builder, the spec checker build.py imports, and the spec
+    // generator the package stage runs (build.py RpmBuildTarget.__init__:
+    // generate-specs-from-templates.sh)
+    for dir in ["support/package-builder", "support/spec-checker", "support/spec-generator"] {
+        let d = common.join(dir);
+        files.extend(crate::build::find_files_rec(&d, "", "").into_iter().filter_map(|f| {
+            let r = f.strip_prefix(common).ok()?.to_string_lossy().into_owned();
+            let inner = f.strip_prefix(&d).ok()?.to_string_lossy().into_owned();
+            (!inner.contains("__pycache__") && !inner.ends_with(".pyc") && !inner.starts_with("tests/")).then_some((r, f))
+        }));
+    }
+    // The build driver as code: build.py and the Makefiles that run it.
+    for (tree, label, name) in [(common, "common", "build.py"), (common, "common", "Makefile"), (release, "release", "Makefile")] {
+        files.push((format!("{label}:{name}"), tree.join(name)));
+    }
+    // The data a PACKAGE build reads (build.py's package path, traced):
+    // - kernel-deps.json: Build_Config.setKernelDepsPath prefers the release
+    //   tree's common/data copy, else the common one; RpmBuildTarget.__init__
+    //   hands it to generate-specs-from-templates.sh. Keyed as the one in
+    //   effect.
+    // - builder-pkg-preq.json: constants.setPkgPreqPath (build.py main), read
+    //   by constants.py for the toolchain lists. Pushed below.
+    // - the pkg-build-options file in effect: Builder.get_packages_with_
+    //   build_options. Keyed per spec by content (KeyCtx::build_options, from
+    //   the plan driver), so another spec's entry does not change this key.
+    // Not read by a package build, so not keyed:
+    // - packages_*.json and build_install_options_*.json: the image stage
+    //   (BuildImage, packages_minimal & co. choose what `make image` builds;
+    //   the plan names those specs: image_make_targets);
+    // - packageWeights.json: Scheduler._parseWeights, the build order only;
+    // - distributed_build_options.json: the distributed-build target only.
+    let kd_rel = release.join("common/data/kernel-deps.json");
+    let kd = if kd_rel.is_file() { kd_rel } else { common.join("common/data/kernel-deps.json") };
+    files.push(("kernel-deps.json".into(), kd));
+    if let Some(m) = params["copy-to-sandbox"].as_object() {
+        for v in m.values() {
+            let src = v["src"].as_str()?;
+            let p = if Path::new(src).is_absolute() { PathBuf::from(src) } else { common.join(src) };
+            let md = fs::metadata(&p).ok()?;
+            if md.is_dir() {
+                let mut inner: Vec<PathBuf> = crate::build::find_files_rec(&p, "", "");
+                inner.sort();
+                if inner.is_empty() {
+                    files.push((format!("{src}/"), PathBuf::new()));
+                }
+                for f in inner {
+                    let rel = f.strip_prefix(&p).ok()?.to_string_lossy().into_owned();
+                    files.push((format!("{src}/{rel}"), f));
+                }
+            } else {
+                files.push((src.to_string(), p));
+            }
+        }
+    }
+    files.push(("common/data/builder-pkg-preq.json".into(), common.join("common/data/builder-pkg-preq.json")));
+    files.sort();
+    files.dedup();
+    let mut acc = String::new();
+    for (label, f) in &files {
+        let h = if f.as_os_str().is_empty() { "empty-dir".to_string() } else { sha256::file(f).ok()? };
+        acc.push_str(&format!("{label}\t{h}\n"));
+    }
+    Some(sha256::bytes(acc.as_bytes()))
+}
+
+/// Why the store is off for the builder in `common`, if it is: its
+/// PackageBuilder.py does not record the final build inputs at info.
+fn inputs_record_off(common: &Path) -> Option<String> {
+    let f = common.join(INPUTS_RECORD_FILE);
+    match fs::read_to_string(&f).map(|t| inputs_record(&t)) {
+        Ok(InputsRecord::AtInfo) => None,
+        Ok(_) => Some(format!(
+            "the package builder does not log its final build inputs at info ({} without the package-builder-inputs-at-info fixup)",
+            f.display()
+        )),
+        Err(e) => Some(format!("{}: {e}", f.display())),
+    }
+}
+
+/// Set up the package store for this build, or say why it is not used.
+fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
+    if c.dry {
+        return None;
+    }
+    if !crate::pkgstore::enabled_env() {
+        c.say("  package store: off (SHARUKHAN_PKG_STORE)");
+        return None;
+    }
+    {
+        let common = c.spec.tree(Tree::Common);
+        let cp = json_file(&common.join("build-config.json"));
+        let rp = json_file(&release.join("build-config.json"));
+        if rpm_check_on(&cp["photon-build-param"], &rp["photon-build-param"], std::env::var("RPMCHECK").ok().as_deref()) {
+            c.say("  package store off: rpm check mode");
+            return None;
+        }
+    }
+    if !matches!(crate::builder::mode(), Ok(crate::builder::Mode::Container)) {
+        c.say("  package store: not used - the builder is the host, which has no image digest to key builds on");
+        return None;
+    }
+    let mut lines = Vec::new();
+    let image = crate::builder::ensure(&mut |l| lines.push(l.to_string())).ok();
+    for l in lines {
+        c.say(&l);
+    }
+    let id = image.and_then(|t| {
+        Command::new("docker").args(["image", "inspect", "--format", "{{.Id}}", &t]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    });
+    let Some(builder_image) = id.filter(|i| i.starts_with("sha256:")) else {
+        c.say("  package store: not used - the builder image's digest cannot be read");
+        return None;
+    };
+    let common = c.spec.tree(Tree::Common);
+    let rel_cfg = json_file(&release.join("build-config.json"));
+    let com_cfg = json_file(&common.join("build-config.json"));
+    let rp = &rel_cfg["photon-build-param"];
+    let cp = &com_cfg["photon-build-param"];
+    // what reaches a package build; the ISO composer, the target and the
+    // thread count do not
+    // The store files a build only with the sandbox's installed set, which
+    // the builder logs at info only with the fixup in effect. This runs in
+    // the make stage, after every injection: the tree, and so the builder
+    // code hash below, is the one the build runs.
+    if let Some(why) = inputs_record_off(&common) {
+        c.say(&format!("  package store off: {why}"));
+        return None;
+    }
+    let Some(builder_code) = builder_code_hash(&common, release, &merged_params(cp, rp)) else {
+        c.say("  package store: not used - the package builder's code cannot be read");
+        return None;
+    };
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    // set from the plan driver's effective options file (pkgstore_plan)
+    let build_options = std::collections::BTreeMap::new();
+    let arch = std::env::consts::ARCH.to_string();
+    let release_version = s(&rp["photon-release-version"]);
+    let sub = s(&rp["photon-subrelease"]);
+    let base_params = config_params_key(cp, rp);
+    let root_label = c.spec.base_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.spec.base_dir.display().to_string());
+    let plan_logs = crate::config::Config::load().build_log_dir.join("pkg-store-plan").join(&root_label);
+    let ctx = crate::pkgstore::KeyCtx {
+        arch: arch.clone(),
+        // set from the plan driver before every lookup (pkgstore_plan)
+        macros: Default::default(),
+        // the builder's own values, from the plan driver (apply_plan)
+        variant: Default::default(),
+        build_options,
+        build_params: base_params.clone(),
+        builder_code,
+        builder_image,
+        root_label,
+        run_label: std::env::var("SHARUKHAN_JOB").unwrap_or_else(|_| "-".into()),
+        // set from the plan driver before every lookup and filing (apply_plan)
+        srpm: true,
+        debuginfo: true,
+        debuginfo_list: Vec::new(),
+    };
+    let store = crate::pkgstore::store_root(&crate::config::Config::load().work, &c.spec.release);
+    let mut lines = Vec::new();
+    crate::pkgstore::prune_on_open(&store, store_free_gb(&store), crate::pkgstore::max_gb_env(), &mut |l| lines.push(l.to_string()));
+    for l in lines {
+        c.say(&l);
+    }
+    Some(PkgStore {
+        session: Default::default(),
+        ctx,
+        store,
+        remote: None,
+        // set from the plan driver's effective parameters (pkgstore_plan)
+        repo_url: String::new(),
+        snapshot_url: String::new(),
+        repo_url_c: String::new(),
+        snapshot_url_c: String::new(),
+        url_vars: (release_version, arch, sub),
+        make_stamp: None,
+        stamp_fn: crate::pkgstore::remote_stamp,
+        fetch_fn: crate::pkgstore::fetch_remote,
+        marks: Vec::new(),
+        filed: Default::default(),
+        base_params,
+        plan_logs,
+    })
+}
+
+/// Free space, in GB, on the filesystem that holds (or will hold) the store.
+fn store_free_gb(store: &Path) -> Option<u64> {
+    avail_gb(store.ancestors().find(|a| a.exists())?)
+}
+
+/// Never shared: every spec that builds a kernel package or the canister.
+fn pkgstore_excluded(c: &Ctx, plan: &[crate::pkgstore::SpecPlan]) -> std::collections::BTreeMap<String, String> {
+    let fams = slot_families(c);
+    plan.iter()
+        .filter(|p| p.rpms.iter().any(|(n, _)| fams.contains(n) || crate::canister::is_canister_family(n)))
+        .map(|p| (p.spec.clone(), "it builds a kernel or the canister, which the kernel store and the kernel slot keep apart".to_string()))
+        .collect()
+}
+
+/// The package builder's plan for `names`, with the toolchain every sandbox
+/// installs; sets the key's macros and parameters from what the builder
+/// itself reads. None, said why, when the plan cannot be read or names a
+/// mode the store cannot key.
+fn pkgstore_plan(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, names: &[String], expand: bool) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<String>)> {
+    let common = c.spec.tree(Tree::Common);
+    let inputs = crate::specdata::Inputs::from_trees(&common, release.join("build-config.json"));
+    let out = match crate::specdata::build_plan(&inputs, &release.join("SPECS"), &stage.join("RPMS"), names, expand, &ps.plan_logs) {
+        Ok(p) => p,
+        Err(e) => {
+            c.say(&format!("  package store: the package builder's plan cannot be read ({e}); not used for this make"));
+            return None;
+        }
+    };
+    match apply_plan(&mut ps.ctx, &ps.base_params, &ps.url_vars, &out) {
+        Ok((repo, snap, repo_c, snap_c)) => {
+            if (&repo, &snap, &repo_c, &snap_c) != (&ps.repo_url, &ps.snapshot_url, &ps.repo_url_c, &ps.snapshot_url_c) {
+                (ps.repo_url, ps.snapshot_url, ps.repo_url_c, ps.snapshot_url_c) = (repo, snap, repo_c, snap_c);
+                ps.remote = None;
+            }
+        }
+        Err(e) => {
+            c.say(&format!("  package store off: {e}"));
+            return None;
+        }
+    }
+    // the base sandbox's install list counts like the toolchain: seeds of
+    // every closure, and a feeder of every spec
+    let mut tc = out.tc;
+    tc.extend(out.base);
+    Some((out.plans, tc))
+}
+
+/// Set the key's builder values from what the plan driver read: the macros,
+/// the effective parameters, and the options file in effect (after the
+/// release config's merge and the make variables, as build.py reads them).
+/// Returns the repository and snapshot URLs in effect, or why the store is
+/// off for this make.
+fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(String, String, String), out: &crate::pkgstore::PlanOut) -> Result<(String, String, String, String), String> {
+    if !out.off.is_empty() {
+        return Err(out.off.join("; "));
+    }
+    if out.macros.is_empty() {
+        return Err("the package builder's macros cannot be read".into());
+    }
+    let Some((srpm, dbg, list)) = &out.flags else {
+        return Err("the source/debuginfo switches were not reported".into());
+    };
+    (ctx.srpm, ctx.debuginfo, ctx.debuginfo_list) = (*srpm, *dbg, list.clone());
+    ctx.macros = out.macros.clone();
+    // the macros that differ between roots and runs: only as the builder
+    // reports them; one it does not report cannot be keyed (pkgstore::compute)
+    ctx.variant = crate::pkgstore::VARIANT_MACROS
+        .iter()
+        .filter_map(|m| out.macros.get(*m).map(|v| (m.to_string(), v.clone())))
+        .collect();
+    ctx.build_params = sha256::bytes(format!("{base_params}\n{}", out.params.join("\n")).as_bytes());
+    ctx.build_options = match &out.opts {
+        Some(j) => match serde_json::from_str::<serde_json::Value>(j) {
+            Ok(serde_json::Value::Object(m)) => m.into_iter().map(|(k, v)| (k, v.to_string())).collect(),
+            _ => return Err("the package build options in effect are not a JSON object".into()),
+        },
+        None => Default::default(),
+    };
+    let param = |name: &str| {
+        out.params.iter().find_map(|l| l.strip_prefix(&format!("{name} "))).and_then(|j| serde_json::from_str::<String>(j).ok()).unwrap_or_default()
+    };
+    let (rv0, arch, sub) = url_vars;
+    // PHOTON_SUBRELEASE may override the config's subrelease
+    let sub = ctx.variant.get("photon_subrelease").unwrap_or(sub);
+    // $releasever as tdnf expands it per use: the release's own version
+    // (the sandbox's photon-release) without --releasever, the merged
+    // photon-release-version-to-consume where the builder passes it
+    let rv = Some(param("photon-release-version")).filter(|v| !v.is_empty()).unwrap_or_else(|| rv0.clone());
+    let rvc = Some(param("photon-release-version-to-consume")).filter(|v| !v.is_empty()).unwrap_or_else(|| rv.clone());
+    // build.py replaces SUBRELEASE in the snapshot URL; tdnf the variables
+    let url = |u: String, rv: &str| u.replace("SUBRELEASE", sub).replace("$releasever", rv).replace("$basearch", arch);
+    Ok((
+        url(param("package-repo-url"), &rv),
+        url(param("package-repo-snapshot-file-url"), &rv),
+        url(param("package-repo-url"), &rvc),
+        url(param("package-repo-snapshot-file-url"), &rvc),
+    ))
+}
+
+/// Whether a plan's unbuilt specs install from the published repository.
+fn needs_remote(plan: &[crate::pkgstore::SpecPlan]) -> bool {
+    plan.iter().any(|p| p.unbuilt && (p.strict || p.extra || p.sans || p.stage != crate::pkgstore::Stage::Packages))
+}
+
+fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::SpecPlan]) -> crate::pkgstore::Remote {
+    if !needs_remote(plan) {
+        return crate::pkgstore::Remote::none();
+    }
+    if ps.remote.is_none() {
+        c.say(&format!("  package store: reading the published repository {} and the snapshot {}", ps.repo_url, ps.snapshot_url));
+        let mut r = (ps.fetch_fn)(&ps.cache(), &ps.repo_url, &ps.snapshot_url);
+        if let Err(e) = &r.packages {
+            c.say(&format!("  package store: the published repository cannot be identified ({e}): packages that install from it are not shared"));
+        }
+        if ps.consume_differs() {
+            c.say(&format!("  package store: reading the consumed release's repository {} and snapshot {}", ps.repo_url_c, ps.snapshot_url_c));
+            let rc = (ps.fetch_fn)(&ps.cache(), &ps.repo_url_c, &ps.snapshot_url_c);
+            if let Err(e) = &rc.packages {
+                c.say(&format!("  package store: the consumed release's repository cannot be identified ({e}): packages that install from it are not shared"));
+            }
+            r.stamp = match (r.stamp.take(), rc.stamp.clone()) {
+                (Some(a), Some(b)) => Some(format!("{a}+{b}")),
+                _ => None,
+            };
+            r.consume = Some(Box::new(rc));
+        }
+        ps.remote = Some(r);
+    }
+    ps.remote.clone().unwrap_or_else(crate::pkgstore::Remote::none)
+}
+
+/// Before a pre-build `make <targets>`: reuse what the store holds for the
+/// specs that make would build.
+fn pkgstore_lookup(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, targets: &[String]) {
+    if let Some((plan, tc)) = pkgstore_plan(c, ps, release, stage, targets, true) {
+        pkgstore_lookup_plan(c, ps, stage, plan, &tc);
+    }
+    // the stage as the make begins: filing checks its keys against it
+    ps.marks.push(crate::pkgstore::make_mark(stage));
+}
+
+/// `rpm -qa` of a base sandbox, run by the builder container's rpm (its
+/// rpm version and dbpath are the image's), read-only.
+fn base_rpm_query(root: &Path) -> Result<String, String> {
+    let args: Vec<std::ffi::OsString> = vec!["--root".into(), root.as_os_str().to_owned(), "-qa".into(), "--qf".into(), crate::pkgstore::BASE_QF.into()];
+    let mut cmd = crate::builder::tool_command("rpm", root, &args, &mut |_| {})?;
+    let o = cmd.output().map_err(|e| format!("running rpm in the builder: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("rpm -qa --root {} in the builder failed: {}", root.display(), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// The lookups over a make's plan. The published side is read only when
+/// an unbuilt spec installs from it: its stamp is recorded for the filing
+/// check then, and never for a plan that reads only the stage.
+fn pkgstore_lookup_plan(c: &mut Ctx, ps: &mut PkgStore, stage: &Path, mut plan: Vec<crate::pkgstore::SpecPlan>, tc: &[String]) {
+    if !plan.iter().any(|p| p.unbuilt) {
+        return;
+    }
+    if needs_remote(&plan) {
+        let now = ps.stamp_now();
+        ps.note_stamp(now);
+    }
+    let excluded = pkgstore_excluded(c, &plan);
+    let remote = pkgstore_remote(c, ps, &plan);
+    let env = crate::pkgstore::Env {
+        store: &ps.store,
+        stage,
+        ctx: &ps.ctx,
+        tc: &tc,
+        remote: &remote,
+        excluded: &excluded,
+        free_gb: store_free_gb(&ps.store),
+        max_gb: crate::pkgstore::max_gb_env(),
+        makes: &ps.marks,
+        base_query: base_rpm_query,
+    };
+    let mut lines = Vec::new();
+    let reused = crate::pkgstore::lookup_all(&mut ps.session, &env, &mut plan, &mut |l| lines.push(l.to_string()));
+    for l in lines {
+        c.say(&l);
+    }
+    ps.filed.extend(reused);
+}
+
+/// After a successful make: file every package it built since `marker`, in
+/// the order they were finished (a dependency before its dependents).
+/// `since` is the start of this make attempt: only what the attempt built
+/// is filed, and judged against the stage as it stood then.
+fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, since: std::time::SystemTime) {
+    let mut first: std::collections::BTreeMap<String, std::time::SystemTime> = Default::default();
+    for f in crate::build::find_files_rec(&stage.join("RPMS"), "", ".rpm") {
+        let Some(t) = fs::metadata(&f).and_then(|m| m.modified()).ok().filter(|t| *t > since) else { continue };
+        let Ok(h) = crate::rpmhdr::read(&f) else { continue };
+        let Some(spec) = h.sourcerpm.as_deref().and_then(|s| s.strip_suffix(".src.rpm")).and_then(|s| parse_rpm_name(&format!("{s}.x.rpm"))).map(|(n, _, _)| n) else { continue };
+        if ps.filed.contains(&spec) {
+            continue;
+        }
+        let e = first.entry(spec).or_insert(t);
+        if t < *e {
+            *e = t;
+        }
+    }
+    if first.is_empty() {
+        return;
+    }
+    let mut names: Vec<(std::time::SystemTime, String)> = first.into_iter().map(|(n, t)| (t, n)).collect();
+    names.sort();
+    let names: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
+    let Some((plan, tc)) = pkgstore_plan(c, ps, release, stage, &names, false) else { return };
+    // describe lists each spec's versions; keep the built ones, in that order
+    let mut ordered = Vec::new();
+    for n in &names {
+        ordered.extend(plan.iter().filter(|p| &p.spec == n && !p.unbuilt).cloned());
+    }
+    let excluded = pkgstore_excluded(c, &ordered);
+    let mut all = ordered.clone();
+    for p in &mut all {
+        p.unbuilt = true; // for the remote decision: how it was built
+    }
+    // the published side must read as it did when the attempt's makes began
+    let (at_start, now) = if needs_remote(&all) {
+        (ps.make_stamp.clone(), ps.stamp_now())
+    } else {
+        // nothing of it installed from the published side
+        (Some(Ok(String::new())), Ok(String::new()))
+    };
+    if needs_remote(&all) && ps.remote.as_ref().and_then(|r| r.stamp.as_ref()) != now.as_ref().ok() {
+        ps.remote = None;
+    }
+    let remote = pkgstore_remote(c, ps, &all);
+    let env = crate::pkgstore::Env {
+        store: &ps.store,
+        stage,
+        ctx: &ps.ctx,
+        tc: &tc,
+        remote: &remote,
+        excluded: &excluded,
+        free_gb: store_free_gb(&ps.store),
+        max_gb: crate::pkgstore::max_gb_env(),
+        makes: &ps.marks,
+        base_query: base_rpm_query,
+    };
+    let mut lines = Vec::new();
+    crate::pkgstore::file_checked(&mut ps.session, &env, &ordered, since, at_start.as_ref(), &now, &mut |l| lines.push(l.to_string()));
+    for l in lines {
+        c.say(&l);
+    }
+    ps.filed.extend(names);
+}
+
 /// `--packages`: one make per package, in the order given, each judged by a
 /// binary RPM of that package newer than the start marker.
 ///
@@ -4062,6 +4795,30 @@ restored from the kernel store or left by an earlier phase A",
 /// at the spec's NEVR is already in the stage, without building anything. A
 /// package list exists to get a fresh build, so a 0 with no fresh RPM is an
 /// error, never a pass.
+/// What the image make builds, as the plan driver names it (`@image` first:
+/// the extra packages are left out, as build.py does): the image's
+/// package lists (build.py's buildPackagesInJson), or every spec
+/// (buildPackagesForAllSpecs) for the full ISO.
+fn image_make_targets(common: &Path, img: ImgType) -> Vec<String> {
+    let lists = image_package_lists(common, img);
+    if lists.is_empty() {
+        return vec!["@image".to_string(), "@all".to_string()];
+    }
+    let arch = format!("packages_{}", std::env::consts::ARCH);
+    let mut out: Vec<String> = vec!["@image".to_string()];
+    for l in lists {
+        let v = json_file(&l);
+        for key in ["packages", arch.as_str()] {
+            for n in v[key].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+                if !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The package lists build.py builds for `img` before it runs poi. The full
 /// ISO builds every spec, so nothing it needs can be left unbuilt.
 fn image_package_lists(common: &Path, img: ImgType) -> Vec<PathBuf> {
@@ -4306,14 +5063,23 @@ fn find_iso(stage: &Path, common_stage: &Path, marker: &Path) -> Option<PathBuf>
     best.map(|(_, p)| p)
 }
 
-fn count_newer(roots: &[&Path], marker: &Path) -> u64 {
+pub(crate) fn count_newer(roots: &[&Path], marker: &Path) -> u64 {
     let Ok(m) = marker.metadata().and_then(|x| x.modified()) else {
         return 0;
     };
     let mut n = 0;
     for r in roots {
+        // what the package store placed is not build output either
+        let placed: std::collections::BTreeSet<PathBuf> = crate::pkgstore::placed_rels(r).into_iter().map(|rel| crate::pkgstore::stage_path(r, &rel)).collect();
         // Sandboxes are not progress, and a failed one keeps /proc mounted.
         for p in crate::build::find_files_rec_skipping(r, "", "", &["photonroot"]) {
+            if placed.contains(&p) {
+                continue;
+            }
+            // the package store's record of where stage RPMs came from
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(crate::pkgstore::PROVENANCE)) {
+                continue;
+            }
             if let Ok(t) = p.metadata().and_then(|x| x.modified()) {
                 if t > m {
                     n += 1;
@@ -4770,6 +5536,535 @@ fn subrelease_enter(c: &mut Ctx, stage: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// What reaches each sandbox is keyed wherever it lives: a directory by
+    /// its files, an absolute path as it is, the release config's list over
+    /// the common one; only an unreadable entry gives no key.
+    #[test]
+    fn the_sandbox_copies_are_keyed_as_files_directories_and_absolute_paths() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-sandboxcopy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let common = t.join("common");
+        std::fs::create_dir_all(common.join("support/package-builder")).unwrap();
+        std::fs::create_dir_all(common.join("common/data")).unwrap();
+        std::fs::write(common.join("support/package-builder/constants.py"), "x").unwrap();
+        std::fs::write(common.join("common/data/builder-pkg-preq.json"), "{}").unwrap();
+        for f in ["build.py", "Makefile", "build-config.json"] {
+            std::fs::write(common.join(f), f).unwrap();
+        }
+        let rel = t.join("release");
+        std::fs::create_dir_all(rel.join("common/data")).unwrap();
+        for f in ["Makefile", "build-config.json", "common/data/kernel-deps.json"] {
+            std::fs::write(rel.join(f), f).unwrap();
+        }
+        std::fs::create_dir_all(common.join("tools/dir/sub")).unwrap();
+        std::fs::write(common.join("tools/dir/a"), "a").unwrap();
+        std::fs::write(common.join("tools/dir/sub/b"), "b").unwrap();
+        let abs = t.join("elsewhere/helper.sh");
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, "1").unwrap();
+        let cp = serde_json::json!({"copy-to-sandbox": {"d": {"src": "tools/dir"}, "h": {"src": abs.to_str().unwrap()}}});
+        let base = builder_code_hash(&common, &rel, &merged_params(&cp, &serde_json::json!({}))).expect("a directory and an absolute path are keyed");
+        // a file inside the directory
+        std::fs::write(common.join("tools/dir/sub/b"), "B").unwrap();
+        let dir_changed = builder_code_hash(&common, &rel, &cp).unwrap();
+        assert_ne!(dir_changed, base);
+        // the absolute file
+        std::fs::write(&abs, "2").unwrap();
+        let abs_changed = builder_code_hash(&common, &rel, &cp).unwrap();
+        assert_ne!(abs_changed, dir_changed);
+        // the release config's entries merge into the common ones (build.py's
+        // merge_dicts: a dict recursively), and one it names again wins
+        std::fs::write(common.join("tools/other"), "o").unwrap();
+        let rp = serde_json::json!({"copy-to-sandbox": {"o": {"src": "tools/other"}}});
+        let merged = merged_params(&cp, &rp);
+        assert_eq!(merged["copy-to-sandbox"].as_object().unwrap().len(), 3, "{merged}");
+        let over = builder_code_hash(&common, &rel, &merged).unwrap();
+        assert_ne!(over, abs_changed);
+        std::fs::write(common.join("tools/other"), "O").unwrap();
+        let over2 = builder_code_hash(&common, &rel, &merged_params(&cp, &rp)).unwrap();
+        assert_ne!(over2, over, "the release's own entry is keyed");
+        std::fs::write(common.join("tools/dir/a"), "A").unwrap();
+        assert_ne!(builder_code_hash(&common, &rel, &merged_params(&cp, &rp)).unwrap(), over2, "and the common ones still are");
+        let swap = merged_params(&cp, &serde_json::json!({"copy-to-sandbox": {"d": {"src": "tools/other"}}}));
+        assert_eq!(swap["copy-to-sandbox"]["d"]["src"], "tools/other", "a named entry is replaced");
+        // a list replaces, as merge_dicts does
+        let lists = merged_params(&serde_json::json!({"l": [1, 2], "x": {"a": 1, "b": 2}}), &serde_json::json!({"l": [3], "x": {"b": 3}}));
+        assert_eq!(lists, serde_json::json!({"l": [3], "x": {"a": 1, "b": 3}}));
+        // unreadable: no key
+        let gone = serde_json::json!({"copy-to-sandbox": {"x": {"src": "tools/missing"}}});
+        assert!(builder_code_hash(&common, &rel, &gone).is_none());
+        // the build driver as code: a byte of build.py or the Makefiles;
+        // of the data, what a package build reads
+        let now = builder_code_hash(&common, &rel, &cp).unwrap();
+        let mut seen = vec![now.clone()];
+        for (tree, f) in [(&common, "build.py"), (&common, "Makefile"), (&rel, "Makefile"), (&rel, "common/data/kernel-deps.json"), (&common, "common/data/builder-pkg-preq.json")] {
+            std::fs::write(tree.join(f), format!("{f} changed")).unwrap();
+            let k = builder_code_hash(&common, &rel, &cp).unwrap();
+            assert!(!seen.contains(&k), "{f} is keyed");
+            seen.push(k);
+        }
+        // the image stage's lists, the scheduler's weights, the distributed
+        // build's options and the raw configs (paths of this root) are not
+        let last = seen.last().unwrap().clone();
+        for (tree, f) in [(&common, "build-config.json"), (&rel, "build-config.json"), (&common, "common/data/packages_minimal.json"), (&common, "common/data/build_install_options_minimal.json"), (&common, "common/data/packageWeights.json"), (&common, "common/data/distributed_build_options.json"), (&rel, "common/data/packages_minimal.json")] {
+            std::fs::write(tree.join(f), format!("{f} changed")).unwrap();
+            assert_eq!(builder_code_hash(&common, &rel, &cp).unwrap(), last, "{f} is not keyed");
+        }
+        // kernel-deps.json: the release tree's copy wins; without it, the common one
+        std::fs::write(common.join("common/data/kernel-deps.json"), "c").unwrap();
+        assert_eq!(builder_code_hash(&common, &rel, &cp).unwrap(), last, "the common copy is shadowed");
+        std::fs::remove_file(rel.join("common/data/kernel-deps.json")).unwrap();
+        let from_common = builder_code_hash(&common, &rel, &cp).unwrap();
+        assert_ne!(from_common, last);
+        std::fs::write(common.join("common/data/kernel-deps.json"), "c2").unwrap();
+        assert_ne!(builder_code_hash(&common, &rel, &cp).unwrap(), from_common, "the common copy in effect is keyed");
+        // a build driver file that cannot be read: no key
+        std::fs::remove_file(common.join("build.py")).unwrap();
+        assert!(builder_code_hash(&common, &rel, &cp).is_none());
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// What build-config.json contributes is the merged, filtered
+    /// parameters: thread count, ISO type (target, poi-image), log level
+    /// and the root's own paths leave the key alone; a package parameter,
+    /// the release's included, does not.
+    #[test]
+    fn only_the_parameters_a_package_build_reads_are_keyed() {
+        let cp = serde_json::json!({"photon-dist-tag": ".ph5", "threads": 4, "loglevel": "info", "target": "iso", "poi-image": "a.yaml", "compression-macro": "w19.zstdio", "start-scheduler-server": false});
+        let rp = serde_json::json!({"photon-release-version": "5.0", "photon-subrelease": "92"});
+        let base = config_params_key(&cp, &rp);
+        for (k, v) in [("threads", serde_json::json!(14)), ("loglevel", serde_json::json!("debug")), ("target", serde_json::json!("minimal-iso")), ("poi-image", serde_json::json!("b.yaml")), ("start-scheduler-server", serde_json::json!(true))] {
+            let mut c2 = cp.clone();
+            c2[k] = v.clone();
+            assert_eq!(config_params_key(&c2, &rp), base, "{k} in the common config");
+            let mut r2 = rp.clone();
+            r2[k] = v;
+            assert_eq!(config_params_key(&cp, &r2), base, "{k} in the release config");
+        }
+        let mut r2 = rp.clone();
+        r2["photon-subrelease"] = serde_json::json!("93");
+        assert_eq!(config_params_key(&cp, &r2), base, "keyed as the builder's macro instead");
+        let mut c2 = cp.clone();
+        c2["compression-macro"] = serde_json::json!("w9.gzdio");
+        assert_ne!(config_params_key(&c2, &rp), base);
+        let mut r2 = rp.clone();
+        r2["photon-dist-tag"] = serde_json::json!(".ph5x");
+        assert_ne!(config_params_key(&cp, &r2), base, "the release's value wins and is keyed");
+        // the plan driver skips the same names
+        for k in PARAMS_NOT_KEYED {
+            assert!(crate::specdata::PLAN_DRIVER.contains(&format!("\"{k}\"")), "{k}");
+        }
+    }
+
+    /// Through the real plan driver: threads, the ISO target and the log
+    /// level leave the keyed parameters as they are; the spec's
+    /// pkg-build-options entry in effect changes them.
+    #[test]
+    fn the_plan_drivers_keyed_parameters_ignore_threads_iso_type_and_loglevel() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-notkeyed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let vars = ("5.0".to_string(), "x86_64".to_string(), "93".to_string());
+        let key = |out: &crate::pkgstore::PlanOut| {
+            let mut ctx = crate::pkgstore::KeyCtx::default();
+            apply_plan(&mut ctx, "base", &vars, out).unwrap();
+            (ctx.build_params, ctx.build_options)
+        };
+        let base = key(&plan_driver_out(&t, serde_json::json!({}), &[]));
+        let other = key(&plan_driver_out(&t, serde_json::json!({"threads": 14, "loglevel": "debug", "target": "minimal-iso", "poi-image": "x.yaml"}), &[]));
+        assert_eq!(other, base);
+        let opts = key(&plan_driver_out(&t, serde_json::json!({"pkg-build-options": "opts-b.json"}), &[]));
+        assert_ne!(opts.1.get("llvm"), base.1.get("llvm"), "the spec's build options in effect are keyed");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A plan that reads only the stage never touches the published side:
+    /// with a fetcher that fails (and counts), the lookup records no stamp.
+    #[test]
+    fn a_local_only_plan_reads_nothing_published() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn stamp(_: &Path, _: &str, _: &str) -> Result<String, String> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Err("no network in this test".into())
+        }
+        fn fetch(_: &Path, _: &str, _: &str) -> crate::pkgstore::Remote {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            crate::pkgstore::Remote::none()
+        }
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-localonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let stage = t.join("stage");
+        std::fs::create_dir_all(stage.join("RPMS")).unwrap();
+        let sp = spec_at(&t);
+        let mut ps = PkgStore {
+            session: Default::default(),
+            ctx: Default::default(),
+            store: t.join("store"),
+            remote: None,
+            repo_url: "https://unreachable.invalid/repo".into(),
+            snapshot_url: "https://unreachable.invalid/snap".into(),
+            repo_url_c: "https://unreachable.invalid/repo".into(),
+            snapshot_url_c: "https://unreachable.invalid/snap".into(),
+            filed: Default::default(),
+            base_params: String::new(),
+            plan_logs: t.join("logs"),
+            url_vars: Default::default(),
+            make_stamp: None,
+            stamp_fn: stamp,
+            fetch_fn: fetch,
+            marks: Vec::new(),
+        };
+        let plan = |stage_kind: crate::pkgstore::Stage| crate::pkgstore::SpecPlan {
+            spec: "lib".into(),
+            version: "1-1.ph5".into(),
+            dir: t.join("SPECS/lib"),
+            stage: stage_kind,
+            strict: false,
+            extra: false,
+            sans: false,
+            brs: vec![],
+            rpms: vec![("lib".into(), "x86_64".into())],
+            unbuilt: true,
+            outs: Default::default(),
+        };
+        let mut seen = Vec::new();
+        {
+            let mut c = Ctx { spec: &sp, dry: false, log: &mut |l: &str| seen.push(l.to_string()) };
+            pkgstore_lookup_plan(&mut c, &mut ps, &stage, vec![plan(crate::pkgstore::Stage::Packages)], &[]);
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0, "{seen:?}");
+        assert!(ps.make_stamp.is_none(), "no stamp for a local-only plan");
+        // a toolchain-stage spec installs from the snapshot: now it is read
+        {
+            let mut c = Ctx { spec: &sp, dry: false, log: &mut |l: &str| seen.push(l.to_string()) };
+            pkgstore_lookup_plan(&mut c, &mut ps, &stage, vec![plan(crate::pkgstore::Stage::Toolchain)], &[]);
+        }
+        assert!(CALLS.load(Ordering::SeqCst) > 0);
+        assert!(matches!(ps.make_stamp, Some(Err(_))), "an unreadable side is recorded as such");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// The plan driver over a stand-in package builder: what it reports
+    /// for a build config, a release override and make variables.
+    /// The source/debuginfo switches reach the key as build.py reads them:
+    /// a make variable through strtobool (it wins), else int() of the merged
+    /// config value; the debuginfo list as given. Only a value build.py
+    /// would fail on turns the store off.
+    #[test]
+    fn the_source_and_debuginfo_switches_are_read_as_build_py_reads_them() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-srcdbg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let flags = |rp: serde_json::Value, env: &[(&str, &str)]| {
+            let out = plan_driver_out(&t, rp, env);
+            (out.flags.clone(), out.off.clone())
+        };
+        let on = |srpm: bool, dbg: bool, list: &[&str]| Some((srpm, dbg, list.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        assert_eq!(flags(serde_json::json!({}), &[]).0, on(false, false, &[]));
+        assert_eq!(flags(serde_json::json!({}), &[("BUILD_SRC_RPM", "")]).0, on(false, false, &[]), "an empty make variable is skipped");
+        for (rp, want) in [
+            (serde_json::json!({"build-src-rpm": true}), on(true, false, &[])),
+            (serde_json::json!({"build-src-rpm": 1}), on(true, false, &[])),
+            (serde_json::json!({"build-src-rpm": "1"}), on(true, false, &[])),
+            (serde_json::json!({"build-dbginfo-rpm": true}), on(false, true, &[])),
+            (serde_json::json!({"build-dbginfo-rpm-list": ["glibc", "linux"]}), on(false, false, &["glibc", "linux"])),
+        ] {
+            assert_eq!(flags(rp.clone(), &[]).0, want, "{rp}");
+        }
+        for (env, want) in [
+            (("BUILD_SRC_RPM", "yes"), on(true, false, &[])),
+            (("BUILD_SRC_RPM", "enable"), on(true, false, &[])),
+            (("BUILD_DBGINFO_RPM", "1"), on(false, true, &[])),
+            (("BUILD_DBGINFO_RPM", "On"), on(false, true, &[])),
+        ] {
+            assert_eq!(flags(serde_json::json!({}), &[env]).0, want, "{env:?}");
+        }
+        // a make variable wins over the config
+        assert_eq!(flags(serde_json::json!({"build-src-rpm": true}), &[("BUILD_SRC_RPM", "false")]).0, on(false, false, &[]));
+        // values build.py fails on: off
+        let msg = "the source/debuginfo switches cannot be read as build.py reads them";
+        for (rp, env) in [
+            (serde_json::json!({"build-src-rpm": "true"}), vec![]), // int("true")
+            (serde_json::json!({"build-src-rpm": null}), vec![]),
+            (serde_json::json!({}), vec![("BUILD_SRC_RPM", "bogus")]),
+        ] {
+            let (f, off) = flags(rp.clone(), &env);
+            assert!(f.is_none() && off.iter().any(|o| o == msg), "{rp} {env:?}: {off:?}");
+        }
+        // apply_plan sets them on the key context
+        let mut ctx = crate::pkgstore::KeyCtx::default();
+        let out = plan_driver_out(&t, serde_json::json!({"build-src-rpm": true, "build-dbginfo-rpm-list": ["lib"]}), &[]);
+        let vars = ("5.0".to_string(), "x86_64".to_string(), String::new());
+        apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(ctx.outputs("lib"), (true, true));
+        assert_eq!(ctx.outputs("app"), (true, false));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    fn plan_driver_out(t: &Path, release_params: serde_json::Value, env: &[(&str, &str)]) -> crate::pkgstore::PlanOut {
+        let pb = t.join("common/support/package-builder");
+        std::fs::create_dir_all(&pb).unwrap();
+        std::fs::create_dir_all(t.join("common/common/data")).unwrap();
+        std::fs::write(pb.join("constants.py"), "class _C:\n    listCoreToolChainPackages = []\n    listToolChainPackages = []\n    listToolChainRPMsToInstall = []\n    extraPackagesList = []\n    userDefinedMacros = {'dist': '.ph5'}\n    def setSubreleaseVersion(self, v):\n        self.userDefinedMacros['photon_subrelease'] = v\n    def initialize(self):\n        import os\n        if os.environ.get('STANDIN_REQUIRES_SUBRELEASE') and 'photon_subrelease' not in self.userDefinedMacros:\n            raise Exception('Photon subrelease version must be set')\n    def __getattr__(self, n):\n        return lambda *a, **k: None\nconstants = _C()\n").unwrap();
+        std::fs::write(pb.join("SpecData.py"), "class _D:\n    pass\nclass SPECS:\n    @staticmethod\n    def getData():\n        return _D()\n").unwrap();
+        std::fs::write(pb.join("StringUtils.py"), "class StringUtils:\n    pass\n").unwrap();
+        if !pb.join("PackageManager.py").exists() {
+            std::fs::write(pb.join("PackageManager.py"), "class PackageManager:\n    def _createBuildImage(self, overwrite=False):\n        self._createSandboxBase(\n            overwrite=overwrite,\n            packagesToInstall=[\n                \"coreutils-selinux\",\n                \"shadow\",\n                \"rpm-build\",\n            ],\n        )\n").unwrap();
+        }
+        std::fs::write(t.join("common/build-config.json"), serde_json::json!({"photon-build-param": {"pkg-build-options": "opts-a.json", "package-repo-url": "https://repo/$releasever/common", "build-src-rpm": false, "build-dbginfo-rpm": 0, "build-dbginfo-rpm-list": []}}).to_string()).unwrap();
+        std::fs::write(t.join("common/common/data/opts-a.json"), r#"{"llvm": {"macros": ["a"]}}"#).unwrap();
+        std::fs::write(t.join("common/common/data/opts-b.json"), r#"{"llvm": {"macros": ["b"]}}"#).unwrap();
+        let mut rp = serde_json::json!({"photon-dist-tag": ".ph5", "photon-release-version": "5.0", "photon-subrelease": "93"});
+        for (k, v) in release_params.as_object().unwrap() {
+            if v == "<absent>" {
+                rp.as_object_mut().unwrap().remove(k); // the release config lacks it
+            } else {
+                rp[k] = v.clone();
+            }
+        }
+        let cfg = t.join("release-build-config.json");
+        std::fs::write(&cfg, serde_json::json!({"photon-branch": "5.0", "photon-build-param": rp}).to_string()).unwrap();
+        let preq = t.join("preq.json");
+        std::fs::write(&preq, "{}").unwrap();
+        let names = t.join("names");
+        std::fs::write(&names, "").unwrap();
+        let mut cmd = Command::new("python3");
+        cmd.env_clear().env("PATH", "/usr/bin:/bin");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let o = cmd
+            .arg("-c")
+            .arg(crate::specdata::PLAN_DRIVER)
+            .args([&pb, &t.join("cs"), &t.join("rs"), &cfg, &t.join("log"), &t.join("rpms"), &preq])
+            .arg("describe")
+            .arg(&names)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        crate::specdata::parse_plan(&String::from_utf8_lossy(&o.stdout)).unwrap()
+    }
+
+    /// PKG_BUILD_OPTIONS as build.py reads it: the config value joined onto
+    /// <common>/common/data/, a make variable replacing it as given and read
+    /// relative to the common tree (build.py's cwd). The file build.py would
+    /// read is the one whose content is keyed.
+    #[test]
+    fn pkg_build_options_resolve_as_build_py_resolves_them() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-optpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let vars = ("5.0".to_string(), "x86_64".to_string(), "93".to_string());
+        let key = |out: &crate::pkgstore::PlanOut| {
+            let mut ctx = crate::pkgstore::KeyCtx::default();
+            apply_plan(&mut ctx, "base", &vars, out).map(|_| ctx.build_options.get("llvm").cloned())
+        };
+        // the layout plan_driver_out writes, plus a common-tree-level opts.json
+        plan_driver_out(&t, serde_json::json!({}), &[]);
+        std::fs::write(t.join("common/opts.json"), r#"{"llvm": {"macros": ["top"]}}"#).unwrap();
+        std::fs::write(t.join("common/common/data/opts.json"), r#"{"llvm": {"macros": ["data"]}}"#).unwrap();
+        let b = Some(r#"{"macros":["b"]}"#.to_string());
+        // config value: under common/data
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({"pkg-build-options": "opts-b.json"}), &[])).unwrap(), b);
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({"pkg-build-options": "opts.json"}), &[])).unwrap(), Some(r#"{"macros":["data"]}"#.to_string()));
+        // make variable: as given, from the common tree
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "common/data/opts-b.json")])).unwrap(), b);
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "opts.json")])).unwrap(), Some(r#"{"macros":["top"]}"#.to_string()), "opts.json from the common tree, as build.py opens it");
+        let abs = t.join("common/common/data/opts-b.json");
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", abs.to_str().unwrap())])).unwrap(), b);
+        // a make variable naming what is only under common/data: build.py would not find it
+        assert!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "opts-b.json")])).unwrap_err().contains("opts-b.json"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A release config without photon-subrelease (4.0) or with an empty
+    /// one: the driver still reports a plan, sets no subrelease, and the
+    /// key's shelf is sr-none. A common tree whose build.py stops on an
+    /// empty subrelease turns the store off instead.
+    #[test]
+    fn a_missing_or_empty_subrelease_does_not_crash_the_plan_driver() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-nosub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        // a build.py (4.0's) that takes no subrelease
+        std::fs::create_dir_all(t.join("common")).unwrap();
+        std::fs::write(t.join("common/build.py"), "# sets no subrelease\n").unwrap();
+        for rp in [serde_json::json!({"photon-subrelease": "<absent>", "photon-release-version": "4.0", "photon-dist-tag": ".ph4"}), serde_json::json!({"photon-subrelease": ""})] {
+            let out = plan_driver_out(&t, rp.clone(), &[]);
+            assert!(out.off.is_empty(), "{rp}: {:?}", out.off);
+            assert!(!out.macros.contains_key("photon_subrelease"), "{rp}");
+            let mut ctx = crate::pkgstore::KeyCtx::default();
+            apply_plan(&mut ctx, "base", &("5.0".into(), "x86_64".into(), String::new()), &out).unwrap();
+            assert_eq!(crate::pkgstore::shelf_of(&ctx), "sr-none");
+        }
+        // this build.py stops on an empty subrelease
+        std::fs::write(t.join("common/build.py"), "raise Exception(\"ERROR: photon-subrelease is empty\")\n").unwrap();
+        let out = plan_driver_out(&t, serde_json::json!({"photon-subrelease": ""}), &[]);
+        assert!(out.off.iter().any(|o| o.contains("photon-subrelease is empty")), "{:?}", out.off);
+        // a package builder that requires a subrelease, with a build.py that does not stop: off, PLAN-OK
+        std::fs::write(t.join("common/build.py"), "# sets no subrelease\n").unwrap();
+        let out = plan_driver_out(&t, serde_json::json!({"photon-subrelease": "<absent>"}), &[("STANDIN_REQUIRES_SUBRELEASE", "1")]);
+        assert!(out.off.iter().any(|o| o.contains("cannot start without a subrelease")), "{:?}", out.off);
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("STANDIN_REQUIRES_SUBRELEASE", "1")]);
+        assert!(out.off.is_empty(), "with a subrelease the builder starts: {:?}", out.off);
+        std::fs::write(t.join("common/build.py"), "raise Exception(\"ERROR: photon-subrelease is empty\")\n").unwrap();
+        // a set but empty PHOTON_SUBRELEASE wins over the config, as in build.py
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("PHOTON_SUBRELEASE", "")]);
+        assert!(out.off.iter().any(|o| o.contains("photon-subrelease is empty")), "{:?}", out.off);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// $releasever as tdnf expands it per use: the release's own version
+    /// where the builder passes no --releasever, the merged
+    /// photon-release-version-to-consume for ExtraBuildRequires.
+    #[test]
+    fn releasever_is_the_release_or_the_consumed_one_per_use() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-releasever-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let vars = ("6.0".to_string(), "x86_64".to_string(), "93".to_string());
+        let out = plan_driver_out(&t, serde_json::json!({"photon-release-version": "6.0", "photon-release-version-to-consume": "5.0", "package-repo-snapshot-file-url": "https://repo/$releasever/snap/SUBRELEASE.list"}), &[]);
+        let mut ctx = crate::pkgstore::KeyCtx::default();
+        let (repo, snap, repo_c, snap_c) = apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(repo, "https://repo/6.0/common");
+        assert_eq!(snap, "https://repo/6.0/snap/93.list");
+        assert_eq!(repo_c, "https://repo/5.0/common", "ExtraBuildRequires read the 5.0 repository");
+        assert_eq!(snap_c, "https://repo/5.0/snap/93.list");
+        // the same release: one set of URLs
+        let out = plan_driver_out(&t, serde_json::json!({"photon-release-version": "5.0", "photon-release-version-to-consume": "5.0"}), &[]);
+        let (repo, _, repo_c, _) = apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(repo, repo_c);
+        // SKIP_SNAPSHOT drops the snapshot pin in build.py: off
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("SKIP_SNAPSHOT", "1")]);
+        assert!(out.off.iter().any(|o| o.contains("SKIP_SNAPSHOT")), "{:?}", out.off);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn the_keyed_options_and_repositories_are_the_ones_in_effect() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-effective-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let vars = ("5.0".to_string(), "x86_64".to_string(), "93".to_string());
+        let key = |out: &crate::pkgstore::PlanOut| {
+            let mut ctx = crate::pkgstore::KeyCtx::default();
+            let urls = apply_plan(&mut ctx, "base", &vars, out).unwrap();
+            (ctx.build_params, ctx.build_options, urls)
+        };
+        let base = key(&plan_driver_out(&t, serde_json::json!({}), &[]));
+        assert_eq!(base.1.get("llvm").map(String::as_str), Some(r#"{"macros":["a"]}"#), "the options file's content");
+        assert_eq!(base.2 .0, "https://repo/5.0/common");
+        // the release config names another options file: its content is keyed
+        let rel = key(&plan_driver_out(&t, serde_json::json!({"pkg-build-options": "opts-b.json"}), &[]));
+        assert_eq!(rel.1.get("llvm").map(String::as_str), Some(r#"{"macros":["b"]}"#));
+        assert_eq!(rel.0, base.0, "the options file's path is not keyed, its content per spec is");
+        // make variables: the options file (as given, relative to the
+        // common tree, where build.py runs) and the repository
+        let env = key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "common/data/opts-b.json")]));
+        assert_eq!(env.1, rel.1);
+        let repo = key(&plan_driver_out(&t, serde_json::json!({}), &[("PACKAGE_REPO_URL", "https://mirror/$basearch")]));
+        assert_eq!(repo.2 .0, "https://mirror/x86_64");
+        assert_ne!(repo.0, base.0);
+        // check mode by make variable, in any spelling, and an unreadable options file: off
+        for v in ["enable", "0", "yes"] {
+            let out = plan_driver_out(&t, serde_json::json!({}), &[("RPMCHECK", v)]);
+            let mut ctx = crate::pkgstore::KeyCtx::default();
+            assert_eq!(apply_plan(&mut ctx, "base", &vars, &out).unwrap_err(), "rpm check mode", "RPMCHECK={v}");
+        }
+        let out = plan_driver_out(&t, serde_json::json!({"pkg-build-options": "missing.json"}), &[]);
+        let mut ctx = crate::pkgstore::KeyCtx::default();
+        assert!(apply_plan(&mut ctx, "base", &vars, &out).unwrap_err().contains("missing.json"));
+        // the base sandbox's install list, from the builder's own code
+        let out = plan_driver_out(&t, serde_json::json!({}), &[]);
+        assert_eq!(out.base, vec!["coreutils-selinux", "shadow", "rpm-build"]);
+        // PHOTON_SUBRELEASE over the config, as build.py takes it
+        assert_eq!(out.macros.get("photon_subrelease").map(String::as_str), Some("93"));
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("PHOTON_SUBRELEASE", "91")]);
+        assert_eq!(out.macros.get("photon_subrelease").map(String::as_str), Some("91"));
+        let mut ctx = crate::pkgstore::KeyCtx::default();
+        apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(ctx.variant.get("photon_subrelease").map(String::as_str), Some("91"));
+        // a builder whose list is not a literal: off
+        let pb = t.join("common/support/package-builder");
+        std::fs::write(pb.join("PackageManager.py"), "PKGS = ['a']\nclass PackageManager:\n    def _createBuildImage(self):\n        self._createSandboxBase(packagesToInstall=PKGS)\n").unwrap();
+        let out = plan_driver_out(&t, serde_json::json!({}), &[]);
+        assert!(out.off.iter().any(|o| o.contains("base sandbox's install list")), "{:?}", out.off);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// The store's own files never count as build progress: an instantly
+    /// failing pre-build still shows zero new output and stops after two
+    /// identical attempts. The plan driver's logs are not in the stage at
+    /// all, and the provenance record is skipped.
+    #[test]
+    fn the_package_stores_files_are_not_build_progress() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-progress-{}", std::process::id()));
+        let stage = t.join("5.0/stage");
+        let common_stage = t.join("common/stage");
+        std::fs::create_dir_all(stage.join("RPMS/x86_64")).unwrap();
+        std::fs::create_dir_all(&common_stage).unwrap();
+        let marker = stage.join(".sharukhan-iso-marker");
+        std::fs::write(&marker, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // what a lookup writes in the stage: the provenance record (and its temp file)
+        std::fs::write(stage.join(crate::pkgstore::PROVENANCE), "x\n").unwrap();
+        std::fs::write(stage.join(format!("{}.tmp", crate::pkgstore::PROVENANCE)), "x\n").unwrap();
+        for attempt in 1..=2 {
+            assert_eq!(count_newer(&[&stage, &common_stage], &marker), 0, "attempt {attempt}");
+        }
+        // an RPM the store placed after the marker, as its ledger records:
+        // an instantly failing pre-build after a restore still stops after
+        // 2 attempts (the rule in the pre-build loop: same exit, no progress)
+        let placed = "RPMS/x86_64/p-1-1.ph5.x86_64.rpm";
+        std::fs::write(stage.join(placed), "placed").unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::fs::write(stage.join(crate::pkgstore::PROVENANCE), format!("x86_64/p-1-1.ph5.x86_64.rpm\t{}\t{}\troot-a\t{at}\n", "a".repeat(64), "b".repeat(64))).unwrap();
+        let (mut prev_rc, mut prev_progress, mut stopped) = (0, 0, None);
+        for attempt in 1..=3 {
+            let prc = 2;
+            let progress = count_newer(&[&stage, &common_stage], &marker);
+            if attempt > 1 && prc == prev_rc && progress == 0 && prev_progress == 0 {
+                stopped = Some(attempt);
+                break;
+            }
+            prev_rc = prc;
+            prev_progress = progress;
+        }
+        assert_eq!(stopped, Some(2));
+        // a real output still counts
+        std::fs::write(stage.join("RPMS/x86_64/a-1-1.ph5.x86_64.rpm"), "rpm").unwrap();
+        assert_eq!(count_newer(&[&stage, &common_stage], &marker), 1);
+        // the plan driver's log dir is the build log dir's, never the stage's
+        let logs = crate::config::Config::load().build_log_dir.join("pkg-store-plan").join("sr91-root");
+        assert!(!logs.starts_with(&stage) && !logs.starts_with(&common_stage));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn rpm_check_mode_turns_the_store_off() {
+        let off = serde_json::json!({});
+        assert!(!rpm_check_on(&off, &off, None));
+        assert!(!rpm_check_on(&off, &off, Some("")), "build.py skips an empty make variable");
+        assert!(!rpm_check_on(&serde_json::json!({"rpm-check-flag": false}), &off, None));
+        // every value build.py reads as on, and the ones it stores as a truthy string
+        for v in ["enable", "enable_stop_on_error", "t", "true", "1", "yes", "y", "on", "TRUE", "0", "false", "bogus"] {
+            assert!(rpm_check_on(&off, &off, Some(v)), "RPMCHECK={v}");
+        }
+        assert!(rpm_check_on(&serde_json::json!({"rpm-check-flag": true}), &off, None));
+        assert!(rpm_check_on(&off, &serde_json::json!({"rpm-check-flag": "false"}), None), "a non-empty string is Python-true");
+        assert!(!rpm_check_on(&serde_json::json!({"rpm-check-flag": true}), &serde_json::json!({"rpm-check-flag": false}), None), "the release config wins");
+    }
+
+    /// The image make's own builds are looked up before it starts: the
+    /// image's package lists, or every spec for the full ISO.
+    #[test]
+    fn the_image_make_is_looked_up_over_what_it_builds() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-imgtargets-{}", std::process::id()));
+        let data = t.join("common/data");
+        std::fs::create_dir_all(&data).unwrap();
+        let arch = format!("packages_{}", std::env::consts::ARCH);
+        std::fs::write(data.join("packages_minimal.json"), serde_json::json!({"packages": ["bash", "llvm"], arch.clone(): ["grub2-efi"], "packages_other": ["nope"]}).to_string()).unwrap();
+        std::fs::write(data.join("packages_installer_initrd.json"), serde_json::json!({"packages": ["llvm", "initramfs"]}).to_string()).unwrap();
+        assert_eq!(image_make_targets(&t, ImgType::MinimalIso), vec!["@image", "bash", "llvm", "grub2-efi", "initramfs"]);
+        assert_eq!(image_make_targets(&t, ImgType::Iso), vec!["@image", "@all"]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     /// A retried make must not destroy the evidence of the attempt it retries:
     /// the failed (and the unfinished) packages' logs are kept, the built ones
@@ -6543,6 +7838,193 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
     }
+    // ---- package-builder-inputs-at-info ----
+
+    const REAL_PACKAGE_BUILDER: &str = include_str!("../tests/fixtures/photon-common/PackageBuilder.py");
+
+    fn run_inputs_fixup(base: &Path) -> Vec<String> {
+        let s = spec_at(base);
+        let mut seen = Vec::new();
+        {
+            let mut c = Ctx {
+                spec: &s,
+                dry: false,
+                log: &mut |l: &str| seen.push(l.to_string()),
+            };
+            spec_fixup(&mut c, Fixup::PackageBuilderInputsAtInfo).unwrap();
+        }
+        seen
+    }
+
+    /// On a copy of the real PackageBuilder.py (vmware/photon common
+    /// 229c1fb38b): exactly one line is added, right after the listing, at
+    /// its indent, and the file still parses as Python; a second run skips.
+    #[test]
+    fn the_inputs_fixup_adds_one_info_record_to_the_real_package_builder() {
+        let tmp = crate::safepath::test_base().join(format!("shk-inputs-fixup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let f = tmp.join("common").join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, REAL_PACKAGE_BUILDER).unwrap();
+        assert!(inputs_record_off(&tmp.join("common")).is_some(), "unfixed: the store is off");
+        let seen = run_inputs_fixup(&tmp);
+        assert!(seen.iter().any(|l| l.contains("fixed support/package-builder/PackageBuilder.py")), "{seen:?}");
+        let after = fs::read_to_string(&f).unwrap();
+        let (a, b): (Vec<&str>, Vec<&str>) = (REAL_PACKAGE_BUILDER.lines().collect(), after.lines().collect());
+        assert_eq!(b.len(), a.len() + 1);
+        let at = a.iter().position(|l| l.trim() == "inputRPMS = tdnf.processInstalled(response)").unwrap();
+        assert_eq!(&b[..=at], &a[..=at]);
+        assert_eq!(&b[at + 2..], &a[at + 1..]);
+        assert_eq!(b[at + 1], "                self.logger.info(response)  # sharukhan: package-builder-inputs-at-info");
+        let o = Command::new("python3")
+            .args(["-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())"])
+            .arg(&f)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(inputs_record_off(&tmp.join("common")), None, "fixed: the store may run");
+        // idempotent
+        let seen = run_inputs_fixup(&tmp);
+        assert!(seen.iter().any(|l| l.contains("[skip] package-builder-inputs-at-info: already at info")), "{seen:?}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), after);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Code that is not the expected listing is left alone, said, and the
+    /// store is off for the build.
+    #[test]
+    fn an_inputs_fixup_without_its_pattern_turns_the_store_off() {
+        let tmp = crate::safepath::test_base().join(format!("shk-inputs-nf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let f = tmp.join("common").join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let changed = REAL_PACKAGE_BUILDER.replace("errMsg=\"Listing final build inputs\",", "errMsg=\"Listing inputs\",");
+        let twice = format!("{REAL_PACKAGE_BUILDER}\n{REAL_PACKAGE_BUILDER}");
+        for text in [changed.as_str(), twice.as_str(), "print('no builder')\n"] {
+            fs::write(&f, text).unwrap();
+            let seen = run_inputs_fixup(&tmp);
+            assert!(seen.iter().any(|l| l.contains("[skip] package-builder-inputs-at-info: pattern not found")), "{seen:?}");
+            assert_eq!(fs::read_to_string(&f).unwrap(), text, "untouched");
+            let why = inputs_record_off(&tmp.join("common")).expect("store off");
+            assert!(why.contains("does not log its final build inputs at info"), "{why}");
+        }
+        fs::remove_file(&f).unwrap();
+        let seen = run_inputs_fixup(&tmp);
+        assert!(seen.iter().any(|l| l.contains("not in this tree")), "{seen:?}");
+        assert!(inputs_record_off(&tmp.join("common")).is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// merge_dicts over a common config without photon-build-param: the
+    /// release's dict is merged into {}, and its copy-to-sandbox files are
+    /// hashed.
+    #[test]
+    fn a_release_only_copy_to_sandbox_is_keyed() {
+        assert_eq!(merged_params(&serde_json::Value::Null, &serde_json::json!({"a": 1})), serde_json::json!({"a": 1}));
+        assert_eq!(merged_params(&serde_json::json!([1]), &serde_json::json!({"a": {"b": 1}})), serde_json::json!({"a": {"b": 1}}));
+        assert_eq!(merged_params(&serde_json::json!({"a": 1}), &serde_json::Value::Null), serde_json::json!({"a": 1}));
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-relcopy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let common = t.join("common");
+        let rel = t.join("5.0");
+        fs::create_dir_all(common.join("support/package-builder")).unwrap();
+        fs::create_dir_all(common.join("common/data")).unwrap();
+        fs::create_dir_all(common.join("tools")).unwrap();
+        fs::create_dir_all(&rel).unwrap();
+        fs::write(common.join("support/package-builder/constants.py"), "x").unwrap();
+        for (d, n) in [(&common, "build.py"), (&common, "Makefile"), (&rel, "Makefile")] {
+            fs::write(d.join(n), "x\n").unwrap();
+        }
+        fs::write(common.join("common/data/builder-pkg-preq.json"), "{}").unwrap();
+        fs::write(common.join("common/data/kernel-deps.json"), "{}").unwrap();
+        fs::write(common.join("tools/helper.sh"), "1").unwrap();
+        let com_cfg = serde_json::json!({"photon-path": "/x"});
+        let rel_cfg = serde_json::json!({"photon-build-param": {"copy-to-sandbox": {"h": {"src": "tools/helper.sh", "dest": "/root/h"}}}});
+        let merged = merged_params(&com_cfg["photon-build-param"], &rel_cfg["photon-build-param"]);
+        assert_eq!(merged["copy-to-sandbox"]["h"]["src"], "tools/helper.sh");
+        let a = builder_code_hash(&common, &rel, &merged).unwrap();
+        fs::write(common.join("tools/helper.sh"), "2").unwrap();
+        assert_ne!(builder_code_hash(&common, &rel, &merged).unwrap(), a, "the release's copied file is hashed");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    fn git_tree_with_real_package_builder(tag: &str) -> PathBuf {
+        let t = crate::safepath::test_base().join(format!("shk-inputs-git-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let f = t.join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, REAL_PACKAGE_BUILDER).unwrap();
+        let g = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&t).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        g(&["init", "-q"]);
+        g(&["add", "."]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"]);
+        t
+    }
+
+    /// PackageBuilder.py counts as the harness's own edit only when the
+    /// fixup is its one difference from HEAD; any other edit is foreign.
+    #[test]
+    fn only_the_inputs_fixup_is_the_harness_edit_of_package_builder() {
+        let t = git_tree_with_real_package_builder("only");
+        let f = t.join(INPUTS_RECORD_FILE);
+        assert!(!inputs_fixup_only(&t), "unchanged: nothing to explain by the fixup");
+        let InputsRecord::Fixable(fixed) = inputs_record(REAL_PACKAGE_BUILDER) else { panic!() };
+        fs::write(&f, &fixed).unwrap();
+        assert!(inputs_fixup_only(&t));
+        assert_eq!(undo_inputs_fixup(&fixed).as_deref(), Some(REAL_PACKAGE_BUILDER));
+        // the fixup plus another edit
+        fs::write(&f, format!("{fixed}# another edit\n")).unwrap();
+        assert!(!inputs_fixup_only(&t));
+        // the record line moved elsewhere
+        let moved = REAL_PACKAGE_BUILDER.replacen("import os\n", &format!("import os\n{INPUTS_RECORD_LINE}\n"), 1);
+        fs::write(&f, &moved).unwrap();
+        assert!(!inputs_fixup_only(&t));
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    /// The key's builder code hash is taken of the tree the build runs: the
+    /// fixup is an injection, every injection precedes the make stage (where
+    /// the store opens), and the hash after it is that of the fixed file.
+    #[test]
+    fn the_store_key_is_computed_over_the_fixed_up_package_builder() {
+        let tmp = crate::safepath::test_base().join(format!("shk-inputs-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let common = tmp.join("common");
+        let rel = tmp.join("5.0");
+        let f = common.join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::create_dir_all(common.join("common/data")).unwrap();
+        fs::create_dir_all(&rel).unwrap();
+        for (d, n) in [(&common, "build.py"), (&common, "Makefile"), (&common, "build-config.json"), (&rel, "Makefile"), (&rel, "build-config.json")] {
+            fs::write(d.join(n), "x\n").unwrap();
+        }
+        fs::write(common.join("common/data/builder-pkg-preq.json"), "{}").unwrap();
+        fs::write(common.join("common/data/kernel-deps.json"), "{}").unwrap();
+        fs::write(&f, REAL_PACKAGE_BUILDER).unwrap();
+        let p = serde_json::json!({});
+        let before = builder_code_hash(&common, &rel, &p).unwrap();
+        run_inputs_fixup(&tmp);
+        let after = builder_code_hash(&common, &rel, &p).unwrap();
+        assert_ne!(before, after);
+        let InputsRecord::Fixable(fixed) = inputs_record(REAL_PACKAGE_BUILDER) else { panic!() };
+        fs::write(&f, fixed).unwrap();
+        assert_eq!(builder_code_hash(&common, &rel, &p).unwrap(), after, "the hash is of the fixed file");
+        // the ordering: the fixup is an injection, and all of them precede the make
+        let sp = crate::buildmode::spec_for(&tmp.to_string_lossy(), "common", "5.0", "/out", "minimal-iso", "prebuilt", None, "2.8", &tmp.to_string_lossy(), None, None).unwrap();
+        let stages = sp.cascade();
+        let make = stages.iter().position(|s| matches!(s, Stage::Make)).unwrap();
+        let fix = stages
+            .iter()
+            .position(|s| matches!(s, Stage::Inject(Injection::SpecFixup(Fixup::PackageBuilderInputsAtInfo))))
+            .expect("the fixup is in every cascade");
+        assert!(fix < make);
+        assert!(stages.iter().enumerate().all(|(i, s)| !matches!(s, Stage::Inject(_)) || i < make));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
 }
 
 #[cfg(test)]

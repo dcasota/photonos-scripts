@@ -736,8 +736,15 @@ pub fn porcelain_paths(text: &str) -> Vec<String> {
 }
 
 /// A dirty path is explained when a patch names it or sharukhan writes it.
-pub fn unexplained(dirty: &[String], named: &[String]) -> Vec<String> {
-    dirty.iter().filter(|d| !named.contains(d) && !sharukhan_wrote(d)).cloned().collect()
+/// PackageBuilder.py is sharukhan's only when it differs from HEAD by the
+/// inputs fixup alone (`buildexec::inputs_fixup_only` in `dir`).
+pub fn unexplained(dir: &Path, dirty: &[String], named: &[String]) -> Vec<String> {
+    dirty
+        .iter()
+        .filter(|d| !named.contains(d) && !sharukhan_wrote(d))
+        .filter(|d| !(d.as_str() == crate::buildexec::INPUTS_RECORD_FILE && crate::buildexec::inputs_fixup_only(dir)))
+        .cloned()
+        .collect()
 }
 
 /// Whether `path` is one sharukhan writes itself. A spec fixup writes every
@@ -842,7 +849,7 @@ fn reset_build_tree(dir: &Path, patches: &Path, gate: &Path, branch: &str) -> Re
     }
     let status = String::from_utf8_lossy(&o.stdout).to_string();
     let dirty = porcelain_paths(&status);
-    let mut odd = unexplained(&dirty, &named);
+    let mut odd = unexplained(dir, &dirty, &named);
     if !odd.is_empty() {
         let untracked: Vec<String> = untracked_paths(&status).into_iter().filter(|u| odd.contains(u)).collect();
         let orphaned = orphaned_outputs(dir, &untracked)?;
@@ -2773,7 +2780,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(unexplained(&dirty, &named), vec!["SPECS/b/hand-edit.spec"]);
+        assert_eq!(unexplained(Path::new("/nonexistent"), &dirty, &named), vec!["SPECS/b/hand-edit.spec"]);
     }
 
     #[test]
@@ -2799,7 +2806,7 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(
-            unexplained(&dirty, &[]),
+            unexplained(Path::new("/nonexistent"), &dirty, &[]),
             vec![
                 "SPECS/90/python3/python3.signatures.json",
                 "SPECS/90/openjdk/openjdk17-fix.patch",

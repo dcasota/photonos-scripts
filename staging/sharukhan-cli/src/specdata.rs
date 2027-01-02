@@ -161,6 +161,408 @@ for spec, ver in sorted(reported):
 print("DEPS-OK %d" % len(seen))
 "#;
 
+/// The package store's plan driver: what the package builder builds for a
+/// `make` of the given targets, read with its own code. `expand` takes the
+/// targets' build closure as PackageManager does (PackageBuildDataGenerator
+/// over every version of every spec of each target), with the toolchain specs
+/// the toolchain steps build first; `describe` only the named specs. Per spec:
+/// the version, whether it is built, its builder stage, whether it installs
+/// from published repositories (versioned BuildRequires, ExtraBuildRequires,
+/// ExtraBuildRequiresSansSnapshot), its BuildRequires names and the binary
+/// packages the builder looks for.
+pub(crate) const PLAN_DRIVER: &str = r#"
+import ast, json, os, subprocess, sys
+pb, common_specs, release_specs, cfg, logdir, rpmdir, preq, mode, names_file = sys.argv[1:10]
+sys.path.insert(0, pb)
+from constants import constants
+c = json.load(open(cfg))
+# build.py's configdict: the common tree's build-config.json with the
+# release's merged over it (its merge_dicts: dicts recursively, anything
+# else replaced), then the make variables build.py reads from the environment
+def merge_dicts(a, b):
+    m = dict(a)
+    for k, v in b.items():
+        if isinstance(v, dict) and k in m and isinstance(m[k], dict):
+            m[k] = merge_dicts(m[k], v)
+        else:
+            m[k] = v
+    return m
+common_dir = os.path.normpath(os.path.join(pb, "..", ".."))
+common_cfg = os.path.join(common_dir, "build-config.json")
+params = json.load(open(common_cfg)).get("photon-build-param", {}) if os.path.isfile(common_cfg) else {}
+params = merge_dicts(params, c["photon-build-param"])
+# build.py: PHOTON_SUBRELEASE over the config's photon-subrelease, which a
+# release (4.0) may not have. A common tree whose build.py stops on an empty
+# one cannot build: the store is off. Otherwise none is set, as there.
+# (os.environ.get with the config as default: a set but empty one wins)
+subrelease = os.environ.get("PHOTON_SUBRELEASE", params.get("photon-subrelease"))
+subrelease = "" if subrelease is None else str(subrelease).strip()
+if subrelease:
+    params["photon-subrelease"] = subrelease
+else:
+    params.pop("photon-subrelease", None)
+    try:
+        stops = "photon-subrelease is empty" in open(os.path.join(common_dir, "build.py")).read()
+    except Exception:
+        stops = True
+    if stops:
+        # the make fails in build.py: nothing to plan, the store is off
+        print("OFF photon-subrelease is empty, and this build.py stops on it")
+        print("PLAN-OK 0")
+        sys.exit(0)
+# build.py set_default_value_of_config: the config's pkg-build-options
+# joined onto <cwd>/common/data/ (string concatenation; the Makefile runs
+# build.py in the common tree); process_env_build_params then replaces it
+# by a non-empty PKG_BUILD_OPTIONS as given, read relative to that cwd
+if "pkg-build-options" in params:
+    params["pkg-build-options"] = common_dir + "/common/data/" + str(params["pkg-build-options"])
+pre = dict(params)
+for k, v in {"KAT_BUILD": "kat-build", "CANISTER_BUILD": "canister-build", "ACVP_BUILD": "acvp-build",
+             "BUILD_SRC_RPM": "build-src-rpm", "BUILD_DBGINFO_RPM": "build-dbginfo-rpm", "RPMCHECK": "rpm-check-flag",
+             "RESUME_BUILD": "resume-build", "REBUILD": "rebuild", "PKG_BUILD_OPTIONS": "pkg-build-options",
+             "PACKAGE_REPO_URL": "package-repo-url", "PACKAGE_REPO_PATH": "package-repo-path",
+             "PACKAGE_REPO_SNAPSHOT_FILE_URL": "package-repo-snapshot-file-url", "BOOTSTRAP_REPO_PATH": "bootstrap-repo-path",
+             "TOOLCHAIN_BOOTSTRAP": "toolchain-bootstrap"}.items():
+    if os.environ.get(k):
+        params[v] = os.environ[k]
+def on(v):
+    return str(v).strip().lower() in ("1", "y", "yes", "t", "true", "on", "enable", "enable_stop_on_error")
+# what the package store cannot key: it is turned off for this make. The
+# builder tests rpm-check-flag by Python truth, and build.py stores any
+# non-empty RPMCHECK it does not read as true as that string ("0" included):
+# a set RPMCHECK, or a truthy flag, is check mode.
+if os.environ.get("RPMCHECK") or params.get("rpm-check-flag", False):
+    print("OFF rpm check mode")
+for k, why in (("bootstrap-repo-path", "a bootstrap repository is enabled"), ("package-repo-path", "the published repository is a local path"),
+               ("resume-build", "resume-build reuses half-built trees"), ("rebuild", "rebuild mode"), ("toolchain-bootstrap", "toolchain bootstrap mode")):
+    if params.get(k) and str(params.get(k)).strip().lower() not in ("0", "false", "no", ""):
+        print("OFF " + why)
+# source and debuginfo RPMs: what every build writes besides its binary
+# RPMs, so what an entry must hold. Read as build.py reads them: a
+# non-empty make variable through CommandUtils.strtobool, else int() of the
+# config value. A value build.py would fail on turns the store off.
+def build_py_flag(env, key):
+    v = os.environ.get(env)
+    if v:
+        s = v.lower()
+        if s in ("y", "yes", "t", "true", "on", "1", "enable"):
+            return 1
+        if s in ("n", "no", "f", "false", "off", "0", "disable"):
+            return 0
+        raise ValueError(v)
+    return int(pre[key])
+try:
+    dlist = pre.get("build-dbginfo-rpm-list", [])
+    if not isinstance(dlist, list) or not all(isinstance(x, str) for x in dlist):
+        raise ValueError("build-dbginfo-rpm-list")
+    print("FLAGS %d %d %s" % (1 if build_py_flag("BUILD_SRC_RPM", "build-src-rpm") else 0,
+                              1 if build_py_flag("BUILD_DBGINFO_RPM", "build-dbginfo-rpm") else 0,
+                              json.dumps(dlist)))
+except Exception:
+    print("OFF the source/debuginfo switches cannot be read as build.py reads them")
+# build.py drops the snapshot pin when SKIP_SNAPSHOT is set (int() != 0)
+try:
+    if int(os.environ.get("SKIP_SNAPSHOT", 0)) != 0:
+        print("OFF snapshot enforcement is skipped (SKIP_SNAPSHOT)")
+except Exception:
+    print("OFF SKIP_SNAPSHOT cannot be read as build.py reads it")
+if any(k.startswith("srp-signing") for k in params):
+    print("OFF signing is configured (signing_* macros)")
+for k in sorted(params):
+    if k in ("poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server", "pkg-build-options"):
+        continue
+    print("PARAM %s %s" % (k, json.dumps(params[k], sort_keys=True)))
+# the package build options in effect, by content (the file build.py
+# reads: see above; relative to the common tree, where build.py runs)
+opt = params.get("pkg-build-options")
+if opt is None:
+    print("OFF the config names no pkg-build-options, which build.py requires")
+if opt:
+    optf = opt if os.path.isabs(opt) else os.path.join(common_dir, opt)
+    try:
+        print("OPTS " + json.dumps(json.load(open(optf)), sort_keys=True))
+    except Exception:
+        print("OFF the package build options file %s cannot be read" % opt)
+constants.addSpecPath(common_specs)
+constants.addSpecPath(release_specs)
+os.makedirs(logdir, exist_ok=True)
+constants.setLogPath(logdir)
+constants.setLogLevel("error")
+constants.setDist(params["photon-dist-tag"])
+constants.setReleaseVersion(params["photon-release-version"])
+if subrelease and hasattr(constants, "setSubreleaseVersion"):
+    constants.setSubreleaseVersion(subrelease)
+constants.setPhotonBranch(c["photon-branch"])
+constants.setRpmPath(rpmdir)
+constants.setRPMCheck(on(params.get("rpm-check-flag", False)))
+constants.setKatBuild(on(params.get("kat-build", False)))
+constants.setCanisterBuild(on(params.get("canister-build", False)))
+constants.setAcvpBuild(on(params.get("acvp-build", False)))
+if hasattr(constants, "setCompressionMacro") and params.get("compression-macro"):
+    constants.setCompressionMacro(params["compression-macro"])
+constants.extraPackagesList = list(params.get("extra-packages-list", []))
+# the build numbers, as build.py takes them: `git rev-parse --short HEAD` in
+# the common tree (the Makefile runs build.py there) and in the release tree,
+# INPUT_PHOTON_BUILD_NUMBER over the latter
+def short_head(d):
+    try:
+        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=d, capture_output=True, text=True, check=True).stdout.strip() or None
+    except Exception:
+        return None
+bn = os.environ.get("INPUT_PHOTON_BUILD_NUMBER") or short_head(os.path.dirname(os.path.abspath(release_specs)))
+cbn = short_head(common_dir)
+if bn and hasattr(constants, "setBuildNumber"):
+    constants.setBuildNumber(bn)
+if cbn and hasattr(constants, "setCommonBuildNumber"):
+    constants.setCommonBuildNumber(cbn)
+if hasattr(constants, "setPkgPreqPath"):
+    if not preq:
+        sys.exit("ERROR: the common tree has no common/data/builder-pkg-preq.json, which its package builder requires")
+    constants.setPkgPreqPath(preq)
+elif preq:
+    constants.setReleasePkgPreqPath(preq)
+try:
+    constants.initialize()
+except Exception as e:
+    if subrelease:
+        raise
+    # a package builder that requires a subrelease, with none configured
+    print("OFF the package builder cannot start without a subrelease (%s)" % e)
+    print("PLAN-OK 0")
+    sys.exit(0)
+from SpecData import SPECS
+from StringUtils import StringUtils
+d = SPECS.getData()
+names = [l.strip() for l in open(names_file) if l.strip()]
+core = set(constants.listCoreToolChainPackages)
+tcs = set(constants.listToolChainPackages)
+for n in constants.listToolChainRPMsToInstall:
+    print("TC " + ("coreutils-selinux" if n == "coreutils" else n))
+# builder-pkg-preq.json's optional toolchain, with the rules that add to it
+if preq and os.path.isfile(preq):
+    pq = json.load(open(preq))
+    try:
+        sr = int(subrelease) if subrelease else None
+    except ValueError:
+        sr = None
+        print("OFF photon-subrelease %r is not a number the toolchain rules can compare" % subrelease)
+    opt = list(pq.get("defaults", pq).get("listOptionalToolChainRPMsToInstall", []))
+    for rule in pq.get("rules", []):
+        if rule.get("field") != "listOptionalToolChainRPMsToInstall":
+            continue
+        bounded = rule.get("minSubrelease") or rule.get("maxSubrelease")
+        if bounded and sr is None:
+            print("OFF a toolchain rule is bounded by subrelease, and there is none")
+            continue
+        if (rule.get("minSubrelease") and sr < rule["minSubrelease"]) or (rule.get("maxSubrelease") and sr > rule["maxSubrelease"]):
+            continue
+        opt += rule.get("packages", [])
+    for n in opt:
+        print("TC " + n)
+def built(spec, ver):
+    for r in d.getRPMPackages(spec, ver):
+        a = d.getBuildArch(r, ver)
+        if not os.path.isfile(os.path.join(rpmdir, a, f"{r}-{ver}.{a}.rpm")):
+            return False
+    return True
+def nv(pkgs):
+    out = []
+    for pkg in pkgs:
+        for base in d.getSpecNames(pkg):
+            for v in d.getVersions(base):
+                if f"{base}-{v}" not in out:
+                    out.append(f"{base}-{v}")
+    return out
+order = []
+if mode == "expand":
+    from PackageBuildDataGenerator import PackageBuildDataGenerator
+    # the toolchain steps first: each builds what of its list is not built
+    for lst in (constants.listCoreToolChainPackages, constants.listToolChainPackages):
+        for x in nv([n for n in lst if d.isRPMPackage(n)]):
+            s, v = StringUtils.splitPackageNameAndVersion(x)
+            if not built(s, v) and x not in order:
+                order.append(x)
+    # the image make (build.py's buildPackagesInJson / ForAllSpecs) leaves the
+    # extra packages out; a pre-build `make <pkg>` builds its package even so
+    if names[:1] == ["@image"]:
+        names = names[1:]
+        if names == ["@all"]:
+            names = list(d.getListPackages())
+        names = [n for n in names if n not in constants.extraPackagesList]
+    _, _, srt = PackageBuildDataGenerator(logPath=logdir).getPackageBuildData(nv(names))
+    for x in srt:
+        if x not in order:
+            order.append(x)
+else:
+    order = nv(names)
+for x in order:
+    s, v = StringUtils.splitPackageNameAndVersion(x)
+    stage = "core" if s in core else ("toolchain" if s in tcs else "packages")
+    strict = 1 if d.getStrictBRsForPkg(s, v) else 0
+    extra = 1 if d.getExtraBuildRequiresForPackage(s, v) else 0
+    sans = 1 if d.getExtraBuildRequiresSansSnapshotForPackage(s, v) else 0
+    print(f"PLAN {s} {v} {0 if built(s, v) else 1} {stage} {strict} {extra} {sans} {d.getSpecFile(s, v)}")
+    # what the sandbox installs besides the toolchain: BuildRequires, and the
+    # ExtraBuildRequires (with or without the snapshot)
+    for fld in (lambda o: o.buildRequires, lambda o: o.extraBuildRequires, lambda o: o.extraBuildRequiresSansSnapshot):
+        for b in d._getSpecObjField(s, v, field=fld) or []:
+            print(f"BR {s} {v} {b.package}")
+    for r in d.getRPMPackages(s, v):
+        print(f"RPM {s} {v} {r} {d.getBuildArch(r, v)}")
+    if not built(s, v):
+        # what its build declares it will put into the stage besides its
+        # names: Provides (the parser's providedBy), Obsoletes, Supplements
+        try:
+            mine = set(d.getPackages(s, v))
+            provided = [(getattr(c, "package", c), set(p)) for c, p in constants.providedBy.items()]
+        except Exception:
+            provided = None
+            print(f"OUTX {s} {v}")
+        for cap, provs in provided or []:
+            if mine & provs:
+                print(f"OUTP {s} {v} {cap}")
+        try:
+            text = open(d.getSpecFile(s, v), encoding="utf-8", errors="replace").read()
+        except Exception:
+            text = None
+            print(f"OUTX {s} {v}")
+        for line in (text or "").splitlines():
+            hd, _, val = line.partition(":")
+            tag = {"obsoletes": "OUTO", "supplements": "OUTS"}.get(hd.strip().lower())
+            if not tag:
+                continue
+            for tok in val.replace(",", " ").split():
+                if tok[0] in "<>=" or tok[0].isdigit():
+                    continue
+                if "%" in tok or "(" in tok:
+                    print(f"OUTX {s} {v}")
+                else:
+                    print(f"{tag} {s} {v} {tok}")
+# what the base sandbox installs besides the toolchain: the literal list
+# PackageManager._createBuildImage passes, read from the builder's own
+# source (not imported: it needs the docker module)
+try:
+    tree = ast.parse(open(os.path.join(pb, "PackageManager.py")).read())
+    fn = [n for c in ast.walk(tree) if isinstance(c, ast.ClassDef) and c.name == "PackageManager"
+          for n in c.body if isinstance(n, ast.FunctionDef) and n.name == "_createBuildImage"]
+    base = None
+    for node in (ast.walk(fn[0]) if fn else []):
+        if isinstance(node, ast.keyword) and node.arg == "packagesToInstall" and isinstance(node.value, ast.List):
+            base = [e.value for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+            if len(base) != len(node.value.elts):
+                base = None
+    if base is None:
+        print("OFF the base sandbox's install list cannot be read from PackageManager")
+    for n in base or []:
+        print("BASE " + n)
+except Exception as e:
+    print("OFF the base sandbox's install list cannot be read (%s)" % type(e).__name__)
+# every macro the builder passes to rpmbuild (SpecData adds the KERNEL_* ones)
+for k in sorted(constants.userDefinedMacros):
+    print("MACRO %s %s" % (k, constants.userDefinedMacros[k]))
+print("PLAN-OK %d" % len(order))
+"#;
+
+/// Parse the plan driver's output: the specs in build order, the toolchain
+/// every sandbox installs, the builder's macros and parameters, and why the
+/// store must stay off, if it must.
+pub fn parse_plan(stdout: &str) -> Option<crate::pkgstore::PlanOut> {
+    stdout.lines().find(|l| l.starts_with("PLAN-OK "))?;
+    let mut out = crate::pkgstore::PlanOut::default();
+    for l in stdout.lines() {
+        let f: Vec<&str> = l.split(' ').collect();
+        match f.first().copied() {
+            Some("TC") if f.len() == 2 => out.tc.push(f[1].to_string()),
+            Some("OFF") => out.off.push(f[1..].join(" ")),
+            Some("FLAGS") if f.len() >= 4 => {
+                out.flags = Some((f[1] == "1", f[2] == "1", serde_json::from_str(&f[3..].join(" ")).ok()?));
+            }
+            Some("PARAM") => out.params.push(f[1..].join(" ")),
+            Some("OPTS") => out.opts = Some(f[1..].join(" ")),
+            Some("BASE") if f.len() == 2 => out.base.push(f[1].to_string()),
+            Some("MACRO") if f.len() >= 2 => {
+                out.macros.insert(f[1].to_string(), f[2..].join(" "));
+            }
+            Some("PLAN") if f.len() >= 9 => out.plans.push(crate::pkgstore::SpecPlan {
+                spec: f[1].into(),
+                version: f[2].into(),
+                unbuilt: f[3] == "1",
+                stage: crate::pkgstore::Stage::parse(f[4]),
+                strict: f[5] == "1",
+                extra: f[6] == "1",
+                sans: f[7] == "1",
+                dir: Path::new(&f[8..].join(" ")).parent()?.to_path_buf(),
+                brs: Vec::new(),
+                rpms: Vec::new(),
+                outs: Default::default(),
+            }),
+            Some(t @ ("OUTP" | "OUTO" | "OUTS")) if f.len() >= 4 => {
+                let p = out.plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
+                let v = match t {
+                    "OUTP" => &mut p.outs.provides,
+                    "OUTO" => &mut p.outs.obsoletes,
+                    _ => &mut p.outs.supplements,
+                };
+                v.push(f[3].to_string());
+            }
+            Some("OUTX") if f.len() >= 3 => {
+                let p = out.plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
+                p.outs.unknown = true;
+            }
+            Some(t @ ("BR" | "RPM")) if f.len() >= 4 => {
+                let p = out.plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
+                if t == "BR" {
+                    p.brs.push(f[3].to_string());
+                } else {
+                    p.rpms.push((f[3].to_string(), f.get(4).copied().unwrap_or("x86_64").to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Run the plan driver (see PLAN_DRIVER) over the release tree and stage.
+pub fn build_plan(
+    inputs: &Inputs,
+    release_specs: &Path,
+    rpm_dir: &Path,
+    names: &[String],
+    expand: bool,
+    log_dir: &Path,
+) -> Result<crate::pkgstore::PlanOut, String> {
+    if let Some(m) = inputs.missing() {
+        return Err(format!("cannot run the package builder's spec parser: {m}"));
+    }
+    std::fs::create_dir_all(log_dir).map_err(|e| format!("{}: {e}", log_dir.display()))?;
+    let names_file = log_dir.join("plan-names.txt");
+    let text: String = names.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(&names_file, text).map_err(|e| format!("{}: {e}", names_file.display()))?;
+    let args: Vec<OsString> = vec![
+        "-c".into(),
+        PLAN_DRIVER.into(),
+        inputs.package_builder.clone().into(),
+        inputs.common_specs.clone().into(),
+        release_specs.into(),
+        inputs.build_config.clone().into(),
+        log_dir.into(),
+        rpm_dir.into(),
+        preq_arg(inputs, release_specs),
+        (if expand { "expand" } else { "describe" }).into(),
+        names_file.into(),
+    ];
+    let out = crate::builder::python_command_with(&inputs.package_builder, &args, &[log_dir.to_path_buf()], &mut |l| eprintln!("{l}"))?
+        .output()
+        .map_err(|e| format!("running python3: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match (out.status.success(), parse_plan(&stdout)) {
+        (true, Some(p)) => Ok(p),
+        _ => Err(builder_error(&stdout, &stderr)),
+    }
+}
+
 /// A spec an already-built package needs at runtime whose RPMs are missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unbuilt {
@@ -415,6 +817,21 @@ pub fn builder_error(stdout: &str, stderr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_plan_output_carries_macros_params_the_optional_toolchain_and_off_reasons() {
+        let out = "OFF rpm check mode\nPARAM build-dbginfo-rpm true\nTC gcc\nTC opt-tool\n\
+PLAN sysdig 0.1-2.ph5 1 packages 0 0 0 /t/SPECS/sysdig/sysdig.spec\nBR sysdig 0.1-2.ph5 linux-devel\n\
+RPM sysdig 0.1-2.ph5 sysdig x86_64\nMACRO KERNEL_RELEASE 2.ph5\nMACRO _binary_payload w19.zstdio\nPLAN-OK 1\n";
+        let p = parse_plan(out).unwrap();
+        assert_eq!(p.off, vec!["rpm check mode"]);
+        assert_eq!(p.tc, vec!["gcc", "opt-tool"]);
+        assert_eq!(p.params, vec!["build-dbginfo-rpm true"]);
+        assert_eq!(p.macros.get("KERNEL_RELEASE").map(String::as_str), Some("2.ph5"));
+        assert_eq!(p.plans[0].brs, vec!["linux-devel"]);
+        assert_eq!(p.plans[0].dir, Path::new("/t/SPECS/sysdig"));
+        assert!(parse_plan("PLAN x 1 1 packages 0 0 0 /a/b.spec\n").is_none(), "no PLAN-OK: no plan");
+    }
+
     use super::*;
     use std::process::Command;
 

@@ -270,6 +270,10 @@ pub enum Fixup {
     RunInChrootFd255,
     /// Consecutive blank lines make Photon's spec checker fail.
     SpecBlankLines,
+    /// PackageBuilder collects each build's installed set ("Listing final
+    /// build inputs") but logs it only at debug; the package store needs
+    /// it at the default info level. Logging only.
+    PackageBuilderInputsAtInfo,
 }
 
 impl Fixup {
@@ -280,6 +284,7 @@ impl Fixup {
             Fixup::SssdSerialMakeInstall => "sssd-serial-make-install",
             Fixup::RunInChrootFd255 => "run-in-chroot-fd-255",
             Fixup::SpecBlankLines => "spec-consecutive-blank-lines",
+            Fixup::PackageBuilderInputsAtInfo => "package-builder-inputs-at-info",
         }
     }
     /// Which tree it edits. `RunInChrootFd255` is in the package builder, so it
@@ -287,7 +292,7 @@ impl Fixup {
     /// another thing the release-tree patch mechanism could never have carried.
     pub fn tree(&self) -> Tree {
         match self {
-            Fixup::RunInChrootFd255 => Tree::Common,
+            Fixup::RunInChrootFd255 | Fixup::PackageBuilderInputsAtInfo => Tree::Common,
             _ => Tree::Release,
         }
     }
@@ -576,6 +581,7 @@ pub fn spec_for(
         Fixup::Python3PgoTestGenerators,
         Fixup::SssdSerialMakeInstall,
         Fixup::RunInChrootFd255,
+        Fixup::PackageBuilderInputsAtInfo,
     ] {
         spec.injections.push(Injection::SpecFixup(f));
     }
@@ -802,6 +808,7 @@ mod tests {
     #[test]
     fn a_package_builder_fixup_targets_the_common_tree() {
         assert_eq!(Fixup::RunInChrootFd255.tree(), Tree::Common);
+        assert_eq!(Fixup::PackageBuilderInputsAtInfo.tree(), Tree::Common);
         for f in [
             Fixup::OpenJdkWsl2,
             Fixup::Python3PgoTestGenerators,
