@@ -60,6 +60,14 @@
 //! time; never its ctime, which a link or unlink elsewhere moves. Lookups repeat in
 //! rounds, so a reused toolchain package makes its dependents ready.
 //!
+//! **Every file the build writes.** An entry holds what the build's log
+//! names in its `Wrote:` lines: the binary RPMs, the debuginfo RPMs when
+//! build-dbginfo-rpm or its list asks for them, and the SRPM (as
+//! `SRPMS/<spec>-<version>.src.rpm`) when build-src-rpm is on. The switches
+//! are keyed (`outputs`) and recorded in `outputs.tsv`; an entry lacking a
+//! file they require is a miss, and a build that did not write one is not
+//! filed.
+//!
 //! **Consistency within a root.** A reused package is the stored RPMs,
 //! placed into `stage/RPMS` and recorded in the provenance ledger under the
 //! key; every later build in that root installs those bytes and keys them
@@ -94,7 +102,7 @@ use std::time::SystemTime;
 pub const STORE_DIR: &str = ".sharukhan-pkg-store";
 /// The stage's record of which RPMs the store filed or placed, under which key.
 pub const PROVENANCE: &str = ".sharukhan-pkg-provenance.tsv";
-const SCHEMA: &str = "1";
+const SCHEMA: &str = "2";
 pub const KEEP_PER_SPEC: usize = 3;
 /// The store's own bytes (files no stage shares by hard link) are pruned,
 /// oldest entry first, beyond SHARUKHAN_PKG_STORE_MAX_GB or this many GiB.
@@ -697,6 +705,8 @@ pub struct PlanOut {
     pub opts: Option<String>,
     /// what the base sandbox installs (PackageManager._createBuildImage)
     pub base: Vec<String>,
+    /// build-src-rpm, build-dbginfo-rpm and build-dbginfo-rpm-list in effect
+    pub flags: Option<(bool, bool, Vec<String>)>,
 }
 
 /// The inputs every package of one build shares.
@@ -716,6 +726,46 @@ pub struct KeyCtx {
     /// who builds: recorded in the origin of what is filed
     pub root_label: String,
     pub run_label: String,
+    /// build-src-rpm in effect: every build also writes its SRPM
+    pub srpm: bool,
+    /// build-dbginfo-rpm in effect, and build-dbginfo-rpm-list
+    pub debuginfo: bool,
+    pub debuginfo_list: Vec<String>,
+}
+
+impl KeyCtx {
+    /// What a build of `spec` writes besides its binary RPMs, as the
+    /// package builder decides it: (its SRPM, its debuginfo RPMs).
+    pub fn outputs(&self, spec: &str) -> (bool, bool) {
+        (
+            self.srpm,
+            self.debuginfo || self.debuginfo_list.iter().any(|s| s == spec),
+        )
+    }
+}
+
+/// The entry's `outputs.tsv`: what its build was asked to write.
+fn outputs_text(srpm: bool, debuginfo: bool) -> String {
+    format!("srpm\t{}\ndebuginfo\t{}\n", srpm as u8, debuginfo as u8)
+}
+
+/// Where a manifest path lives in the stage: `SRPMS/<file>` under the
+/// stage's SRPMS, anything else (`<arch>/<file>`) under its RPMS.
+pub(crate) fn stage_path(stage: &Path, rel: &str) -> PathBuf {
+    match rel.strip_prefix("SRPMS/") {
+        Some(f) => stage.join("SRPMS").join(f),
+        None => stage.join("RPMS").join(rel),
+    }
+}
+
+/// The manifest path of a stage file: the inverse of [`stage_path`].
+fn stage_rel(stage: &Path, f: &Path) -> Option<String> {
+    if let Ok(r) = f.strip_prefix(stage.join("SRPMS")) {
+        return Some(format!("SRPMS/{}", r.to_string_lossy()));
+    }
+    f.strip_prefix(stage.join("RPMS"))
+        .ok()
+        .map(|r| r.to_string_lossy().into_owned())
 }
 
 /// The published repositories' candidates, as read before the make.
@@ -1020,6 +1070,11 @@ pub fn compute_in(
         "toolchain\t{}",
         tc.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")
     ));
+    let (want_srpm, want_dbg) = ctx.outputs(&plan.spec);
+    lines.push(format!(
+        "outputs\tsrpm={} debuginfo={}",
+        want_srpm as u8, want_dbg as u8
+    ));
     lines.push(format!("buildparams\t{}", ctx.build_params));
     lines.push(format!("buildercode\t{}", ctx.builder_code));
     lines.push(format!("builder\t{}", ctx.builder_image));
@@ -1185,6 +1240,16 @@ pub fn explain_miss(root: &Path, spec: &str, inp: &Inputs) -> Vec<String> {
     }
 }
 
+/// The source/debuginfo switches `inp` was keyed under.
+fn ctx_outputs(inp: &Inputs) -> (bool, bool) {
+    let line = inp
+        .text
+        .lines()
+        .find_map(|l| l.strip_prefix("outputs\t"))
+        .unwrap_or("");
+    (line.contains("srpm=1"), line.contains("debuginfo=1"))
+}
+
 /// Place the entry stored under `inp` into the stage, or say why not.
 ///
 /// An entry is discarded only when the store shows it is bad: its inputs
@@ -1223,6 +1288,31 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
             "the entry lacks {m}, which the package builder looks for"
         ));
     }
+    // every file the real build would write: its SRPM and its debuginfo
+    // RPMs when the switches in effect ask for them. An entry filed under
+    // other switches, or that lacks them, is a miss, never a partial restore.
+    let (want_srpm, want_dbg) = ctx_outputs(inp);
+    let srpm_rel = format!("SRPMS/{}", plan.srpm());
+    if want_srpm && !rels.contains(srpm_rel.as_str()) {
+        return Lookup::Miss(vec![format!(
+            "the entry has no source RPM {}, and build-src-rpm is on",
+            plan.srpm()
+        )]);
+    }
+    if !want_srpm && rels.iter().any(|r| r.starts_with("SRPMS/")) {
+        return Lookup::Miss(vec![
+            "the entry holds a source RPM, and build-src-rpm is off".into(),
+        ]);
+    }
+    let filed = fs::read_to_string(dir.join("outputs.tsv")).unwrap_or_default();
+    if filed != outputs_text(want_srpm, want_dbg) {
+        return Lookup::Miss(vec![format!(
+            "the entry was not filed with the source/debuginfo RPMs this build writes (srpm {}, debuginfo {}; the entry records {:?})",
+            want_srpm as u8,
+            want_dbg as u8,
+            filed.trim().replace('\n', " ")
+        )]);
+    }
     // the stored files against their manifest: the only proof of a bad entry
     for (rel, want) in &man {
         match sha256::file(&dir.join("rpms").join(rel)) {
@@ -1240,13 +1330,12 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
             Err(e) => return Lookup::Blocked(format!("the stored {rel} cannot be read ({e})")),
         }
     }
-    let rpms = stage.join("RPMS");
     // A file already in the stage under the same name but with other bytes
     // would be replaced under metadata createrepo --update may keep: the
     // build makes the package instead. One with the same bytes is kept as is.
     let mut there: BTreeSet<String> = BTreeSet::new();
     for (rel, want) in &man {
-        let dst = rpms.join(rel);
+        let dst = stage_path(stage, rel);
         if dst.exists() {
             if sha256::file(&dst).ok().as_deref() != Some(want.as_str()) {
                 return Lookup::Blocked(format!(
@@ -1264,7 +1353,7 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
             placed.push((rel.clone(), want.clone()));
             continue;
         }
-        let dst = rpms.join(rel);
+        let dst = stage_path(stage, rel);
         match copy_verified(&dir.join("rpms").join(rel), &dst) {
             Ok(h) if h == *want => {
                 created.push(rel.clone());
@@ -1288,7 +1377,7 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
     }
     let undo = |created: &[String]| {
         for r in created {
-            let _ = fs::remove_file(rpms.join(r));
+            let _ = fs::remove_file(stage_path(stage, r));
         }
     };
     if let Some(why) = fail {
@@ -1355,14 +1444,15 @@ pub fn store(
         ));
         fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         let r = (|| -> Result<(), String> {
-            let rpms = stage.join("RPMS");
             let mut man = Vec::new();
             for f in files {
-                let rel = f
-                    .strip_prefix(&rpms)
-                    .map_err(|_| format!("{} is not under {}", f.display(), rpms.display()))?
-                    .to_string_lossy()
-                    .into_owned();
+                let rel = stage_rel(stage, f).ok_or_else(|| {
+                    format!(
+                        "{} is not under {}'s RPMS or SRPMS",
+                        f.display(),
+                        stage.display()
+                    )
+                })?;
                 let dst = tmp.join("rpms").join(&rel);
                 fs::create_dir_all(dst.parent().unwrap_or(&tmp)).map_err(|e| e.to_string())?;
                 // a hard link shares the stage's bytes: no second copy while the stage keeps it
@@ -1374,6 +1464,8 @@ pub fn store(
             man.sort();
             fs::write(tmp.join("inputs.tsv"), &inp.text).map_err(|e| e.to_string())?;
             fs::write(tmp.join("origin.tsv"), format!("{origin}\n")).map_err(|e| e.to_string())?;
+            let (ws, wd) = ctx_outputs(inp);
+            fs::write(tmp.join("outputs.tsv"), outputs_text(ws, wd)).map_err(|e| e.to_string())?;
             let text: String = man.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
             fs::write(tmp.join("manifest.tsv"), text).map_err(|e| e.to_string())?;
             fs::create_dir_all(root.join(&plan.spec)).map_err(|e| e.to_string())?;
@@ -1392,13 +1484,9 @@ pub fn store(
         ));
     }
     let mut prov = read_provenance(stage);
-    let rpms = stage.join("RPMS");
     for f in files {
-        if let (Ok(rel), Ok(h)) = (f.strip_prefix(&rpms), sha256::file(f)) {
-            prov.insert(
-                rel.to_string_lossy().into_owned(),
-                (h, inp.key.clone(), origin.to_string(), None),
-            );
+        if let (Some(rel), Ok(h)) = (stage_rel(stage, f), sha256::file(f)) {
+            prov.insert(rel, (h, inp.key.clone(), origin.to_string(), None));
         }
     }
     write_provenance(stage, &prov)?;
@@ -1860,7 +1948,8 @@ fn peek(s: &mut Session, root: &Path, plan: &SpecPlan, inp: &Inputs) -> Peek {
     };
     let man = parse_manifest(&text);
     let mut v = Vec::new();
-    for (rel, _) in man {
+    // the binary RPMs: what a sandbox can install (an SRPM never)
+    for (rel, _) in man.into_iter().filter(|(r, _)| !r.starts_with("SRPMS/")) {
         let p = dir.join("rpms").join(&rel);
         let hdr = match s.hdr(&p) {
             Ok(h) => h,
@@ -2071,7 +2160,7 @@ pub fn lookup_within(
                     say(&format!("  reused {}-{} from the package store (key {key}, built in {from}): {} RPM(s), every one verified by sha256", p.spec, p.version, rels.len()));
                     let rpms = env.stage.join("RPMS");
                     let mut new = Vec::new();
-                    for r in &rels {
+                    for r in rels.iter().filter(|r| !r.starts_with("SRPMS/")) {
                         let path = rpms.join(r);
                         if let Ok(hdr) = s.hdr(&path) {
                             new.push(Cand {
@@ -2088,7 +2177,7 @@ pub fn lookup_within(
                     reused.push(p.spec.clone());
                     placed_any = true;
                 }
-                Lookup::Miss(_) => say(&format!("  package store: the entry of {}-{} went away; the build makes it", p.spec, p.version)),
+                Lookup::Miss(why) => say(&format!("  package store: {}-{} not reused (key {key}): {}; the build makes it", p.spec, p.version, why.join("; "))),
                 Lookup::Refused(why) => say(&format!("  package store: REFUSED the stored {}-{} under key {key}: {why}; the build makes it", p.spec, p.version)),
                 Lookup::Blocked(why) => say(&format!(
                     "  package store: {}-{} not reused (key {key}): {why}; the build makes it",
@@ -2106,6 +2195,76 @@ pub fn lookup_within(
             return reused;
         }
     }
+}
+
+/// What the build of `p` wrote, as the package builder itself lists it: the
+/// `Wrote:` lines of `LOGS/<spec>-<version>/<spec>.log`, each under the
+/// stage's RPMS or SRPMS. Refused unless every one is in the stage, newer
+/// than `since`, the binary RPMs the builder looks for are among them, and
+/// the SRPM is there exactly when build-src-rpm is on.
+fn written(
+    stage: &Path,
+    p: &SpecPlan,
+    ctx: &KeyCtx,
+    since: SystemTime,
+) -> Result<Vec<PathBuf>, String> {
+    let log = p.logs_dir(stage).join(format!("{}.log", p.spec));
+    let text = fs::read(&log)
+        .map_err(|e| format!("its build log {} cannot be read ({e})", log.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    let mut rels: BTreeSet<String> = BTreeSet::new();
+    for l in text.lines() {
+        let Some(w) = l.strip_prefix("Wrote: ") else {
+            continue;
+        };
+        let w = w.trim();
+        // the builder's own split: /SRPMS/ first, as /RPMS/ is inside it
+        let rel = if let Some(i) = w.rfind("/SRPMS/") {
+            format!("SRPMS/{}", &w[i + 7..])
+        } else if let Some(i) = w.rfind("/RPMS/") {
+            w[i + 6..].to_string()
+        } else {
+            return Err(format!("its build log names {w}, outside RPMS and SRPMS"));
+        };
+        if rel.contains("..") || rel.ends_with('/') {
+            return Err(format!("its build log names {w}"));
+        }
+        rels.insert(rel);
+    }
+    if rels.is_empty() {
+        return Err("its build log names no written RPM".into());
+    }
+    for r in p.rpm_rels() {
+        if !rels.contains(&r) {
+            return Err(format!(
+                "its build log does not name {r}, which the package builder looks for"
+            ));
+        }
+    }
+    let (want_srpm, _) = ctx.outputs(&p.spec);
+    let srpm = format!("SRPMS/{}", p.srpm());
+    let srpms: Vec<&String> = rels.iter().filter(|r| r.starts_with("SRPMS/")).collect();
+    if want_srpm && !rels.contains(&srpm) {
+        return Err(format!(
+            "build-src-rpm is on, but its source RPM {} was not written",
+            p.srpm()
+        ));
+    }
+    if let Some(x) = srpms.iter().find(|r| ***r != srpm || !want_srpm) {
+        return Err(format!(
+            "its build wrote {x}, which the switches in effect do not explain"
+        ));
+    }
+    let mut out = Vec::new();
+    for r in &rels {
+        let f = stage_path(stage, r);
+        match fs::metadata(&f).and_then(|m| m.modified()) {
+            Ok(t) if t > since => out.push(f),
+            Ok(_) => return Err(format!("{r} in the stage is older than this attempt")),
+            Err(_) => return Err(format!("{r}, which its build wrote, is not in the stage")),
+        }
+    }
+    Ok(out)
 }
 
 /// After a successful make attempt that began at `since`: file every spec of
@@ -2174,13 +2333,17 @@ pub fn file_built(
             say(&format!("  package store: {} not stored: {why}", p.spec));
             continue;
         }
-        // every output of this build: each RPM of its source RPM
-        let own = p.srpm();
-        let files: Vec<PathBuf> = local
-            .iter()
-            .filter(|c| c.hdr.sourcerpm.as_deref() == Some(own.as_str()))
-            .filter_map(|c| c.path.clone())
-            .collect();
+        // every output of this build, as its build log names them
+        let files = match written(env.stage, p, env.ctx, since) {
+            Ok(f) => f,
+            Err(why) => {
+                say(&format!(
+                    "  package store: {}-{} not stored: {why}",
+                    p.spec, p.version
+                ));
+                continue;
+            }
+        };
         // The build began no earlier than the attempt (`since`) and than its
         // LOGS directory, which the package builder recreates before the
         // sandbox install; a directory left from an earlier attempt is older
@@ -2415,11 +2578,55 @@ mod tests {
     /// The fake build: every unbuilt spec of the plan in order, each with a
     /// LOGS dir born before its RPMs, with bytes no other build repeats.
     fn fake_make(stage: &Path, plan: &mut [SpecPlan], calls: &mut Vec<String>) {
+        fake_make_as(stage, plan, calls, &KeyCtx::default())
+    }
+
+    /// The build log the package builder leaves: a `Wrote:` line for each
+    /// file (a path under the stage's RPMS or SRPMS), as the sandbox names it.
+    fn wrote_log(stage: &Path, p: &SpecPlan, files: &[PathBuf]) {
+        fs::create_dir_all(p.logs_dir(stage)).unwrap();
+        let mut text = String::from("+ rpmbuild\n");
+        for f in files {
+            let rel = stage_rel(stage, f).unwrap();
+            let inside = match rel.strip_prefix("SRPMS/") {
+                Some(x) => format!("/usr/src/photon/SRPMS/{x}"),
+                None => format!("/usr/src/photon/RPMS/{rel}"),
+            };
+            text.push_str(&format!("Wrote: {inside}\n"));
+        }
+        fs::write(p.logs_dir(stage).join(format!("{}.log", p.spec)), text).unwrap();
+    }
+
+    /// [`wrote_log`] for the binary RPMs the builder looks for.
+    fn wrote_plan_log(stage: &Path, p: &SpecPlan) {
+        let files: Vec<PathBuf> = p
+            .rpm_rels()
+            .iter()
+            .map(|r| stage.join("RPMS").join(r))
+            .collect();
+        wrote_log(stage, p, &files);
+    }
+
+    /// [`fake_make`] writing what `ctx`'s switches ask for: each spec's SRPM
+    /// and a `<spec>-debuginfo` RPM.
+    fn fake_make_as(stage: &Path, plan: &mut [SpecPlan], calls: &mut Vec<String>, ctx: &KeyCtx) {
         for p in plan.iter_mut().filter(|p| p.unbuilt) {
             fs::create_dir_all(p.logs_dir(stage)).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(15));
             let nonce = format!("{}-{:?}", p.spec, SystemTime::now());
-            for (n, _) in &p.rpms {
+            let (want_srpm, want_dbg) = ctx.outputs(&p.spec);
+            let mut wrote = Vec::new();
+            if want_srpm {
+                let f = stage.join("SRPMS").join(p.srpm());
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(&f, format!("srpm {nonce}")).unwrap();
+                wrote.push(f);
+            }
+            let mut names: Vec<String> = p.rpms.iter().map(|(n, _)| n.clone()).collect();
+            if want_dbg {
+                names.push(format!("{}-debuginfo", p.spec));
+            }
+            for n in &names {
                 let provides: Vec<&str> = vec![];
                 let req: Vec<&str> = if p.spec == "app" {
                     vec!["lib-devel"]
@@ -2442,7 +2649,9 @@ mod tests {
                     }),
                 )
                 .unwrap();
+                wrote.push(path);
             }
+            wrote_log(stage, p, &wrote);
             p.unbuilt = false;
             calls.push(p.spec.clone());
             // the builder publishes, then starts the next package: never in one clock tick
@@ -2498,7 +2707,7 @@ mod tests {
         let since = SystemTime::now() - std::time::Duration::from_millis(5);
         std::thread::sleep(std::time::Duration::from_millis(15));
         let mut calls = Vec::new();
-        fake_make(stage, &mut plan, &mut calls);
+        fake_make_as(stage, &mut plan, &mut calls, ctx);
         let mut all = plans(tree);
         mutate(&mut all);
         file_built(&mut s, &env, &all, since, &mut |l| log.push(l.to_string()));
@@ -3356,6 +3565,7 @@ mod tests {
                     )
                     .unwrap();
                 }
+                wrote_plan_log(&sa, p);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -3835,6 +4045,7 @@ mod tests {
                 )
                 .unwrap();
             }
+            wrote_plan_log(&sa, p);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let tc = vec!["gcc".to_string()];
@@ -4126,10 +4337,18 @@ mod tests {
                 .filter_map(|m| out.macros.get(*m).map(|v| (m.to_string(), v.clone())))
                 .collect();
             c.macros = out.macros;
+            let (fs_, fd, fl) = out
+                .flags
+                .clone()
+                .expect("the plan driver reports the source/debuginfo switches");
+            (c.srpm, c.debuginfo, c.debuginfo_list) = (fs_, fd, fl);
             eprintln!(
-                "LIVE macros: {:?}; off: {:?}; toolchain: {} name(s); base sandbox: {:?}",
+                "LIVE macros: {:?}; off: {:?}; srpm {} debuginfo {} list {:?}; toolchain: {} name(s); base sandbox: {:?}",
                 c.macros,
                 out.off,
+                c.srpm,
+                c.debuginfo,
+                c.debuginfo_list,
                 tc.len(),
                 out.base
             );
@@ -4161,12 +4380,17 @@ mod tests {
                             .filter(|l| l.starts_with("in:"))
                             .count();
                         eprintln!(
-                            "LIVE   {}-{} [{:?}] key {} over {ins} inputs in {:?}",
+                            "LIVE   {}-{} [{:?}] key {} over {ins} inputs in {:?}; {}",
                             p.spec,
                             p.version,
                             p.stage,
                             short(&k.inputs.key),
-                            t1.elapsed()
+                            t1.elapsed(),
+                            k.inputs
+                                .text
+                                .lines()
+                                .find(|l| l.starts_with("outputs"))
+                                .unwrap_or("no outputs line")
                         );
                         match first.get(n) {
                             None => {
@@ -4595,5 +4819,337 @@ mod tests {
             !log.iter().any(|l| l.contains("entered the stage after")),
             "{log:?}"
         );
+    }
+    // ---- source and debuginfo RPMs ----
+
+    fn ctx_out(root: &str, srpm: bool, list: &[&str]) -> KeyCtx {
+        KeyCtx {
+            srpm,
+            debuginfo_list: list.iter().map(|s| s.to_string()).collect(),
+            ..ctx(root)
+        }
+    }
+
+    fn lookup_with(
+        store: &Path,
+        tree: &Path,
+        stage: &Path,
+        c: &KeyCtx,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut s = Session::default();
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let none = BTreeMap::new();
+        let env = Env {
+            store,
+            stage,
+            ctx: c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut plan = plans(tree);
+        let mut log = Vec::new();
+        let reused = lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+        (reused, log)
+    }
+
+    fn manifest_rels(entry: &Path) -> Vec<String> {
+        parse_manifest(&fs::read_to_string(entry.join("manifest.tsv")).unwrap())
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect()
+    }
+
+    /// With build-src-rpm on and lib in the debuginfo list: each entry holds
+    /// the SRPM, lib's also its debuginfo RPM, and a second root gets all of
+    /// them placed, byte for byte, with no build.
+    #[test]
+    fn srpms_and_debuginfo_rpms_are_filed_and_restored() {
+        let t = tmp("srpm");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let a = run(
+            &store,
+            &ta,
+            &sa,
+            &ctx_out("a", true, &["lib"]),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert_eq!(a.calls, vec!["lib", "app"], "{:?}", a.log);
+        let lib = spec_entries(&store, "lib")[0].clone();
+        let app = spec_entries(&store, "app")[0].clone();
+        assert_eq!(
+            manifest_rels(&lib),
+            vec![
+                "SRPMS/lib-1-1.ph5.src.rpm",
+                "x86_64/lib-1-1.ph5.x86_64.rpm",
+                "x86_64/lib-debuginfo-1-1.ph5.x86_64.rpm",
+                "x86_64/lib-devel-1-1.ph5.x86_64.rpm"
+            ]
+        );
+        assert!(manifest_rels(&app).contains(&"SRPMS/app-1-1.ph5.src.rpm".to_string()));
+        assert!(!manifest_rels(&app).iter().any(|r| r.contains("debuginfo")));
+        assert_eq!(
+            fs::read_to_string(lib.join("outputs.tsv")).unwrap(),
+            outputs_text(true, true)
+        );
+        assert_eq!(
+            fs::read_to_string(app.join("outputs.tsv")).unwrap(),
+            outputs_text(true, false)
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx_out("b", true, &["lib"]),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert_eq!(b.reused, vec!["lib", "app"], "{:?}", b.log);
+        assert!(b.calls.is_empty());
+        for f in [
+            "SRPMS/lib-1-1.ph5.src.rpm",
+            "SRPMS/app-1-1.ph5.src.rpm",
+            "RPMS/x86_64/lib-debuginfo-1-1.ph5.x86_64.rpm",
+        ] {
+            assert_eq!(
+                fs::read(sb.join(f)).unwrap(),
+                fs::read(sa.join(f)).unwrap(),
+                "{f}"
+            );
+        }
+        // a placed SRPM is not build progress either
+        assert!(placed_rels(&sb).contains("SRPMS/lib-1-1.ph5.src.rpm"));
+    }
+
+    /// The debuginfo list reaches only the listed spec's key; the SRPM switch
+    /// every spec's.
+    #[test]
+    fn the_debuginfo_list_keys_only_the_listed_spec() {
+        let t = tmp("dbglist");
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let plan = plans(&ta);
+        let remote = snapshot(SHA_A);
+        let tc = vec!["gcc".to_string()];
+        let key = |c: &KeyCtx, spec: &str| {
+            let mut s = Session::default();
+            let view = View {
+                stage: &sa,
+                local: &[],
+                remote: &remote,
+                tc: &tc,
+                ctx: c,
+            };
+            compute(&mut s, plan.iter().find(|p| p.spec == spec).unwrap(), &view)
+                .unwrap()
+                .inputs
+        };
+        let off = ctx_out("a", false, &[]);
+        let listed = ctx_out("a", false, &["lib"]);
+        let all = KeyCtx {
+            debuginfo: true,
+            ..ctx_out("a", false, &[])
+        };
+        let srpm = ctx_out("a", true, &[]);
+        assert!(key(&listed, "lib")
+            .text
+            .contains("outputs\tsrpm=0 debuginfo=1"));
+        assert!(key(&listed, "app")
+            .text
+            .contains("outputs\tsrpm=0 debuginfo=0"));
+        assert_ne!(key(&off, "lib").key, key(&listed, "lib").key);
+        assert_eq!(
+            key(&off, "app").key,
+            key(&listed, "app").key,
+            "the list names lib only"
+        );
+        assert_eq!(
+            key(&all, "lib").key,
+            key(&listed, "lib").key,
+            "debuginfo either way"
+        );
+        assert_ne!(key(&all, "app").key, key(&off, "app").key);
+        assert_ne!(key(&srpm, "app").key, key(&off, "app").key);
+    }
+
+    /// An entry that lacks the SRPM the switches require, or was filed with
+    /// other outputs, is a miss with its reason, and nothing is placed.
+    #[test]
+    fn an_entry_without_the_srpm_the_switches_require_is_a_miss() {
+        let t = tmp("nosrpm");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx_out("a", true, &[]),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let lib = spec_entries(&store, "lib")[0].clone();
+        // take the SRPM out of the entry, manifest and all
+        let man: String = fs::read_to_string(lib.join("manifest.tsv"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("SRPMS/"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(lib.join("manifest.tsv"), man).unwrap();
+        fs::remove_file(lib.join("rpms/SRPMS/lib-1-1.ph5.src.rpm")).unwrap();
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let (reused, log) = lookup_with(&store, &tb, &sb, &ctx_out("b", true, &[]));
+        assert!(!reused.contains(&"lib".to_string()), "{log:?}");
+        assert!(
+            log.iter().any(|l| l.contains("lib-1-1.ph5 not reused")
+                && l.contains("has no source RPM lib-1-1.ph5.src.rpm, and build-src-rpm is on")),
+            "{log:?}"
+        );
+        assert!(
+            !sb.join("RPMS/x86_64/lib-1-1.ph5.x86_64.rpm").exists(),
+            "never a partial restore"
+        );
+        assert!(lib.join("manifest.tsv").is_file(), "a miss keeps the entry");
+        // an entry whose recorded outputs differ from the switches: a miss
+        let store3 = t.0.join("store3");
+        let (tf, sf) = root(&t.0, "f", b"seed");
+        run(
+            &store3,
+            &tf,
+            &sf,
+            &ctx_out("f", true, &[]),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let lib3 = spec_entries(&store3, "lib")[0].clone();
+        fs::write(lib3.join("outputs.tsv"), outputs_text(true, true)).unwrap();
+        let (tc_, sc) = root(&t.0, "c", b"seed");
+        let (reused, log) = lookup_with(&store3, &tc_, &sc, &ctx_out("c", true, &[]));
+        assert!(reused.is_empty(), "{log:?}");
+        assert!(
+            log.iter().any(|l| l.contains("lib-1-1.ph5 not reused")
+                && l.contains("not filed with the source/debuginfo RPMs this build writes")),
+            "{log:?}"
+        );
+        assert!(!sc.join("SRPMS/lib-1-1.ph5.src.rpm").exists());
+        // filed with the SRPM switch off, looked up with it on: another key
+        let store2 = t.0.join("store2");
+        let (td, sd) = root(&t.0, "d", b"seed");
+        run(
+            &store2,
+            &td,
+            &sd,
+            &ctx_out("d", false, &[]),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (te, se) = root(&t.0, "e", b"seed");
+        let (reused, log) = lookup_with(&store2, &te, &se, &ctx_out("e", true, &[]));
+        assert!(reused.is_empty(), "{log:?}");
+        assert!(
+            log.iter().any(|l| l.contains("outputs")),
+            "the reason names the outputs line: {log:?}"
+        );
+    }
+
+    /// Build-src-rpm is on but the build wrote no SRPM (or its log names one
+    /// that is not in the stage): nothing of that spec is filed.
+    #[test]
+    fn a_missing_srpm_after_the_build_files_nothing() {
+        for case in ["not written", "not in the stage"] {
+            let t = tmp(if case == "not written" {
+                "srpm-missing"
+            } else {
+                "srpm-gone"
+            });
+            let store = t.0.join("store");
+            let none = BTreeMap::new();
+            let (ta, sa) = root(&t.0, "a", b"seed");
+            let on = ctx_out("a", true, &[]);
+            let tc = vec!["gcc".to_string()];
+            let remote = snapshot(SHA_A);
+            let env = Env {
+                store: &store,
+                stage: &sa,
+                ctx: &on,
+                tc: &tc,
+                remote: &remote,
+                excluded: &none,
+                free_gb: Some(100),
+                max_gb: None,
+            };
+            let mut s = Session::default();
+            let mut log = Vec::new();
+            let mut plan = plans(&ta);
+            let since = SystemTime::now() - std::time::Duration::from_millis(5);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut calls = Vec::new();
+            if case == "not written" {
+                // the build ran with the switch off
+                fake_make_as(&sa, &mut plan, &mut calls, &ctx_out("a", false, &[]));
+            } else {
+                fake_make_as(&sa, &mut plan, &mut calls, &on);
+                fs::remove_file(sa.join("SRPMS/lib-1-1.ph5.src.rpm")).unwrap();
+            }
+            file_built(&mut s, &env, &plans(&ta), since, &mut |l| {
+                log.push(l.to_string())
+            });
+            assert!(spec_entries(&store, "lib").is_empty(), "{case}: {log:?}");
+            let want = if case == "not written" {
+                "build-src-rpm is on, but its source RPM lib-1-1.ph5.src.rpm was not written"
+            } else {
+                "SRPMS/lib-1-1.ph5.src.rpm, which its build wrote, is not in the stage"
+            };
+            assert!(
+                log.iter()
+                    .any(|l| l.contains("lib-1-1.ph5 not stored") && l.contains(want)),
+                "{case}: {log:?}"
+            );
+        }
+    }
+
+    /// A restore that fails after placing the SRPM takes the SRPM out too.
+    #[test]
+    fn a_failed_restore_also_removes_a_placed_srpm() {
+        let t = tmp("srpm-undo");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx_out("a", true, &[]),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        // the manifest is sorted: SRPMS/ is placed before x86_64/
+        obstruct(&sb, "lib-devel-1-1.ph5.x86_64.rpm");
+        let (reused, log) = lookup_with(&store, &tb, &sb, &ctx_out("b", true, &[]));
+        assert!(reused.is_empty(), "{log:?}");
+        assert!(
+            log.iter().any(|l| l.contains("placing it failed")),
+            "{log:?}"
+        );
+        assert!(
+            !sb.join("SRPMS/lib-1-1.ph5.src.rpm").exists(),
+            "the placed SRPM is taken out"
+        );
+        assert!(!sb.join("RPMS/x86_64/lib-1-1.ph5.x86_64.rpm").exists());
+        assert!(spec_entries(&store, "lib").len() == 1, "the entry stays");
     }
 }

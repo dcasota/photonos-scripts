@@ -4319,6 +4319,10 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         builder_image,
         root_label,
         run_label: std::env::var("SHARUKHAN_JOB").unwrap_or_else(|_| "-".into()),
+        // set from the plan driver before every lookup and filing (apply_plan)
+        srpm: true,
+        debuginfo: true,
+        debuginfo_list: Vec::new(),
     };
     let store = crate::pkgstore::store_root(&crate::config::Config::load().work, &c.spec.release);
     let mut lines = Vec::new();
@@ -4402,6 +4406,10 @@ fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(
     if out.macros.is_empty() {
         return Err("the package builder's macros cannot be read".into());
     }
+    let Some((srpm, dbg, list)) = &out.flags else {
+        return Err("the source/debuginfo switches were not reported".into());
+    };
+    (ctx.srpm, ctx.debuginfo, ctx.debuginfo_list) = (*srpm, *dbg, list.clone());
     ctx.macros = out.macros.clone();
     // the macros that differ between roots and runs: only as the builder
     // reports them; one it does not report cannot be keyed (pkgstore::compute)
@@ -4823,7 +4831,7 @@ pub(crate) fn count_newer(roots: &[&Path], marker: &Path) -> u64 {
     let mut n = 0;
     for r in roots {
         // what the package store placed is not build output either
-        let placed: std::collections::BTreeSet<PathBuf> = crate::pkgstore::placed_rels(r).into_iter().map(|rel| r.join("RPMS").join(rel)).collect();
+        let placed: std::collections::BTreeSet<PathBuf> = crate::pkgstore::placed_rels(r).into_iter().map(|rel| crate::pkgstore::stage_path(r, &rel)).collect();
         // Sandboxes are not progress, and a failed one keeps /proc mounted.
         for p in crate::build::find_files_rec_skipping(r, "", "", &["photonroot"]) {
             if placed.contains(&p) {
@@ -5365,38 +5373,57 @@ mod tests {
 
     /// The plan driver over a stand-in package builder: what it reports
     /// for a build config, a release override and make variables.
-    /// Source and debuginfo RPMs turn the store off, each switch read as
-    /// build.py reads it: a make variable through strtobool, else int() of
-    /// the merged config value; a value build.py fails on counts as on.
+    /// The source/debuginfo switches reach the key as build.py reads them:
+    /// a make variable through strtobool (it wins), else int() of the merged
+    /// config value; the debuginfo list as given. Only a value build.py
+    /// would fail on turns the store off.
     #[test]
-    fn source_or_debuginfo_rpms_turn_the_store_off() {
+    fn the_source_and_debuginfo_switches_are_read_as_build_py_reads_them() {
         let t = crate::safepath::test_base().join(format!("shk-pkgstore-srcdbg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
-        let msg = "source/debuginfo RPMs requested";
-        let off = |rp: serde_json::Value, env: &[(&str, &str)]| plan_driver_out(&t, rp, env).off.iter().any(|o| o == msg);
-        assert!(!off(serde_json::json!({}), &[]), "both off, no list");
-        assert!(!off(serde_json::json!({}), &[("BUILD_SRC_RPM", "0"), ("BUILD_DBGINFO_RPM", "no")]));
-        assert!(!off(serde_json::json!({}), &[("BUILD_SRC_RPM", "")]), "an empty make variable is skipped");
-        for rp in [
-            serde_json::json!({"build-src-rpm": true}),
-            serde_json::json!({"build-src-rpm": 1}),
-            serde_json::json!({"build-src-rpm": "1"}),
-            serde_json::json!({"build-dbginfo-rpm": true}),
-            serde_json::json!({"build-dbginfo-rpm-list": ["glibc"]}),
-            serde_json::json!({"build-src-rpm": "true"}), // int() fails in build.py
-            serde_json::json!({"build-src-rpm": null}),
+        let flags = |rp: serde_json::Value, env: &[(&str, &str)]| {
+            let out = plan_driver_out(&t, rp, env);
+            (out.flags.clone(), out.off.clone())
+        };
+        let on = |srpm: bool, dbg: bool, list: &[&str]| Some((srpm, dbg, list.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        assert_eq!(flags(serde_json::json!({}), &[]).0, on(false, false, &[]));
+        assert_eq!(flags(serde_json::json!({}), &[("BUILD_SRC_RPM", "")]).0, on(false, false, &[]), "an empty make variable is skipped");
+        for (rp, want) in [
+            (serde_json::json!({"build-src-rpm": true}), on(true, false, &[])),
+            (serde_json::json!({"build-src-rpm": 1}), on(true, false, &[])),
+            (serde_json::json!({"build-src-rpm": "1"}), on(true, false, &[])),
+            (serde_json::json!({"build-dbginfo-rpm": true}), on(false, true, &[])),
+            (serde_json::json!({"build-dbginfo-rpm-list": ["glibc", "linux"]}), on(false, false, &["glibc", "linux"])),
         ] {
-            assert!(off(rp.clone(), &[]), "{rp}");
+            assert_eq!(flags(rp.clone(), &[]).0, want, "{rp}");
         }
-        for env in [("BUILD_SRC_RPM", "yes"), ("BUILD_SRC_RPM", "enable"), ("BUILD_DBGINFO_RPM", "1"), ("BUILD_DBGINFO_RPM", "On"), ("BUILD_SRC_RPM", "bogus")] {
-            assert!(off(serde_json::json!({}), &[env]), "{env:?}");
+        for (env, want) in [
+            (("BUILD_SRC_RPM", "yes"), on(true, false, &[])),
+            (("BUILD_SRC_RPM", "enable"), on(true, false, &[])),
+            (("BUILD_DBGINFO_RPM", "1"), on(false, true, &[])),
+            (("BUILD_DBGINFO_RPM", "On"), on(false, true, &[])),
+        ] {
+            assert_eq!(flags(serde_json::json!({}), &[env]).0, want, "{env:?}");
         }
-        // a make variable wins over the config, as in build.py
-        assert!(!off(serde_json::json!({"build-src-rpm": true}), &[("BUILD_SRC_RPM", "false")]));
+        // a make variable wins over the config
+        assert_eq!(flags(serde_json::json!({"build-src-rpm": true}), &[("BUILD_SRC_RPM", "false")]).0, on(false, false, &[]));
+        // values build.py fails on: off
+        let msg = "the source/debuginfo switches cannot be read as build.py reads them";
+        for (rp, env) in [
+            (serde_json::json!({"build-src-rpm": "true"}), vec![]), // int("true")
+            (serde_json::json!({"build-src-rpm": null}), vec![]),
+            (serde_json::json!({}), vec![("BUILD_SRC_RPM", "bogus")]),
+        ] {
+            let (f, off) = flags(rp.clone(), &env);
+            assert!(f.is_none() && off.iter().any(|o| o == msg), "{rp} {env:?}: {off:?}");
+        }
+        // apply_plan sets them on the key context
         let mut ctx = crate::pkgstore::KeyCtx::default();
-        let out = plan_driver_out(&t, serde_json::json!({"build-dbginfo-rpm": true}), &[]);
+        let out = plan_driver_out(&t, serde_json::json!({"build-src-rpm": true, "build-dbginfo-rpm-list": ["lib"]}), &[]);
         let vars = ("5.0".to_string(), "x86_64".to_string(), String::new());
-        assert_eq!(apply_plan(&mut ctx, "base", &vars, &out).unwrap_err(), msg);
+        apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(ctx.outputs("lib"), (true, true));
+        assert_eq!(ctx.outputs("app"), (true, false));
         let _ = std::fs::remove_dir_all(&t);
     }
 

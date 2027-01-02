@@ -214,10 +214,10 @@ for k, why in (("bootstrap-repo-path", "a bootstrap repository is enabled"), ("p
                ("resume-build", "resume-build reuses half-built trees"), ("rebuild", "rebuild mode"), ("toolchain-bootstrap", "toolchain bootstrap mode")):
     if params.get(k) and str(params.get(k)).strip().lower() not in ("0", "false", "no", ""):
         print("OFF " + why)
-# source and debuginfo RPMs: the store carries neither the SRPM nor the
-# choice of debuginfo outputs. Read as build.py reads them: a non-empty
-# make variable through CommandUtils.strtobool, else int() of the config
-# value; anything build.py would fail on counts as requested.
+# source and debuginfo RPMs: what every build writes besides its binary
+# RPMs, so what an entry must hold. Read as build.py reads them: a
+# non-empty make variable through CommandUtils.strtobool, else int() of the
+# config value. A value build.py would fail on turns the store off.
 def build_py_flag(env, key):
     v = os.environ.get(env)
     if v:
@@ -229,11 +229,14 @@ def build_py_flag(env, key):
         raise ValueError(v)
     return int(pre[key])
 try:
-    srcdbg = build_py_flag("BUILD_SRC_RPM", "build-src-rpm") or build_py_flag("BUILD_DBGINFO_RPM", "build-dbginfo-rpm") or bool(pre.get("build-dbginfo-rpm-list"))
+    dlist = pre.get("build-dbginfo-rpm-list", [])
+    if not isinstance(dlist, list) or not all(isinstance(x, str) for x in dlist):
+        raise ValueError("build-dbginfo-rpm-list")
+    print("FLAGS %d %d %s" % (1 if build_py_flag("BUILD_SRC_RPM", "build-src-rpm") else 0,
+                              1 if build_py_flag("BUILD_DBGINFO_RPM", "build-dbginfo-rpm") else 0,
+                              json.dumps(dlist)))
 except Exception:
-    srcdbg = True
-if srcdbg:
-    print("OFF source/debuginfo RPMs requested")
+    print("OFF the source/debuginfo switches cannot be read as build.py reads them")
 if any(k.startswith("srp-signing") for k in params):
     print("OFF signing is configured (signing_* macros)")
 for k in sorted(params):
@@ -422,6 +425,9 @@ pub fn parse_plan(stdout: &str) -> Option<crate::pkgstore::PlanOut> {
         match f.first().copied() {
             Some("TC") if f.len() == 2 => out.tc.push(f[1].to_string()),
             Some("OFF") => out.off.push(f[1..].join(" ")),
+            Some("FLAGS") if f.len() >= 4 => {
+                out.flags = Some((f[1] == "1", f[2] == "1", serde_json::from_str(&f[3..].join(" ")).ok()?));
+            }
             Some("PARAM") => out.params.push(f[1..].join(" ")),
             Some("OPTS") => out.opts = Some(f[1..].join(" ")),
             Some("BASE") if f.len() == 2 => out.base.push(f[1].to_string()),
