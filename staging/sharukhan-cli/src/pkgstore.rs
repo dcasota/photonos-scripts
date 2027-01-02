@@ -1,0 +1,2310 @@
+//! The package store: built RPM sets shared between build roots, addressed
+//! by their inputs.
+//!
+//! The gate builds ISOs in separate roots (mainline, `work/sr<n>-root`,
+//! `work/baseline-sr<n>-root`), and each root rebuilds what a PR or the base
+//! changed. The same package at the same inputs used to be compiled once per
+//! root: gate 59's sr91 spent 2 h 56 min on llvm alone.
+//!
+//! **The key is input-addressed (Nix-style), not byte-addressed.** Two
+//! rpmbuild runs of identical inputs never give identical bytes (BUILDTIME,
+//! build host), so a key over dependency bytes would break at the first
+//! locally rebuilt package and everything built on top of it. A package's key
+//! is the sha256 of the text of its inputs:
+//!
+//! - the spec directory as the subrelease selects it, by content (spec, the
+//!   `.inc` files and local Sources/Patches; remote Sources are pinned by the
+//!   spec's own `sha512` lines);
+//! - the rpmbuild macros the package builder passes (`dist`,
+//!   `photon_release_version`, `with_check`). The macros that differ between
+//!   roots and runs - `photon_subrelease`, `photon_build_number`, `phvcs` -
+//!   are keyed by value when the spec directory mentions them (outside the
+//!   builder's `build_if` selector line) or when a macro file in the build
+//!   root might (a local RPM shipping rpm macros that mention them, or any
+//!   published one, whose payload is not read); otherwise as "not read";
+//! - the package's `pkg-build-options` entry, the common build parameters
+//!   that reach a package build, the package builder's code, and the builder
+//!   image digest;
+//! - **every RPM that can be installed into the build sandbox**: for one that
+//!   sharukhan filed or placed in this stage (the provenance ledger
+//!   `stage/.sharukhan-pkg-provenance.tsv`, checked against the file's
+//!   sha256), that package's own input key - recursively, so a dependency
+//!   rebuilt from identical inputs in two roots gives its dependents identical
+//!   keys; for every other RPM (built before the store existed, seeded,
+//!   published), its sha256.
+//!
+//! "Can be installed" is a superset of what tdnf installs, so the key can
+//! only be stricter than necessary, never miss an input. It is the closure,
+//! over the RPM headers, of the spec's BuildRequires, the toolchain every
+//! sandbox installs (`listToolChainRPMsToInstall`, build-essential) and
+//! every requires/recommends edge, with every version of every provider, plus
+//! every package that obsoletes or supplements a member. The candidates are
+//! the repositories the builder enables for that package: the stage (the
+//! `local` repo) always; the published snapshot (`packages-snapshot`, the
+//! subrelease's `snapshot-<n>-latest` list) in the core-toolchain and
+//! toolchain stages and for `ExtraBuildRequires`; the full published repo
+//! (`packages`) for versioned BuildRequires and `ExtraBuildRequiresSansSnapshot`.
+//! A published RPM is identified by the sha256 its repository metadata
+//! records; a repository whose metadata cannot be read, or that records no
+//! sha256, makes the package unshareable, and the log says so.
+//!
+//! **When a key is computed.** Before a make, a package is looked up only
+//! when no other package this make builds produces a name in its closure
+//! (otherwise its sandbox would see RPMs that do not exist yet). After the
+//! make, a freshly built package is filed under the key computed from the
+//! stage as its sandbox saw it: its own outputs left out, and refused when any
+//! member entered the stage after the package builder started it (its
+//! `stage/LOGS/<spec>-<version>` directory's birth time). Lookups repeat in
+//! rounds, so a reused toolchain package makes its dependents ready.
+//!
+//! **Consistency within a root.** A reused package is the stored RPMs,
+//! placed into `stage/RPMS` and recorded in the provenance ledger under the
+//! key; every later build in that root installs those bytes and keys them
+//! by that key. A file replaced later no longer matches the recorded sha256
+//! and counts by its own bytes again.
+//!
+//! **Never shared:** kernel and canister packages (the kernel store and the
+//! kernel slot keep their classes apart), and everything under a builder that
+//! is the host (no image digest).
+//!
+//! Layout: `<work>/.sharukhan-pkg-store/<release>/<spec>/<key>/` with
+//! `inputs.tsv` (the key's text), `origin.tsv` (root, run, time),
+//! `manifest.tsv` (rel \t sha256) and `rpms/<arch>/<file>`. An entry is
+//! written into `.tmp/` and renamed into place; one without a manifest is not
+//! an entry. Every placed file is hashed against the manifest; a mismatch
+//! discards the entry and the package is built. The newest
+//! [`KEEP_PER_SPEC`] entries of each spec are kept, and the store's own bytes
+//! (files no stage links any more) are held under [`MAX_OWN_BYTES`].
+//! `SHARUKHAN_PKG_STORE=off` turns it off.
+
+use crate::rpmhdr::Hdr;
+use crate::sha256;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::SystemTime;
+
+pub const STORE_DIR: &str = ".sharukhan-pkg-store";
+/// The stage's record of which RPMs the store filed or placed, under which key.
+pub const PROVENANCE: &str = ".sharukhan-pkg-provenance.tsv";
+const SCHEMA: &str = "1";
+pub const KEEP_PER_SPEC: usize = 3;
+/// The store's own bytes (files no stage shares by hard link) are pruned,
+/// oldest entry first, beyond this.
+pub const MAX_OWN_BYTES: u64 = 20 << 30;
+/// The macros the package builder passes that differ between roots and runs.
+pub const VARIANT_MACROS: &[&str] = &["photon_subrelease", "photon_build_number", "phvcs"];
+
+/// `SHARUKHAN_PKG_STORE`: unset or anything but off/0/no/false is on.
+pub fn enabled(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("off" | "0" | "no" | "false")
+    )
+}
+
+pub fn enabled_env() -> bool {
+    enabled(std::env::var("SHARUKHAN_PKG_STORE").ok().as_deref())
+}
+
+pub fn store_root(work: &Path, release: &str) -> PathBuf {
+    work.join(STORE_DIR).join(release)
+}
+
+fn short(k: &str) -> &str {
+    &k[..k.len().min(12)]
+}
+
+// ---------------------------------------------------------------------------
+// candidates and the closure
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Repo {
+    Local,
+    Snapshot,
+    Packages,
+}
+
+impl Repo {
+    fn as_str(self) -> &'static str {
+        match self {
+            Repo::Local => "local",
+            Repo::Snapshot => "snapshot",
+            Repo::Packages => "packages",
+        }
+    }
+}
+
+/// One RPM a sandbox could install.
+#[derive(Debug, Clone)]
+pub struct Cand {
+    pub repo: Repo,
+    /// `<arch>/<file>` under stage/RPMS for a local one, the location for a published one
+    pub rel: String,
+    pub hdr: Hdr,
+    /// the published sha256; None for a local file (hashed on use)
+    pub sha: Option<String>,
+    pub path: Option<PathBuf>,
+}
+
+impl Cand {
+    fn file(&self) -> &str {
+        self.rel.rsplit('/').next().unwrap_or(&self.rel)
+    }
+}
+
+/// Header cache and file hashes, for one sharukhan process.
+#[derive(Default)]
+pub struct Session {
+    hdrs: HashMap<PathBuf, (u64, SystemTime, Hdr)>,
+    shas: HashMap<PathBuf, (u64, SystemTime, String)>,
+    macro_reads: HashMap<String, BTreeSet<String>>,
+}
+
+fn stamp(p: &Path) -> Option<(u64, SystemTime)> {
+    let m = fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+impl Session {
+    fn hdr(&mut self, p: &Path) -> Result<Hdr, String> {
+        let st = stamp(p).ok_or_else(|| format!("{}: unreadable", p.display()))?;
+        if let Some((l, t, h)) = self.hdrs.get(p) {
+            if (*l, *t) == st {
+                return Ok(h.clone());
+            }
+        }
+        let h = crate::rpmhdr::read(p)?;
+        self.hdrs.insert(p.to_path_buf(), (st.0, st.1, h.clone()));
+        Ok(h)
+    }
+
+    pub fn sha(&mut self, p: &Path) -> Result<String, String> {
+        let st = stamp(p).ok_or_else(|| format!("{}: unreadable", p.display()))?;
+        if let Some((l, t, h)) = self.shas.get(p) {
+            if (*l, *t) == st {
+                return Ok(h.clone());
+            }
+        }
+        let h = sha256::file(p)?;
+        self.shas.insert(p.to_path_buf(), (st.0, st.1, h.clone()));
+        Ok(h)
+    }
+
+    /// Which of [`VARIANT_MACROS`] a local RPM's macro files mention.
+    fn macros_read_by(&mut self, p: &Path, sha: &str) -> BTreeSet<String> {
+        if let Some(s) = self.macro_reads.get(sha) {
+            return s.clone();
+        }
+        use std::process::{Command, Stdio};
+        // rpm2cpio's archive into cpio, each by its argument vector
+        let text = (|| -> Option<String> {
+            let mut src = Command::new("rpm2cpio")
+                .arg(p)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let out = Command::new("cpio")
+                .args([
+                    "-i",
+                    "--quiet",
+                    "--to-stdout",
+                    "./usr/lib/rpm/*macros*",
+                    "./usr/lib/rpm/macros.d/*",
+                    "./etc/rpm/*",
+                ])
+                .stdin(src.stdout.take()?)
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            let ok = src.wait().ok()?.success();
+            ok.then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        })();
+        let set: BTreeSet<String> = match text {
+            // unreadable: assume it reads every one
+            None => VARIANT_MACROS.iter().map(|s| s.to_string()).collect(),
+            Some(t) => VARIANT_MACROS
+                .iter()
+                .filter(|m| t.contains(*m))
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        self.macro_reads.insert(sha.to_string(), set.clone());
+        set
+    }
+}
+
+/// Every RPM under `stage/RPMS`, header read.
+pub fn stage_cands(s: &mut Session, stage: &Path) -> Result<Vec<Cand>, String> {
+    let root = stage.join("RPMS");
+    let mut v = Vec::new();
+    for p in crate::build::find_files_rec(&root, "", ".rpm") {
+        let Ok(rel) = p
+            .strip_prefix(&root)
+            .map(|r| r.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if rel.starts_with('.') || rel.contains("/.") {
+            continue;
+        }
+        let hdr = s.hdr(&p)?;
+        v.push(Cand {
+            repo: Repo::Local,
+            rel,
+            hdr,
+            sha: None,
+            path: Some(p),
+        });
+    }
+    v.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(v)
+}
+
+/// `name=version-release.dist` lines of a snapshot list.
+pub fn parse_snapshot(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+        .collect()
+}
+
+fn unxml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let pat = format!(" {name}=\"");
+    let i = tag.find(&pat)? + pat.len();
+    let j = tag[i..].find('"')? + i;
+    Some(unxml(&tag[i..j]))
+}
+
+fn elem(body: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}");
+    let i = body.find(&open)?;
+    let gt = body[i..].find('>')? + i + 1;
+    let close = format!("</{name}>");
+    let j = body[gt..].find(&close)? + gt;
+    Some(unxml(body[gt..j].trim()))
+}
+
+fn entries(body: &str, section: &str) -> Vec<String> {
+    let (open, close) = (format!("<rpm:{section}>"), format!("</rpm:{section}>"));
+    let Some(i) = body.find(&open) else {
+        return Vec::new();
+    };
+    let Some(j) = body[i..].find(&close) else {
+        return Vec::new();
+    };
+    body[i..i + j]
+        .split("<rpm:entry")
+        .skip(1)
+        .filter_map(|e| attr(e, "name"))
+        .collect()
+}
+
+/// A repository's primary metadata as candidates. A package with no sha256
+/// checksum is an Err for the whole repository: its RPMs could not be
+/// identified. With `snapshot`, a package whose name the list pins to another
+/// version is left out (names the list does not know stay: a superset).
+pub fn parse_primary(
+    xml: &str,
+    repo: Repo,
+    snapshot: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<Cand>, String> {
+    let mut out = Vec::new();
+    for chunk in xml.split("<package ").skip(1) {
+        let body = chunk.split("</package>").next().unwrap_or(chunk);
+        let name = elem(body, "name").ok_or("a package without <name>")?;
+        let arch = elem(body, "arch").unwrap_or_default();
+        if arch == "src" {
+            continue;
+        }
+        let vtag = body
+            .find("<version")
+            .map(|i| &body[i..i + body[i..].find('>').unwrap_or(0)])
+            .unwrap_or("");
+        let (ver, rel) = (
+            attr(vtag, "ver").unwrap_or_default(),
+            attr(vtag, "rel").unwrap_or_default(),
+        );
+        let epoch = attr(vtag, "epoch")
+            .and_then(|e| e.parse().ok())
+            .filter(|e| *e > 0);
+        let ctag_at = body
+            .find("<checksum")
+            .ok_or_else(|| format!("{name}: no checksum in the metadata"))?;
+        let ctag = &body[ctag_at..];
+        if attr(&ctag[..ctag.find('>').unwrap_or(0)], "type").as_deref() != Some("sha256") {
+            return Err(format!("{name}: the metadata records no sha256 checksum"));
+        }
+        let sha = elem(ctag, "checksum")
+            .filter(|h| h.len() == 64)
+            .ok_or_else(|| format!("{name}: malformed checksum"))?;
+        let loc = body
+            .find("<location")
+            .and_then(|i| attr(&body[i..i + body[i..].find('>').unwrap_or(0)], "href"))
+            .unwrap_or_default();
+        if let Some(snap) = snapshot {
+            if let Some(pinned) = snap.get(&name) {
+                if *pinned != format!("{ver}-{rel}") {
+                    continue;
+                }
+            }
+        }
+        let files: Vec<String> = body
+            .split("<file")
+            .skip(1)
+            .filter(|f| !f.starts_with(" type=\"dir\""))
+            .filter_map(|f| Some(unxml(f[f.find('>')? + 1..f.find("</file>")?].trim())))
+            .collect();
+        let hdr = Hdr {
+            name,
+            epoch,
+            version: ver,
+            release: rel,
+            arch,
+            sourcerpm: elem(body, "rpm:sourcerpm").filter(|x| !x.is_empty()),
+            provides: entries(body, "provides"),
+            requires: entries(body, "requires"),
+            obsoletes: entries(body, "obsoletes"),
+            recommends: entries(body, "recommends"),
+            supplements: entries(body, "supplements"),
+            files,
+            // the payload is not read: whatever it ships may mention any macro
+            ships_macros: true,
+        };
+        out.push(Cand {
+            repo,
+            rel: loc,
+            hdr,
+            sha: Some(sha),
+            path: None,
+        });
+    }
+    Ok(out)
+}
+
+pub struct Pool {
+    cands: Vec<Rc<Cand>>,
+    by_prov: HashMap<String, Vec<usize>>,
+    by_file: HashMap<String, Vec<usize>>,
+    obsoleters: HashMap<String, Vec<usize>>,
+    supplementers: HashMap<String, Vec<usize>>,
+}
+
+/// The name part of a dependency token (`foo >= 1` is read as `foo`).
+fn requirement_names(dep: &str) -> Vec<String> {
+    let d = dep.trim();
+    if d.starts_with('(') {
+        // a rich dependency: every name in it, a superset
+        return d
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+            .filter(|t| !t.is_empty())
+            .filter(|t| {
+                !matches!(
+                    *t,
+                    "and" | "or" | "if" | "else" | "with" | "without" | "unless"
+                )
+            })
+            .filter(|t| {
+                !t.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '='))
+            })
+            .map(str::to_string)
+            .collect();
+    }
+    let n = d.split_whitespace().next().unwrap_or("");
+    if n.is_empty() || n.starts_with("rpmlib(") {
+        return Vec::new();
+    }
+    vec![n.to_string()]
+}
+
+impl Pool {
+    pub fn new(cands: Vec<Rc<Cand>>) -> Pool {
+        let mut p = Pool {
+            cands,
+            by_prov: HashMap::new(),
+            by_file: HashMap::new(),
+            obsoleters: HashMap::new(),
+            supplementers: HashMap::new(),
+        };
+        for (i, c) in p.cands.iter().enumerate() {
+            let h = &c.hdr;
+            p.by_prov.entry(h.name.clone()).or_default().push(i);
+            for pr in &h.provides {
+                for n in requirement_names(pr) {
+                    p.by_prov.entry(n).or_default().push(i);
+                }
+            }
+            for f in &h.files {
+                p.by_file.entry(f.clone()).or_default().push(i);
+            }
+            for o in &h.obsoletes {
+                for n in requirement_names(o) {
+                    p.obsoleters.entry(n).or_default().push(i);
+                }
+            }
+            for s in &h.supplements {
+                for n in requirement_names(s) {
+                    p.supplementers.entry(n).or_default().push(i);
+                }
+            }
+        }
+        p
+    }
+
+    fn providers(&self, req: &str) -> Vec<usize> {
+        let mut v = self.by_prov.get(req).cloned().unwrap_or_default();
+        if req.starts_with('/') {
+            v.extend(self.by_file.get(req).cloned().unwrap_or_default());
+        }
+        v
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Closure {
+    pub members: Vec<usize>,
+    /// package names of the members
+    pub names: BTreeSet<String>,
+    /// requirements nothing in the pool provides
+    pub unresolved: BTreeSet<String>,
+}
+
+/// Everything installable from `seeds` over `pool`: see the module doc.
+pub fn closure(pool: &Pool, seeds: &[String]) -> Closure {
+    let mut seen = vec![false; pool.cands.len()];
+    let mut out = Closure::default();
+    let reqs: VecDeque<String> = seeds.iter().flat_map(|s| requirement_names(s)).collect();
+    let mut asked = BTreeSet::new();
+    let mut reqs = reqs;
+    let add = |i: usize, seen: &mut Vec<bool>, out: &mut Closure, reqs: &mut VecDeque<String>| {
+        if seen[i] {
+            return;
+        }
+        seen[i] = true;
+        out.members.push(i);
+        let h = &pool.cands[i].hdr;
+        out.names.insert(h.name.clone());
+        for r in h.requires.iter().chain(&h.recommends) {
+            reqs.extend(requirement_names(r));
+        }
+        // whatever obsoletes or supplements it can be pulled in beside it
+        reqs.push_back(format!("\u{1}{}", h.name));
+        for pr in &h.provides {
+            for n in requirement_names(pr) {
+                reqs.push_back(format!("\u{2}{n}"));
+            }
+        }
+    };
+    while let Some(r) = reqs.pop_front() {
+        if !asked.insert(r.clone()) {
+            continue;
+        }
+        let found = if let Some(n) = r.strip_prefix('\u{1}') {
+            let mut v = pool.obsoleters.get(n).cloned().unwrap_or_default();
+            v.extend(pool.supplementers.get(n).cloned().unwrap_or_default());
+            v
+        } else if let Some(n) = r.strip_prefix('\u{2}') {
+            pool.supplementers.get(n).cloned().unwrap_or_default()
+        } else {
+            let v = pool.providers(&r);
+            if v.is_empty() {
+                out.unresolved.insert(r.clone());
+            }
+            v
+        };
+        for i in found {
+            add(i, &mut seen, &mut out, &mut reqs);
+        }
+    }
+    out.members.sort();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// what a package is built with
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    CoreToolchain,
+    Toolchain,
+    Packages,
+}
+
+impl Stage {
+    pub fn parse(s: &str) -> Stage {
+        match s {
+            "core" => Stage::CoreToolchain,
+            "toolchain" => Stage::Toolchain,
+            _ => Stage::Packages,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Stage::CoreToolchain => "core_toolchain",
+            Stage::Toolchain => "toolchain",
+            Stage::Packages => "packages",
+        }
+    }
+}
+
+/// One spec the package builder builds, as its SpecData reads it.
+#[derive(Debug, Clone)]
+pub struct SpecPlan {
+    pub spec: String,
+    /// version-release.dist, as SpecData names it
+    pub version: String,
+    pub dir: PathBuf,
+    pub stage: Stage,
+    /// versioned BuildRequires (installed from local + snapshot + packages)
+    pub strict: bool,
+    /// ExtraBuildRequires (snapshot, packages for what it lacks)
+    pub extra: bool,
+    /// ExtraBuildRequiresSansSnapshot (packages)
+    pub sans: bool,
+    pub brs: Vec<String>,
+    /// (rpm name, arch) of every binary package the builder checks
+    pub rpms: Vec<(String, String)>,
+    pub unbuilt: bool,
+}
+
+impl SpecPlan {
+    fn repos(&self) -> BTreeSet<Repo> {
+        let mut r = BTreeSet::from([Repo::Local]);
+        if matches!(self.stage, Stage::CoreToolchain | Stage::Toolchain) || self.extra {
+            r.insert(Repo::Snapshot);
+        }
+        if self.extra || self.strict {
+            r.insert(Repo::Snapshot);
+            r.insert(Repo::Packages);
+        }
+        if self.sans {
+            r.insert(Repo::Packages);
+        }
+        r
+    }
+    fn srpm(&self) -> String {
+        format!("{}-{}.src.rpm", self.spec, self.version)
+    }
+    fn rpm_rels(&self) -> Vec<String> {
+        self.rpms
+            .iter()
+            .map(|(n, a)| format!("{a}/{n}-{}.{a}.rpm", self.version))
+            .collect()
+    }
+    fn logs_dir(&self, stage: &Path) -> PathBuf {
+        stage
+            .join("LOGS")
+            .join(format!("{}-{}", self.spec, self.version))
+    }
+}
+
+/// The inputs every package of one build shares.
+#[derive(Debug, Clone, Default)]
+pub struct KeyCtx {
+    pub arch: String,
+    pub dist: String,
+    pub release_version: String,
+    pub with_check: String,
+    /// values of [`VARIANT_MACROS`]
+    pub variant: BTreeMap<String, String>,
+    /// canonical JSON of each spec's pkg-build-options entry
+    pub build_options: BTreeMap<String, String>,
+    pub build_params: String,
+    pub builder_code: String,
+    pub builder_image: String,
+    /// who builds: recorded in the origin of what is filed
+    pub root_label: String,
+    pub run_label: String,
+}
+
+/// The published repositories' candidates, as read before the make.
+#[derive(Debug, Clone)]
+pub struct Remote {
+    pub snapshot: Result<Vec<Cand>, String>,
+    pub packages: Result<Vec<Cand>, String>,
+}
+
+impl Remote {
+    pub fn none() -> Remote {
+        Remote {
+            snapshot: Err("not read".into()),
+            packages: Err("not read".into()),
+        }
+    }
+}
+
+/// Which spec directory files mention a variant macro; a `build_if` line only
+/// selects the directory for the builder and reaches no rpmbuild.
+pub fn spec_dir_reads(dir: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for f in crate::build::find_files_rec(dir, "", "") {
+        let Ok(t) = fs::read(&f) else {
+            // unreadable: it may read anything
+            return VARIANT_MACROS.iter().map(|s| s.to_string()).collect();
+        };
+        let t = String::from_utf8_lossy(&t);
+        for l in t.lines() {
+            let w: Vec<&str> = l.split_whitespace().take(2).collect();
+            if w.len() == 2 && matches!(w[0], "%global" | "%define") && w[1] == "build_if" {
+                continue;
+            }
+            for m in VARIANT_MACROS {
+                if l.contains(m) {
+                    out.insert(m.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The key text of one package, or why there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inputs {
+    pub spec: String,
+    pub text: String,
+    pub key: String,
+}
+
+/// Where the candidate set and the stage stand for one computation.
+pub struct View<'a> {
+    pub stage: &'a Path,
+    pub local: &'a [Cand],
+    pub remote: &'a Remote,
+    pub tc: &'a [String],
+    pub ctx: &'a KeyCtx,
+}
+
+type Prov = BTreeMap<String, (String, String, String)>;
+
+pub fn read_provenance(stage: &Path) -> Prov {
+    fs::read_to_string(stage.join(PROVENANCE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (rel, sha, key) = (f.next()?, f.next()?, f.next()?);
+            let origin = f.next().unwrap_or("-");
+            (sha.len() == 64 && key.len() == 64).then(|| {
+                (
+                    rel.to_string(),
+                    (sha.to_string(), key.to_string(), origin.to_string()),
+                )
+            })
+        })
+        .collect()
+}
+
+fn write_provenance(stage: &Path, p: &Prov) -> Result<(), String> {
+    let text: String = p
+        .iter()
+        .map(|(r, (s, k, o))| format!("{r}\t{s}\t{k}\t{o}\n"))
+        .collect();
+    let path = stage.join(PROVENANCE);
+    let tmp = stage.join(format!("{PROVENANCE}.tmp"));
+    fs::write(&tmp, text)
+        .and_then(|_| fs::rename(&tmp, &path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The result of the closure for one spec: its members and what it needs.
+pub struct Computed {
+    pub inputs: Inputs,
+    pub closure_names: BTreeSet<String>,
+    pub unresolved: BTreeSet<String>,
+    /// local members, for the after-the-build check
+    pub local_members: Vec<PathBuf>,
+}
+
+/// The key of `plan` over `view`. Its own outputs at its NEVR are left out
+/// (they do not exist while it builds).
+pub fn compute(s: &mut Session, plan: &SpecPlan, view: &View) -> Result<Computed, String> {
+    let repos = plan.repos();
+    let own = plan.srpm();
+    let mut cands: Vec<Rc<Cand>> = view
+        .local
+        .iter()
+        .filter(|c| c.hdr.sourcerpm.as_deref() != Some(own.as_str()))
+        .cloned()
+        .map(Rc::new)
+        .collect();
+    for (repo, list) in [
+        (Repo::Snapshot, &view.remote.snapshot),
+        (Repo::Packages, &view.remote.packages),
+    ] {
+        if !repos.contains(&repo) {
+            continue;
+        }
+        match list {
+            Ok(v) => cands.extend(v.iter().cloned().map(Rc::new)),
+            Err(e) => return Err(format!("the builder installs from the published {} repository, which cannot be identified: {e}", repo.as_str())),
+        }
+    }
+    let pool = Pool::new(cands);
+    let mut seeds: Vec<String> = plan.brs.clone();
+    seeds.extend(view.tc.iter().cloned());
+    seeds.push("build-essential".into());
+    let cl = closure(&pool, &seeds);
+    let prov = read_provenance(view.stage);
+    let mut reads = spec_dir_reads(&plan.dir);
+    let mut ins: Vec<String> = Vec::new();
+    let mut local_members = Vec::new();
+    for &i in &cl.members {
+        let c = &pool.cands[i];
+        let id = match (&c.sha, &c.path) {
+            (Some(h), _) => {
+                if c.hdr.ships_macros {
+                    reads.extend(VARIANT_MACROS.iter().map(|m| m.to_string()));
+                }
+                format!("sha:{h}")
+            }
+            (None, Some(p)) => {
+                let h = s.sha(p)?;
+                local_members.push(p.clone());
+                if c.hdr.ships_macros {
+                    reads.extend(s.macros_read_by(p, &h));
+                }
+                match prov.get(&c.rel) {
+                    Some((sh, k, _)) if *sh == h => format!("key:{k}"),
+                    _ => format!("sha:{h}"),
+                }
+            }
+            _ => return Err(format!("{}: neither a file nor a checksum", c.rel)),
+        };
+        ins.push(format!("in:{}:{}\t{id}", c.repo.as_str(), c.file()));
+    }
+    ins.sort();
+    ins.dedup();
+    let dir_hash = crate::buildexec::spec_dir_hash(&plan.dir)
+        .ok_or_else(|| format!("{}: the spec directory cannot be read", plan.dir.display()))?;
+    let ctx = view.ctx;
+    let mut lines = vec![
+        format!("schema\t{SCHEMA}"),
+        format!("spec\t{}-{}", plan.spec, plan.version),
+        format!("stage\t{}", plan.stage.as_str()),
+        format!("arch\t{}", ctx.arch),
+        format!("specdir\t{dir_hash}"),
+        format!("macro:dist\t{}", ctx.dist),
+        format!("macro:photon_release_version\t{}", ctx.release_version),
+        format!("macro:with_check\t{}", ctx.with_check),
+    ];
+    for m in VARIANT_MACROS {
+        let v = if reads.contains(*m) {
+            ctx.variant.get(*m).cloned().unwrap_or_else(|| "-".into())
+        } else {
+            "not read".into()
+        };
+        lines.push(format!("macro:{m}\t{v}"));
+    }
+    lines.push(format!(
+        "buildopts\t{}",
+        ctx.build_options
+            .get(&plan.spec)
+            .map(String::as_str)
+            .unwrap_or("-")
+    ));
+    lines.push(format!("buildparams\t{}", ctx.build_params));
+    lines.push(format!("buildercode\t{}", ctx.builder_code));
+    lines.push(format!("builder\t{}", ctx.builder_image));
+    lines.extend(ins);
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let key = sha256::bytes(text.as_bytes());
+    Ok(Computed {
+        inputs: Inputs {
+            spec: plan.spec.clone(),
+            text,
+            key,
+        },
+        closure_names: cl.names,
+        unresolved: cl.unresolved,
+        local_members,
+    })
+}
+
+fn input_map(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Which inputs differ from a stored entry's, in words.
+pub fn explain(stored: &str, now: &str) -> Vec<String> {
+    let (a, b) = (input_map(stored), input_map(now));
+    let label = |k: &str| -> String {
+        match k {
+            "specdir" => "the spec directory content (spec, patches, local sources)".into(),
+            "spec" => "the spec's version".into(),
+            "stage" => "the builder stage".into(),
+            "buildopts" => "the package's build options (macros)".into(),
+            "buildparams" => "the common build parameters".into(),
+            "buildercode" => "the package builder's code".into(),
+            "builder" => "the builder image digest".into(),
+            k if k.starts_with("macro:") => format!("the rpmbuild macro {}", &k[6..]),
+            k if k.starts_with("in:") => format!("the build root RPM {}", &k[3..]),
+            k => k.to_string(),
+        }
+    };
+    let mut out = Vec::new();
+    for k in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+        match (a.get(k), b.get(k)) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(_), None) => out.push(format!("{} is no longer an input", label(k))),
+            (None, Some(_)) => out.push(format!("{} is a new input", label(k))),
+            _ => out.push(format!("{} changed", label(k))),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// the store
+// ---------------------------------------------------------------------------
+
+fn lock(root: &Path, shared: bool) -> Result<fs::File, String> {
+    fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".lock"))
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    if shared { f.lock_shared() } else { f.lock() }
+        .map_err(|e| format!("locking {}: {e}", root.display()))?;
+    Ok(f)
+}
+
+fn parse_manifest(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+        .filter(|(a, b)| !a.is_empty() && b.len() == 64 && !a.contains("..") && !a.starts_with('/'))
+        .collect()
+}
+
+/// The entries of one spec, newest (by manifest time) first.
+fn spec_entries(root: &Path, spec: &str) -> Vec<PathBuf> {
+    let mut v: Vec<(SystemTime, PathBuf)> = fs::read_dir(root.join(spec))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let t = p.join("manifest.tsv").metadata().ok()?.modified().ok()?;
+            Some((t, p))
+        })
+        .collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.0));
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
+fn discard(dir: &Path) {
+    // the manifest first: from then on it is no entry
+    let _ = fs::remove_file(dir.join("manifest.tsv"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn copy_verified(src: &Path, dst: &Path) -> Result<String, String> {
+    if let Some(p) = dst.parent() {
+        fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let tmp = dst.with_file_name(format!(
+        ".{}.shk-tmp",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("rpm")
+    ));
+    fs::copy(src, &tmp).map_err(|e| format!("copying {}: {e}", src.display()))?;
+    let h = sha256::file(&tmp)?;
+    fs::rename(&tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    Ok(h)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// the files placed (rel under stage/RPMS), and the origin
+    Reused(Vec<String>, String),
+    Miss(Vec<String>),
+    Refused(String),
+}
+
+/// Place the entry stored under `inp` into the stage, or say why not.
+pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Lookup {
+    let _l = match lock(root, true) {
+        Ok(l) => l,
+        Err(e) => return Lookup::Refused(e),
+    };
+    let dir = root.join(&plan.spec).join(&inp.key);
+    let Ok(man_text) = fs::read_to_string(dir.join("manifest.tsv")) else {
+        let reasons = match spec_entries(root, &plan.spec).first() {
+            Some(prev) => {
+                let r = explain(
+                    &fs::read_to_string(prev.join("inputs.tsv")).unwrap_or_default(),
+                    &inp.text,
+                );
+                if r.is_empty() {
+                    vec!["the newest stored entry has unreadable inputs".into()]
+                } else {
+                    r
+                }
+            }
+            None => vec![format!("nothing stored for {} yet", plan.spec)],
+        };
+        return Lookup::Miss(reasons);
+    };
+    let origin = fs::read_to_string(dir.join("origin.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or("-")
+        .to_string();
+    let man = parse_manifest(&man_text);
+    if fs::read_to_string(dir.join("inputs.tsv")).ok().as_deref() != Some(inp.text.as_str()) {
+        drop(_l);
+        let _x = lock(root, false);
+        discard(&dir);
+        return Lookup::Refused("the entry's inputs do not match its key".into());
+    }
+    let rels: BTreeSet<&str> = man.iter().map(|(r, _)| r.as_str()).collect();
+    if let Some(m) = plan.rpm_rels().iter().find(|r| !rels.contains(r.as_str())) {
+        return Lookup::Refused(format!(
+            "the entry lacks {m}, which the package builder looks for"
+        ));
+    }
+    let rpms = stage.join("RPMS");
+    let mut placed = Vec::new();
+    let mut fail = None;
+    for (rel, want) in &man {
+        let dst = rpms.join(rel);
+        match copy_verified(&dir.join("rpms").join(rel), &dst) {
+            Ok(h) if h == *want => placed.push((rel.clone(), h)),
+            Ok(h) => {
+                let _ = fs::remove_file(&dst);
+                fail = Some(format!(
+                    "{rel} reads as sha256 {} but was stored as {}",
+                    short(&h),
+                    short(want)
+                ));
+                break;
+            }
+            Err(e) => {
+                fail = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(why) = fail {
+        for (r, _) in &placed {
+            let _ = fs::remove_file(rpms.join(r));
+        }
+        drop(_l);
+        let _x = lock(root, false);
+        discard(&dir);
+        return Lookup::Refused(why);
+    }
+    let mut prov = read_provenance(stage);
+    for (r, h) in &placed {
+        prov.insert(r.clone(), (h.clone(), inp.key.clone(), origin.clone()));
+    }
+    if let Err(e) = write_provenance(stage, &prov) {
+        return Lookup::Refused(e);
+    }
+    // a reused entry is the newest one when old ones are pruned
+    if let Ok(f) = fs::File::options()
+        .append(true)
+        .open(dir.join("manifest.tsv"))
+    {
+        let _ = f.set_modified(SystemTime::now());
+    }
+    Lookup::Reused(placed.into_iter().map(|(r, _)| r).collect(), origin)
+}
+
+/// File `files` (paths under stage/RPMS) under `inp`, then prune.
+pub fn store(
+    root: &Path,
+    plan: &SpecPlan,
+    inp: &Inputs,
+    stage: &Path,
+    files: &[PathBuf],
+    origin: &str,
+    say: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let _l = lock(root, false)?;
+    let dir = root.join(&plan.spec).join(&inp.key);
+    if dir.join("manifest.tsv").is_file() {
+        say(&format!(
+            "  package store: {} already stored under key {}",
+            plan.spec,
+            short(&inp.key)
+        ));
+    } else {
+        if dir.exists() {
+            // a directory without a manifest is no entry: what a failed write left
+            discard(&dir);
+        }
+        let tmp_root = root.join(".tmp");
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = tmp_root.join(format!(
+            "{}-{}-{}-{nanos}",
+            plan.spec,
+            short(&inp.key),
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let r = (|| -> Result<(), String> {
+            let rpms = stage.join("RPMS");
+            let mut man = Vec::new();
+            for f in files {
+                let rel = f
+                    .strip_prefix(&rpms)
+                    .map_err(|_| format!("{} is not under {}", f.display(), rpms.display()))?
+                    .to_string_lossy()
+                    .into_owned();
+                let dst = tmp.join("rpms").join(&rel);
+                fs::create_dir_all(dst.parent().unwrap_or(&tmp)).map_err(|e| e.to_string())?;
+                // a hard link shares the stage's bytes: no second copy while the stage keeps it
+                if fs::hard_link(f, &dst).is_err() {
+                    fs::copy(f, &dst).map_err(|e| format!("copying {}: {e}", f.display()))?;
+                }
+                man.push((rel, sha256::file(&dst)?));
+            }
+            man.sort();
+            fs::write(tmp.join("inputs.tsv"), &inp.text).map_err(|e| e.to_string())?;
+            fs::write(tmp.join("origin.tsv"), format!("{origin}\n")).map_err(|e| e.to_string())?;
+            let text: String = man.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
+            fs::write(tmp.join("manifest.tsv"), text).map_err(|e| e.to_string())?;
+            fs::create_dir_all(root.join(&plan.spec)).map_err(|e| e.to_string())?;
+            fs::rename(&tmp, &dir).map_err(|e| format!("{}: {e}", dir.display()))
+        })();
+        if let Err(e) = r {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        say(&format!(
+            "  package store: stored {} RPM(s) of {}-{} under key {} (built in {origin})",
+            files.len(),
+            plan.spec,
+            plan.version,
+            short(&inp.key)
+        ));
+    }
+    let mut prov = read_provenance(stage);
+    let rpms = stage.join("RPMS");
+    for f in files {
+        if let (Ok(rel), Ok(h)) = (f.strip_prefix(&rpms), sha256::file(f)) {
+            prov.insert(
+                rel.to_string_lossy().into_owned(),
+                (h, inp.key.clone(), origin.to_string()),
+            );
+        }
+    }
+    write_provenance(stage, &prov)?;
+    prune(root, &plan.spec, say);
+    Ok(())
+}
+
+fn own_bytes(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    crate::build::find_files_rec(&dir.join("rpms"), "", "")
+        .iter()
+        .filter_map(|f| f.metadata().ok())
+        .filter(|m| m.nlink() == 1)
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Keep the newest [`KEEP_PER_SPEC`] entries of `spec`, then the store's own
+/// bytes under [`MAX_OWN_BYTES`]. Runs under the exclusive lock: no restore
+/// copies from an entry while it goes.
+fn prune(root: &Path, spec: &str, say: &mut dyn FnMut(&str)) {
+    for old in spec_entries(root, spec).into_iter().skip(KEEP_PER_SPEC) {
+        say(&format!(
+            "  package store: pruned {spec} entry {} (keeping the newest {KEEP_PER_SPEC})",
+            old.file_name()
+                .and_then(|n| n.to_str())
+                .map(short)
+                .unwrap_or("?")
+        ));
+        discard(&old);
+    }
+    let mut all: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with('.') {
+            continue;
+        }
+        for d in spec_entries(root, &n) {
+            let t = d
+                .join("manifest.tsv")
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let b = own_bytes(&d);
+            all.push((t, d, b));
+        }
+    }
+    let mut total: u64 = all.iter().map(|x| x.2).sum();
+    all.sort_by_key(|e| e.0);
+    for (_, d, b) in all {
+        if total <= MAX_OWN_BYTES {
+            break;
+        }
+        say(&format!(
+            "  package store: pruned {} ({} MiB of its own, the store holds more than {} GiB)",
+            d.display(),
+            b >> 20,
+            MAX_OWN_BYTES >> 30
+        ));
+        discard(&d);
+        total = total.saturating_sub(b);
+    }
+    // what an interrupted store left behind
+    for e in fs::read_dir(root.join(".tmp"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let _ = fs::remove_dir_all(e.path());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the published repositories
+// ---------------------------------------------------------------------------
+
+fn curl(url: &str, out: &Path) -> Result<(), String> {
+    // a plain GET; packages.broadcom.com drops bursts, so it is retried
+    let st = std::process::Command::new("curl")
+        .args([
+            "-sSfL",
+            "--retry",
+            "4",
+            "--retry-delay",
+            "15",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            "900",
+            "-o",
+        ])
+        .arg(out)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("running curl: {e}"))?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(format!("fetching {url} failed ({st})"))
+    }
+}
+
+/// The primary metadata's location and sha256 from a repomd.xml.
+pub fn repomd_primary(repomd: &str) -> Option<(String, String)> {
+    let i = repomd.find("<data type=\"primary\">")?;
+    let body = &repomd[i..i + repomd[i..].find("</data>")?];
+    let ctag = &body[body.find("<checksum")?..];
+    (attr(&ctag[..ctag.find('>')?], "type").as_deref() == Some("sha256")).then_some(())?;
+    let sha = elem(ctag, "checksum")?;
+    let loc = attr(&body[body.find("<location")?..], "href")?;
+    Some((loc, sha))
+}
+
+/// The published repository `base` (a baseurl) and the snapshot list
+/// `snapshot_url` as candidates. The primary metadata is cached under
+/// `cache` by its sha256 and verified against repomd.xml.
+pub fn fetch_remote(cache: &Path, base: &str, snapshot_url: &str) -> Remote {
+    let r = (|| -> Result<(String, String), String> {
+        fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+        let md = cache.join(format!(".repomd-{}.xml", std::process::id()));
+        curl(
+            &format!("{}/repodata/repomd.xml", base.trim_end_matches('/')),
+            &md,
+        )?;
+        let repomd = fs::read_to_string(&md).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&md);
+        let (loc, sha) =
+            repomd_primary(&repomd).ok_or("repomd.xml names no primary metadata with a sha256")?;
+        let gz = cache.join(format!(
+            "primary-{sha}{}",
+            if loc.ends_with(".zst") {
+                ".xml.zst"
+            } else {
+                ".xml.gz"
+            }
+        ));
+        if sha256::file(&gz).ok().as_deref() != Some(sha.as_str()) {
+            let part = cache.join(format!(".part-{}", std::process::id()));
+            curl(&format!("{}/{loc}", base.trim_end_matches('/')), &part)?;
+            let got = sha256::file(&part)?;
+            if got != sha {
+                let _ = fs::remove_file(&part);
+                return Err(format!(
+                    "the primary metadata reads as sha256 {} but repomd.xml says {}",
+                    short(&got),
+                    short(&sha)
+                ));
+            }
+            fs::rename(&part, &gz).map_err(|e| e.to_string())?;
+        }
+        let tool = if loc.ends_with(".zst") {
+            "zstd"
+        } else {
+            "gzip"
+        };
+        let out = std::process::Command::new(tool)
+            .arg("-dc")
+            .arg(&gz)
+            .output()
+            .map_err(|e| format!("running {tool}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("{tool} -dc {} failed", gz.display()));
+        }
+        let xml = String::from_utf8_lossy(&out.stdout).into_owned();
+        let sl = cache.join(format!(".snapshot-{}.list", std::process::id()));
+        curl(snapshot_url, &sl)?;
+        let list = fs::read_to_string(&sl).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&sl);
+        Ok((xml, list))
+    })();
+    match r {
+        Ok((xml, list)) => {
+            let snap = parse_snapshot(&list);
+            Remote {
+                snapshot: parse_primary(&xml, Repo::Snapshot, Some(&snap)),
+                packages: parse_primary(&xml, Repo::Packages, None),
+            }
+        }
+        Err(e) => Remote {
+            snapshot: Err(e.clone()),
+            packages: Err(e),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// one make: lookups before, filing after
+// ---------------------------------------------------------------------------
+
+pub struct Env<'a> {
+    pub store: &'a Path,
+    pub stage: &'a Path,
+    pub ctx: &'a KeyCtx,
+    pub tc: &'a [String],
+    pub remote: &'a Remote,
+    /// spec name -> why it is never shared
+    pub excluded: &'a BTreeMap<String, String>,
+}
+
+fn origin(ctx: &KeyCtx) -> String {
+    format!("{} run {}", ctx.root_label, ctx.run_label)
+}
+
+/// Before a make: every unbuilt spec of `plan` whose closure no other unbuilt
+/// spec feeds is looked up; a hit is placed and counts as built, and the
+/// rounds repeat until nothing more is found. Returns the specs reused.
+pub fn lookup_all(
+    s: &mut Session,
+    env: &Env,
+    plan: &mut [SpecPlan],
+    say: &mut dyn FnMut(&str),
+) -> Vec<String> {
+    let mut reused = Vec::new();
+    let mut settled: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let local = match stage_cands(s, env.stage) {
+            Ok(v) => v,
+            Err(e) => {
+                say(&format!(
+                    "  package store: the stage's RPMs cannot be read ({e}); no reuse"
+                ));
+                return reused;
+            }
+        };
+        let mut progress = false;
+        let mut waiting: Vec<String> = Vec::new();
+        for i in 0..plan.len() {
+            let p = plan[i].clone();
+            if !p.unbuilt || settled.contains(&format!("{}-{}", p.spec, p.version)) {
+                continue;
+            }
+            if let Some(why) = env.excluded.get(&p.spec) {
+                say(&format!(
+                    "  package store: {} is never shared: {why}",
+                    p.spec
+                ));
+                settled.insert(format!("{}-{}", p.spec, p.version));
+                continue;
+            }
+            let view = View {
+                stage: env.stage,
+                local: &local,
+                remote: env.remote,
+                tc: env.tc,
+                ctx: env.ctx,
+            };
+            let c = match compute(s, &p, &view) {
+                Ok(c) => c,
+                Err(e) => {
+                    say(&format!(
+                        "  package store: {}-{} is not shared: {e}",
+                        p.spec, p.version
+                    ));
+                    settled.insert(format!("{}-{}", p.spec, p.version));
+                    continue;
+                }
+            };
+            let feeds: Vec<&str> = plan
+                .iter()
+                .filter(|o| o.unbuilt && o.spec != p.spec)
+                .filter(|o| {
+                    o.rpms.iter().any(|(n, _)| {
+                        c.closure_names.contains(n)
+                            || c.unresolved.contains(n)
+                            || p.brs.contains(n)
+                            || env.tc.contains(n)
+                    })
+                })
+                .map(|o| o.spec.as_str())
+                .collect();
+            if !feeds.is_empty() {
+                waiting.push(format!("{} (waits for {})", p.spec, feeds.join(", ")));
+                continue;
+            }
+            settled.insert(format!("{}-{}", p.spec, p.version));
+            let key = short(&c.inputs.key).to_string();
+            match restore(env.store, &p, &c.inputs, env.stage) {
+                Lookup::Reused(rels, from) => {
+                    say(&format!("  reused {}-{} from the package store (key {key}, built in {from}): {} RPM(s), every one verified by sha256", p.spec, p.version, rels.len()));
+                    plan[i].unbuilt = false;
+                    reused.push(p.spec.clone());
+                    progress = true;
+                    break; // the stage changed: recompute every closure
+                }
+                Lookup::Miss(why) => {
+                    say(&format!("  package store: no {}-{} stored under key {key}; the build makes it, because:", p.spec, p.version));
+                    for w in why.iter().take(8) {
+                        say(&format!("    - {w}"));
+                    }
+                    if why.len() > 8 {
+                        say(&format!("    - and {} more input(s)", why.len() - 8));
+                    }
+                }
+                Lookup::Refused(why) => say(&format!("  package store: REFUSED the stored {}-{} under key {key}: {why}; the build makes it", p.spec, p.version)),
+            }
+        }
+        if !progress {
+            for w in waiting {
+                say(&format!(
+                    "  package store: not looked up: {w}, built in this make first"
+                ));
+            }
+            return reused;
+        }
+    }
+}
+
+/// After a successful make: file every spec of `plan` the make built (every
+/// RPM it looks for newer than `since`), in plan order so a dependency's key
+/// is recorded before its dependents are keyed.
+pub fn file_built(
+    s: &mut Session,
+    env: &Env,
+    plan: &[SpecPlan],
+    since: SystemTime,
+    say: &mut dyn FnMut(&str),
+) {
+    use std::os::unix::fs::MetadataExt;
+    let rpms = env.stage.join("RPMS");
+    // When each file entered the stage, read before anything is filed: the
+    // store's hard links change a file's ctime.
+    let entered: HashMap<PathBuf, SystemTime> = crate::build::find_files_rec(&rpms, "", ".rpm")
+        .into_iter()
+        .filter_map(|f| {
+            let md = fs::metadata(&f).ok()?;
+            let t = SystemTime::UNIX_EPOCH
+                + std::time::Duration::new(md.ctime().max(0) as u64, md.ctime_nsec().max(0) as u32);
+            Some((f, t))
+        })
+        .collect();
+    for p in plan {
+        let rels = p.rpm_rels();
+        let fresh = !rels.is_empty()
+            && rels.iter().all(|r| {
+                fs::metadata(rpms.join(r))
+                    .and_then(|m| m.modified())
+                    .map(|t| t > since)
+                    .unwrap_or(false)
+            });
+        if !fresh {
+            continue;
+        }
+        if let Some(why) = env.excluded.get(&p.spec) {
+            say(&format!("  package store: {} not stored: {why}", p.spec));
+            continue;
+        }
+        let local = match stage_cands(s, env.stage) {
+            Ok(v) => v,
+            Err(e) => {
+                say(&format!(
+                    "  package store: the stage's RPMs cannot be read ({e}); nothing stored"
+                ));
+                return;
+            }
+        };
+        // every output of this build: each RPM of its source RPM
+        let own = p.srpm();
+        let files: Vec<PathBuf> = local
+            .iter()
+            .filter(|c| c.hdr.sourcerpm.as_deref() == Some(own.as_str()))
+            .filter_map(|c| c.path.clone())
+            .collect();
+        let Ok(began) = fs::metadata(p.logs_dir(env.stage)).and_then(|m| m.created()) else {
+            say(&format!(
+                "  package store: {}-{} not stored: no build start time ({} has no birth time)",
+                p.spec,
+                p.version,
+                p.logs_dir(env.stage).display()
+            ));
+            continue;
+        };
+        let view = View {
+            stage: env.stage,
+            local: &local,
+            remote: env.remote,
+            tc: env.tc,
+            ctx: env.ctx,
+        };
+        let c = match compute(s, p, &view) {
+            Ok(c) => c,
+            Err(e) => {
+                say(&format!(
+                    "  package store: {}-{} not stored: {e}",
+                    p.spec, p.version
+                ));
+                continue;
+            }
+        };
+        let late: Vec<String> = c
+            .local_members
+            .iter()
+            // the same clock tick counts as after: file times are coarse
+            .filter(|m| entered.get(*m).is_none_or(|t| *t >= began))
+            .map(|m| {
+                m.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        if !late.is_empty() {
+            say(&format!(
+                "  package store: {}-{} not stored: {} entered the stage after its build began, so its key cannot be told",
+                p.spec,
+                p.version,
+                late.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            ));
+            continue;
+        }
+        if let Err(e) = store(
+            env.store,
+            p,
+            &c.inputs,
+            env.stage,
+            &files,
+            &origin(env.ctx),
+            say,
+        ) {
+            say(&format!(
+                "  package store: {}-{} not stored: {e}",
+                p.spec, p.version
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpmhdr::testing::{bytes, Spec};
+
+    struct T(PathBuf);
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn tmp(tag: &str) -> T {
+        let d =
+            crate::safepath::test_base().join(format!("shk-pkgstore-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        T(d)
+    }
+
+    fn rpm(
+        stage: &Path,
+        name: &str,
+        vr: &str,
+        srpm: &str,
+        req: &[&str],
+        payload: &[u8],
+    ) -> PathBuf {
+        let (v, r) = vr.split_once('-').unwrap();
+        let p = stage.join(format!("RPMS/x86_64/{name}-{vr}.x86_64.rpm"));
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            bytes(&Spec {
+                name,
+                version: v,
+                release: r,
+                arch: "x86_64",
+                sourcerpm: srpm,
+                provides: &[],
+                requires: req,
+                files: &[],
+                payload,
+            }),
+        )
+        .unwrap();
+        p
+    }
+
+    /// A root: a spec dir for `app` (BuildRequires lib-devel) and `lib`
+    /// (the toolchain package every sandbox installs), and a stage whose
+    /// seeded RPMs are byte-identical between roots (`seed` bytes).
+    fn root(base: &Path, name: &str, seed: &[u8]) -> (PathBuf, PathBuf) {
+        let r = base.join(name);
+        for s in ["app", "lib"] {
+            let d = r.join(format!("5.0/SPECS/{s}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(format!("{s}.spec")), format!("%global build_if %{{photon_subrelease}} >= 91\nName: {s}\nVersion: 1\nRelease: 1%{{?dist}}\n")).unwrap();
+            fs::write(d.join("fix.patch"), "patch\n").unwrap();
+        }
+        let stage = r.join("5.0/stage");
+        rpm(
+            &stage,
+            "gcc",
+            "12-1.ph5",
+            "gcc-12-1.ph5.src.rpm",
+            &["libc.so.6"],
+            seed,
+        );
+        rpm(
+            &stage,
+            "glibc",
+            "2.43-9.ph5",
+            "glibc-2.43-9.ph5.src.rpm",
+            &[],
+            seed,
+        );
+        // glibc provides libc.so.6
+        let p = stage.join("RPMS/x86_64/glibc-2.43-9.ph5.x86_64.rpm");
+        fs::write(
+            &p,
+            bytes(&Spec {
+                name: "glibc",
+                version: "2.43",
+                release: "9.ph5",
+                arch: "x86_64",
+                sourcerpm: "glibc-2.43-9.ph5.src.rpm",
+                provides: &["libc.so.6"],
+                requires: &[],
+                files: &["/usr/bin/ldd"],
+                payload: seed,
+            }),
+        )
+        .unwrap();
+        (r.join("5.0"), stage)
+    }
+
+    fn plans(tree: &Path) -> Vec<SpecPlan> {
+        let mk = |s: &str, brs: Vec<&str>, stage: Stage| SpecPlan {
+            spec: s.into(),
+            version: "1-1.ph5".into(),
+            dir: tree.join(format!("SPECS/{s}")),
+            stage,
+            strict: false,
+            extra: false,
+            sans: false,
+            brs: brs.into_iter().map(String::from).collect(),
+            rpms: vec![
+                (s.to_string(), "x86_64".into()),
+                (format!("{s}-devel"), "x86_64".into()),
+            ],
+            unbuilt: true,
+        };
+        vec![
+            mk("lib", vec!["gcc"], Stage::CoreToolchain),
+            mk("app", vec!["lib-devel", "gcc"], Stage::Packages),
+        ]
+    }
+
+    /// Every root builds subrelease 91 (baseline-sr91-root and sr91-root,
+    /// or two runs of one root) unless a test says otherwise.
+    fn ctx(root: &str) -> KeyCtx {
+        KeyCtx {
+            arch: "x86_64".into(),
+            dist: ".ph5".into(),
+            release_version: "5.0".into(),
+            with_check: "0".into(),
+            variant: BTreeMap::from([("photon_subrelease".into(), "91".into())]),
+            build_params: "p".into(),
+            builder_code: "c".into(),
+            builder_image: "sha256:img".into(),
+            root_label: root.into(),
+            run_label: "59".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The published snapshot: one package the core toolchain installs.
+    fn snapshot(sha: &str) -> Remote {
+        let xml = format!(
+            "<metadata><package type=\"rpm\"><name>gmp</name><arch>x86_64</arch><version epoch=\"0\" ver=\"6.3.0\" rel=\"1.ph5\"/>\
+<checksum type=\"sha256\" pkgid=\"YES\">{sha}</checksum><location href=\"x86_64/gmp-6.3.0-1.ph5.x86_64.rpm\"/>\
+<format><rpm:provides><rpm:entry name=\"gmp\"/></rpm:provides></format></package></metadata>"
+        );
+        Remote {
+            snapshot: parse_primary(&xml, Repo::Snapshot, None),
+            packages: Err("not needed".into()),
+        }
+    }
+
+    /// The fake build: every unbuilt spec of the plan in order, each with a
+    /// LOGS dir born before its RPMs, with bytes no other build repeats.
+    fn fake_make(stage: &Path, plan: &mut [SpecPlan], calls: &mut Vec<String>) {
+        for p in plan.iter_mut().filter(|p| p.unbuilt) {
+            fs::create_dir_all(p.logs_dir(stage)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let nonce = format!("{}-{:?}", p.spec, SystemTime::now());
+            for (n, _) in &p.rpms {
+                let provides: Vec<&str> = vec![];
+                let req: Vec<&str> = if p.spec == "app" {
+                    vec!["lib-devel"]
+                } else {
+                    vec![]
+                };
+                let path = stage.join(format!("RPMS/x86_64/{n}-1-1.ph5.x86_64.rpm"));
+                fs::write(
+                    &path,
+                    bytes(&Spec {
+                        name: n,
+                        version: "1",
+                        release: "1.ph5",
+                        arch: "x86_64",
+                        sourcerpm: &p.srpm(),
+                        provides: &provides,
+                        requires: &req,
+                        files: &[],
+                        payload: nonce.as_bytes(),
+                    }),
+                )
+                .unwrap();
+            }
+            p.unbuilt = false;
+            calls.push(p.spec.clone());
+            // the builder publishes, then starts the next package: never in one clock tick
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
+    struct Run {
+        log: Vec<String>,
+        calls: Vec<String>,
+        reused: Vec<String>,
+    }
+
+    fn run(
+        store: &Path,
+        tree: &Path,
+        stage: &Path,
+        ctx: &KeyCtx,
+        remote: &Remote,
+        excluded: &BTreeMap<String, String>,
+        mutate: &dyn Fn(&mut Vec<SpecPlan>),
+    ) -> Run {
+        let mut s = Session::default();
+        let tc = vec!["gmp".to_string()];
+        let env = Env {
+            store,
+            stage,
+            ctx,
+            tc: &tc,
+            remote,
+            excluded,
+        };
+        let mut plan = plans(tree);
+        mutate(&mut plan);
+        let mut log = Vec::new();
+        let reused = lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+        let since = SystemTime::now() - std::time::Duration::from_millis(5);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut calls = Vec::new();
+        fake_make(stage, &mut plan, &mut calls);
+        let all = plans(tree);
+        file_built(&mut s, &env, &all, since, &mut |l| log.push(l.to_string()));
+        Run { log, calls, reused }
+    }
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn no_change(_: &mut Vec<SpecPlan>) {}
+
+    #[test]
+    fn an_identical_toolchain_rebuild_in_two_roots_shares_and_so_do_its_dependents() {
+        let t = tmp("share");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "sr91", b"seed");
+        let a = run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("sr91-root"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert_eq!(a.calls, vec!["lib", "app"], "{:?}", a.log);
+        assert!(
+            a.log
+                .iter()
+                .any(|l| l.contains("stored 2 RPM(s) of app-1-1.ph5")),
+            "{:?}",
+            a.log
+        );
+        // another root of the same subrelease, its stage seeded with the same RPMs
+        let (tb, sb) = root(&t.0, "baseline-sr91", b"seed");
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("baseline-sr91-root"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert_eq!(b.reused, vec!["lib", "app"], "{:?}", b.log);
+        assert!(b.calls.is_empty(), "no build runs: {:?}", b.calls);
+        assert!(
+            b.log.iter().any(|l| l
+                .starts_with("  reused lib-1-1.ph5 from the package store (key ")
+                && l.contains("built in sr91-root run 59")),
+            "{:?}",
+            b.log
+        );
+        // the dependent's key holds lib's key, not its bytes
+        let prov = read_provenance(&sb);
+        assert_eq!(prov.len(), 4, "{prov:?}");
+        let app_entry = spec_entries(&store, "app");
+        let inputs = fs::read_to_string(app_entry[0].join("inputs.tsv")).unwrap();
+        assert!(
+            inputs.contains("in:local:lib-devel-1-1.ph5.x86_64.rpm\tkey:"),
+            "{inputs}"
+        );
+        // app reads only the stage, whose RPMs ship no macro mentioning it
+        assert!(
+            inputs.contains("macro:photon_subrelease\tnot read"),
+            "{inputs}"
+        );
+        // lib installs a published RPM whose payload is not read: keyed by value
+        let lib_inputs =
+            fs::read_to_string(spec_entries(&store, "lib")[0].join("inputs.tsv")).unwrap();
+        assert!(
+            lib_inputs.contains("macro:photon_subrelease\t91"),
+            "{lib_inputs}"
+        );
+        // so the same lib for subrelease 93 is another build
+        let (tc, sc) = root(&t.0, "sr93", b"seed");
+        let mut c93 = ctx("sr93-root");
+        c93.variant.insert("photon_subrelease".into(), "93".into());
+        let c = run(&store, &tc, &sc, &c93, &snapshot(SHA_A), &none, &no_change);
+        assert!(
+            c.log
+                .iter()
+                .any(|l| l.contains("the rpmbuild macro photon_subrelease changed")),
+            "{:?}",
+            c.log
+        );
+        assert_eq!(c.calls, vec!["lib", "app"]);
+        assert!(fs::read_to_string(app_entry[0].join("origin.tsv"))
+            .unwrap()
+            .starts_with("sr91-root run 59"));
+    }
+
+    #[test]
+    fn one_differing_snapshot_checksum_breaks_the_package_and_its_dependents() {
+        let t = tmp("snap");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_B),
+            &none,
+            &no_change,
+        );
+        assert!(b.reused.is_empty(), "{:?}", b.log);
+        assert_eq!(b.calls, vec!["lib", "app"]);
+        assert!(
+            b.log
+                .iter()
+                .any(|l| l
+                    .contains("the build root RPM snapshot:gmp-6.3.0-1.ph5.x86_64.rpm changed")),
+            "{:?}",
+            b.log
+        );
+        assert!(
+            b.log
+                .iter()
+                .any(|l| l.contains("not looked up: app (waits for lib)")),
+            "{:?}",
+            b.log
+        );
+        // app was keyed on B's own lib build, whose key differs: stored apart
+        assert_eq!(spec_entries(&store, "app").len(), 2);
+    }
+
+    #[test]
+    fn a_differing_input_names_itself_and_nothing_is_reused() {
+        type Change = Box<dyn Fn(&Path, &Path, &mut KeyCtx)>;
+        let cases: Vec<(&str, Change, &str)> = vec![
+            (
+                "patch",
+                Box::new(|tree, _, _| {
+                    fs::write(tree.join("SPECS/lib/fix.patch"), "patch!\n").unwrap()
+                }),
+                "the spec directory content",
+            ),
+            (
+                "subrelease conditional",
+                Box::new(|tree, _, _| {
+                    fs::write(
+                        tree.join("SPECS/lib/lib.spec"),
+                        "Name: lib\n%if %{photon_subrelease} >= 93\nPatch0: fix.patch\n%endif\n",
+                    )
+                    .unwrap()
+                }),
+                "the spec directory content",
+            ),
+            (
+                "dep bytes",
+                Box::new(|_, stage, _| {
+                    rpm(
+                        stage,
+                        "gcc",
+                        "12-1.ph5",
+                        "gcc-12-1.ph5.src.rpm",
+                        &["libc.so.6"],
+                        b"other",
+                    );
+                }),
+                "the build root RPM local:gcc-12-1.ph5.x86_64.rpm changed",
+            ),
+            (
+                "dep nevr",
+                Box::new(|_, stage, _| {
+                    let _ = fs::remove_file(stage.join("RPMS/x86_64/gcc-12-1.ph5.x86_64.rpm"));
+                    rpm(
+                        stage,
+                        "gcc",
+                        "12-2.ph5",
+                        "gcc-12-2.ph5.src.rpm",
+                        &["libc.so.6"],
+                        b"seed",
+                    );
+                }),
+                "the build root RPM local:gcc-12-2.ph5.x86_64.rpm is a new input",
+            ),
+            (
+                "macro",
+                Box::new(|_, _, c| c.dist = ".ph6".into()),
+                "the rpmbuild macro dist changed",
+            ),
+            (
+                "builder",
+                Box::new(|_, _, c| c.builder_image = "sha256:other".into()),
+                "the builder image digest changed",
+            ),
+        ];
+        for (tag, change, reason) in cases {
+            let t = tmp(&format!("diff-{}", tag.replace(' ', "-")));
+            let store = t.0.join("store");
+            let none = BTreeMap::new();
+            let (ta, sa) = root(&t.0, "a", b"seed");
+            run(
+                &store,
+                &ta,
+                &sa,
+                &ctx("a"),
+                &snapshot(SHA_A),
+                &none,
+                &no_change,
+            );
+            let (tb, sb) = root(&t.0, "b", b"seed");
+            let mut c = ctx("b");
+            change(&tb, &sb, &mut c);
+            let b = run(&store, &tb, &sb, &c, &snapshot(SHA_A), &none, &no_change);
+            assert!(!b.reused.contains(&"lib".to_string()), "{tag}: {:?}", b.log);
+            assert!(b.calls.contains(&"lib".to_string()), "{tag}");
+            assert!(
+                b.log.iter().any(|l| l.contains(reason)),
+                "{tag}: want {reason:?} in {:?}",
+                b.log
+            );
+        }
+    }
+
+    #[test]
+    fn the_subrelease_is_keyed_when_the_spec_reads_it() {
+        let t = tmp("reads");
+        let d = t.0.join("x");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("x.spec"),
+            "%global build_if %{photon_subrelease} >= 91\nName: x\n",
+        )
+        .unwrap();
+        assert!(spec_dir_reads(&d).is_empty());
+        fs::write(d.join("x.inc"), "%if 0%{?photon_subrelease} > 92\n%endif\n").unwrap();
+        assert_eq!(
+            spec_dir_reads(&d),
+            BTreeSet::from(["photon_subrelease".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_corrupted_stored_rpm_is_refused_and_rebuilt() {
+        let t = tmp("corrupt");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let e = spec_entries(&store, "lib");
+        // the stored file is a hard link of root a's stage file: break the link, then corrupt
+        let f = e[0].join("rpms/x86_64/lib-1-1.ph5.x86_64.rpm");
+        let data = fs::read(&f).unwrap();
+        fs::remove_file(&f).unwrap();
+        let mut bad = data.clone();
+        bad.push(0);
+        fs::write(&f, bad).unwrap();
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert!(
+            b.log
+                .iter()
+                .any(|l| l.contains("REFUSED the stored lib-1-1.ph5")),
+            "{:?}",
+            b.log
+        );
+        assert!(b.calls.contains(&"lib".to_string()));
+    }
+
+    #[test]
+    fn kernel_and_canister_packages_never_come_from_the_store() {
+        let t = tmp("kernel");
+        let store = t.0.join("store");
+        let ex = BTreeMap::from([(
+            "lib".to_string(),
+            "a kernel package (the kernel store keeps its classes apart)".to_string(),
+        )]);
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let a = run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &ex,
+            &no_change,
+        );
+        assert!(
+            a.log
+                .iter()
+                .any(|l| l.contains("lib not stored: a kernel package")),
+            "{:?}",
+            a.log
+        );
+        assert!(spec_entries(&store, "lib").is_empty());
+        // even an entry put there by hand is not taken
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_A),
+            &ex,
+            &no_change,
+        );
+        assert!(
+            b.log.iter().any(|l| l.contains("lib is never shared")),
+            "{:?}",
+            b.log
+        );
+        assert!(b.calls.contains(&"lib".to_string()));
+    }
+
+    #[test]
+    fn an_interrupted_store_write_leaves_no_usable_entry() {
+        let t = tmp("interrupt");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        // a write that stopped before its rename: a full temp dir, no entry
+        let e = spec_entries(&store, "lib").remove(0);
+        let tmpdir = store.join(".tmp").join("lib-half");
+        fs::create_dir_all(store.join(".tmp")).unwrap();
+        fs::rename(&e, &tmpdir).unwrap();
+        // and an entry dir whose manifest never got written
+        let half = store.join("lib").join(e.file_name().unwrap());
+        fs::create_dir_all(half.join("rpms")).unwrap();
+        fs::copy(tmpdir.join("inputs.tsv"), half.join("inputs.tsv")).unwrap();
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert!(b.calls.contains(&"lib".to_string()), "{:?}", b.log);
+        assert!(!b.reused.contains(&"lib".to_string()));
+        assert!(
+            !store.join(".tmp/lib-half").exists(),
+            "the next store cleans what an interrupted one left"
+        );
+    }
+
+    /// Opt-in, read-only: SHARUKHAN_LIVE_BUILD_ROOT names build roots
+    /// (comma-separated, e.g. /root/photon-mc/gate/build-root,
+    /// /root/photon-mc/gate/work/sr93-root). For each spec in
+    /// SHARUKHAN_LIVE_SPECS (default llvm,glibc,docker) the key is computed
+    /// over each root's real stage and published snapshot, as if it were built
+    /// there now, and the differences to the first root are printed.
+    #[test]
+    fn live_keys_across_roots() {
+        let Ok(roots) = std::env::var("SHARUKHAN_LIVE_BUILD_ROOT") else {
+            return;
+        };
+        let specs =
+            std::env::var("SHARUKHAN_LIVE_SPECS").unwrap_or_else(|_| "llvm,glibc,docker".into());
+        let t = tmp("live");
+        let mut first: BTreeMap<String, String> = BTreeMap::new();
+        for r in roots.split(',') {
+            let r = PathBuf::from(r);
+            let inputs = crate::specdata::Inputs::from_trees(
+                &r.join("common"),
+                r.join("5.0/build-config.json"),
+            );
+            let stage = r.join("5.0/stage");
+            let cfg: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(r.join("5.0/build-config.json")).unwrap())
+                    .unwrap();
+            let sub = cfg["photon-build-param"]["photon-subrelease"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let t0 = std::time::Instant::now();
+            let names: Vec<String> = specs.split(',').map(String::from).collect();
+            let (plan, tc) = crate::specdata::build_plan(
+                &inputs,
+                &r.join("5.0/SPECS"),
+                &stage.join("RPMS"),
+                &names,
+                false,
+                &t.0.join("log"),
+            )
+            .unwrap();
+            let mut s = Session::default();
+            let local = stage_cands(&mut s, &stage).unwrap();
+            let remote = fetch_remote(
+                &t.0.join("remote"),
+                "https://packages.broadcom.com/photon/5.0/photon_5.0_x86_64",
+                &format!("https://packages.broadcom.com/photon/5.0/photon_snapshots_5.0_x86_64/{sub}/snapshot-{sub}-latest.x86_64.list"),
+            );
+            let mut c = ctx("live");
+            c.variant.insert("photon_subrelease".into(), sub.clone());
+            let view = View {
+                stage: &stage,
+                local: &local,
+                remote: &remote,
+                tc: &tc,
+                ctx: &c,
+            };
+            eprintln!(
+                "LIVE {} (subrelease {sub}): {} stage RPMs, {} published candidates, read in {:?}",
+                r.display(),
+                local.len(),
+                remote.packages.as_ref().map(|v| v.len()).unwrap_or(0),
+                t0.elapsed()
+            );
+            for n in &names {
+                let Some(p) = plan.iter().rev().find(|p| &p.spec == n) else {
+                    continue;
+                };
+                let t1 = std::time::Instant::now();
+                match compute(&mut s, p, &view) {
+                    Ok(k) => {
+                        let ins = k
+                            .inputs
+                            .text
+                            .lines()
+                            .filter(|l| l.starts_with("in:"))
+                            .count();
+                        eprintln!(
+                            "LIVE   {}-{} [{:?}] key {} over {ins} inputs in {:?}",
+                            p.spec,
+                            p.version,
+                            p.stage,
+                            short(&k.inputs.key),
+                            t1.elapsed()
+                        );
+                        match first.get(n) {
+                            None => {
+                                first.insert(n.clone(), k.inputs.text.clone());
+                            }
+                            Some(f) => {
+                                let why = explain(f, &k.inputs.text);
+                                eprintln!(
+                                    "LIVE     vs the first root: {} difference(s)",
+                                    why.len()
+                                );
+                                for w in why.iter().take(12) {
+                                    eprintln!("LIVE       - {w}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("LIVE   {}: no key: {e}", p.spec),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repomd_names_the_primary_metadata() {
+        let x = "<repomd><data type=\"other\"><checksum type=\"sha256\">0</checksum></data><data type=\"primary\">\n<checksum type=\"sha256\">abc</checksum>\n<location href=\"repodata/abc-primary.xml.gz\"/></data></repomd>";
+        assert_eq!(
+            repomd_primary(x),
+            Some(("repodata/abc-primary.xml.gz".into(), "abc".into()))
+        );
+        assert_eq!(repomd_primary(&x.replace("sha256", "sha1")), None);
+    }
+
+    #[test]
+    fn the_opt_out_turns_it_off() {
+        assert!(enabled(None));
+        assert!(enabled(Some("on")));
+        for v in ["off", "OFF", "0", "no", "false"] {
+            assert!(!enabled(Some(v)), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_repository_without_sha256_checksums_is_not_identified() {
+        let xml = "<package type=\"rpm\"><name>gmp</name><arch>x86_64</arch><version ver=\"1\" rel=\"1\"/><checksum type=\"sha1\">abc</checksum></package>";
+        assert!(parse_primary(xml, Repo::Snapshot, None)
+            .unwrap_err()
+            .contains("no sha256"));
+        let t = tmp("nosha");
+        let (tree, stage) = root(&t.0, "a", b"seed");
+        let mut s = Session::default();
+        let local = stage_cands(&mut s, &stage).unwrap();
+        let remote = Remote {
+            snapshot: parse_primary(xml, Repo::Snapshot, None),
+            packages: Err("x".into()),
+        };
+        let c = ctx("a");
+        let tc: Vec<String> = vec![];
+        let view = View {
+            stage: &stage,
+            local: &local,
+            remote: &remote,
+            tc: &tc,
+            ctx: &c,
+        };
+        let e = compute(&mut s, &plans(&tree)[0], &view).err().unwrap();
+        assert!(
+            e.contains("published snapshot repository, which cannot be identified"),
+            "{e}"
+        );
+        // a packages-stage spec reads only the stage: it is keyed
+        assert!(compute(&mut s, &plans(&tree)[1], &view).is_ok());
+    }
+
+    #[test]
+    fn a_snapshot_pin_leaves_out_other_versions_and_the_closure_follows_requires() {
+        let xml = "<package type=\"rpm\"><name>a</name><arch>x86_64</arch><version ver=\"1\" rel=\"1\"/><checksum type=\"sha256\" pkgid=\"YES\">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</checksum>\
+<format><rpm:requires><rpm:entry name=\"/bin/sh\"/><rpm:entry name=\"rpmlib(X)\"/></rpm:requires></format></package>\
+<package type=\"rpm\"><name>a</name><arch>x86_64</arch><version ver=\"2\" rel=\"1\"/><checksum type=\"sha256\" pkgid=\"YES\">bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</checksum></package>\
+<package type=\"rpm\"><name>bash</name><arch>x86_64</arch><version ver=\"5\" rel=\"1\"/><checksum type=\"sha256\" pkgid=\"YES\">cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</checksum><format><file>/bin/sh</file></format></package>\
+<package type=\"rpm\"><name>new-a</name><arch>noarch</arch><version ver=\"1\" rel=\"1\"/><checksum type=\"sha256\" pkgid=\"YES\">dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd</checksum><format><rpm:obsoletes><rpm:entry name=\"a\"/></rpm:obsoletes></format></package>";
+        let snap = parse_snapshot("# x\na=1-1\n");
+        let c = parse_primary(xml, Repo::Snapshot, Some(&snap)).unwrap();
+        assert_eq!(c.len(), 3, "a-2 is pinned out");
+        let pool = Pool::new(c.into_iter().map(Rc::new).collect());
+        let cl = closure(&pool, &["a".to_string()]);
+        assert_eq!(
+            cl.names,
+            BTreeSet::from(["a".to_string(), "bash".to_string(), "new-a".to_string()])
+        );
+        assert!(cl.unresolved.is_empty(), "{:?}", cl.unresolved);
+    }
+}

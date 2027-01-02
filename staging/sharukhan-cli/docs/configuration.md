@@ -115,6 +115,7 @@ left out of the services by accident.
 | `MC_BUILDER_SHARED_ROOT` | `/root/photon-mc/gate` | the shared bind mount of the builder container |
 | `MC_BUILDER_DIR` | `/root/photon-mc/gate/builder` | the builder image's context |
 | `MC_ISO_STORE` | none | where finished ISOs are moved; the cache keeps a link |
+| `SHARUKHAN_PKG_STORE` | on | `off` stops the package store: built RPM sets are then neither taken from nor filed in `<work>/.sharukhan-pkg-store/<release>/`. The store shares a package between build roots when its inputs are identical: the spec directory, the rpmbuild macros it reads, the builder image and code, and every RPM its sandbox can install, each by its own input key if sharukhan built it, or by sha256 otherwise (`src/pkgstore.rs`). Only with `MC_BUILDER=container`. |
 | `SHARUKHAN_VARIANTS` | built in (`sharukhan-cli/config/variants.conf`) | installer variants and common branches |
 | `SHARUKHAN_CHECK_PRS` | built in (`sharukhan-cli/config/check-prs.tsv`) | check to PR attribution |
 | `SHARUKHAN_PR_DEFECTS` | built in (`sharukhan-cli/config/pr-defects.json`) | the defects each PR fixes and their probes (`sharukhan pr-eligibility`) |

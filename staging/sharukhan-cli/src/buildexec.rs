@@ -3903,6 +3903,7 @@ restored from the kernel store or left by an earlier phase A",
     let _ = fs::write(&marker, "");
     let (mut prev_rc, mut prev_progress) = (i32::MIN, u64::MAX);
     let mut attempt_start = std::time::SystemTime::now();
+    let mut pkgstore = if target == "image" { pkgstore_open(c, &release) } else { None };
 
     for attempt in 1..=MAKE_ATTEMPTS {
         if attempt > 1 {
@@ -3940,6 +3941,9 @@ restored from the kernel store or left by an earlier phase A",
             ));
             let mut prc = 0;
             for p in &prebuild {
+                if let Some(ps) = pkgstore.as_mut() {
+                    pkgstore_lookup(c, ps, &release, &stage, std::slice::from_ref(p));
+                }
                 prc = crate::builder::make_command(&release, &[&jflag, p.as_str(), &threads], &mut |l| c.say(l))?
                     .status()
                     .map_err(|e| format!("running the pre-build of {p}: {e}"))?
@@ -3951,6 +3955,9 @@ restored from the kernel store or left by an earlier phase A",
                 }
             }
             if prc == 0 {
+                if let Some(ps) = pkgstore.as_mut() {
+                    pkgstore_file(c, ps, &release, &stage, &marker);
+                }
                 let left = crate::bootstrap::retire(&stage, &mut |l| c.say(l))?;
                 if !left.is_empty() {
                     return Err(format!(
@@ -4023,6 +4030,9 @@ restored from the kernel store or left by an earlier phase A",
 
         if let Some(iso) = find_iso(&stage, &common_stage, &marker) {
             c.say(&format!("  built ISO: {}", iso.display()));
+            if let Some(ps) = pkgstore.as_mut() {
+                pkgstore_file(c, ps, &release, &stage, &marker);
+            }
             // The Azure variant: the installed system's console is the
             // target's serial port (azure.rs), set on the composed media.
             let azure = c.spec.injections.iter().find_map(|i| match i {
@@ -4053,6 +4063,239 @@ restored from the kernel store or left by an earlier phase A",
         prev_progress = progress;
     }
     Err("exhausted all 10 attempts without producing an ISO".into())
+}
+
+// ---------------------------------------------------------------------------
+// the package store (see pkgstore.rs)
+// ---------------------------------------------------------------------------
+
+/// What one build keeps for the package store between its makes.
+struct PkgStore {
+    session: crate::pkgstore::Session,
+    ctx: crate::pkgstore::KeyCtx,
+    store: PathBuf,
+    remote: Option<crate::pkgstore::Remote>,
+    repo_url: String,
+    snapshot_url: String,
+    filed: std::collections::BTreeSet<String>,
+}
+
+fn json_file(p: &Path) -> serde_json::Value {
+    fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
+}
+
+/// The package builder's own code, as it reaches a package build: every file
+/// of support/package-builder (no byte-code caches, no tests), the files it
+/// copies into each sandbox, and the toolchain lists.
+fn builder_code_hash(common: &Path, params: &serde_json::Value) -> Option<String> {
+    let pb = common.join("support/package-builder");
+    let mut files: Vec<PathBuf> = crate::build::find_files_rec(&pb, "", "")
+        .into_iter()
+        .filter(|f| {
+            let r = f.strip_prefix(&pb).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+            !r.contains("__pycache__") && !r.ends_with(".pyc") && !r.starts_with("tests/")
+        })
+        .collect();
+    if let Some(m) = params["copy-to-sandbox"].as_object() {
+        files.extend(m.values().filter_map(|v| v["src"].as_str()).map(|s| common.join(s)));
+    }
+    files.push(common.join("common/data/builder-pkg-preq.json"));
+    files.sort();
+    let mut acc = String::new();
+    for f in &files {
+        let rel = f.strip_prefix(common).ok()?.to_string_lossy().into_owned();
+        acc.push_str(&format!("{rel}\t{}\n", sha256::file(f).ok()?));
+    }
+    Some(sha256::bytes(acc.as_bytes()))
+}
+
+/// Set up the package store for this build, or say why it is not used.
+fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
+    if c.dry {
+        return None;
+    }
+    if !crate::pkgstore::enabled_env() {
+        c.say("  package store: off (SHARUKHAN_PKG_STORE)");
+        return None;
+    }
+    if !matches!(crate::builder::mode(), Ok(crate::builder::Mode::Container)) {
+        c.say("  package store: not used - the builder is the host, which has no image digest to key builds on");
+        return None;
+    }
+    let mut lines = Vec::new();
+    let image = crate::builder::ensure(&mut |l| lines.push(l.to_string())).ok();
+    for l in lines {
+        c.say(&l);
+    }
+    let id = image.and_then(|t| {
+        Command::new("docker").args(["image", "inspect", "--format", "{{.Id}}", &t]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    });
+    let Some(builder_image) = id.filter(|i| i.starts_with("sha256:")) else {
+        c.say("  package store: not used - the builder image's digest cannot be read");
+        return None;
+    };
+    let common = c.spec.tree(Tree::Common);
+    let rel_cfg = json_file(&release.join("build-config.json"));
+    let com_cfg = json_file(&common.join("build-config.json"));
+    let rp = &rel_cfg["photon-build-param"];
+    let cp = &com_cfg["photon-build-param"];
+    // what reaches a package build; the ISO composer, the target and the
+    // thread count do not
+    let mut params = cp.clone();
+    if let Some(m) = params.as_object_mut() {
+        for k in ["poi-image", "target", "threads", "loglevel"] {
+            m.remove(k);
+        }
+    }
+    let mut rparams = rp.clone();
+    if let Some(m) = rparams.as_object_mut() {
+        m.remove("photon-subrelease");
+    }
+    let Some(builder_code) = builder_code_hash(&common, cp) else {
+        c.say("  package store: not used - the package builder's code cannot be read");
+        return None;
+    };
+    let head = |d: &Path| run(d, "git", &["rev-parse", "--short", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_else(|_| "-".into());
+    let (bn, cbn) = (head(release), head(&common));
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let mut build_options = std::collections::BTreeMap::new();
+    if let Some(f) = cp["pkg-build-options"].as_str() {
+        if let Some(m) = json_file(&common.join("common/data").join(f)).as_object() {
+            for (k, v) in m {
+                build_options.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+    let arch = std::env::consts::ARCH.to_string();
+    let release_version = s(&rp["photon-release-version"]);
+    let sub = s(&rp["photon-subrelease"]);
+    let url = |u: &str| u.replace("$releasever", &release_version).replace("$basearch", &arch).replace("SUBRELEASE", &sub);
+    let ctx = crate::pkgstore::KeyCtx {
+        arch: arch.clone(),
+        dist: s(&rp["photon-dist-tag"]),
+        release_version: release_version.clone(),
+        with_check: "0".into(),
+        variant: [("photon_subrelease", sub.clone()), ("photon_build_number", bn.clone()), ("phvcs", format!("{bn};{cbn}"))]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        build_options,
+        build_params: sha256::bytes(format!("{params}\n{rparams}").as_bytes()),
+        builder_code,
+        builder_image,
+        root_label: c.spec.base_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.spec.base_dir.display().to_string()),
+        run_label: std::env::var("SHARUKHAN_JOB").unwrap_or_else(|_| "-".into()),
+    };
+    let store = crate::pkgstore::store_root(&crate::config::Config::load().work, &c.spec.release);
+    Some(PkgStore {
+        session: Default::default(),
+        ctx,
+        store,
+        remote: None,
+        repo_url: url(cp["package-repo-url"].as_str().unwrap_or("")),
+        snapshot_url: url(cp["package-repo-snapshot-file-url"].as_str().unwrap_or("")),
+        filed: Default::default(),
+    })
+}
+
+/// Never shared: every spec that builds a kernel package or the canister.
+fn pkgstore_excluded(c: &Ctx, plan: &[crate::pkgstore::SpecPlan]) -> std::collections::BTreeMap<String, String> {
+    let fams = slot_families(c);
+    plan.iter()
+        .filter(|p| p.rpms.iter().any(|(n, _)| fams.contains(n) || crate::canister::is_canister_family(n)))
+        .map(|p| (p.spec.clone(), "it builds a kernel or the canister, which the kernel store and the kernel slot keep apart".to_string()))
+        .collect()
+}
+
+/// The package builder's plan for `names`, and the toolchain every sandbox installs.
+fn pkgstore_plan(c: &mut Ctx, release: &Path, stage: &Path, names: &[String], expand: bool) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<String>)> {
+    let common = c.spec.tree(Tree::Common);
+    let inputs = crate::specdata::Inputs::from_trees(&common, release.join("build-config.json"));
+    match crate::specdata::build_plan(&inputs, &release.join("SPECS"), &stage.join("RPMS"), names, expand, &stage.join("sharukhan-pkg-plan")) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            c.say(&format!("  package store: the package builder's plan cannot be read ({e}); not used for this make"));
+            None
+        }
+    }
+}
+
+fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::SpecPlan]) -> crate::pkgstore::Remote {
+    let needs = plan.iter().any(|p| p.unbuilt && (p.strict || p.extra || p.sans || p.stage != crate::pkgstore::Stage::Packages));
+    if !needs {
+        return crate::pkgstore::Remote::none();
+    }
+    if ps.remote.is_none() {
+        c.say(&format!("  package store: reading the published repository {} and the snapshot {}", ps.repo_url, ps.snapshot_url));
+        let r = crate::pkgstore::fetch_remote(&ps.store.join(".remote"), &ps.repo_url, &ps.snapshot_url);
+        if let Err(e) = &r.packages {
+            c.say(&format!("  package store: the published repository cannot be identified ({e}): packages that install from it are not shared"));
+        }
+        ps.remote = Some(r);
+    }
+    ps.remote.clone().unwrap_or_else(crate::pkgstore::Remote::none)
+}
+
+/// Before a pre-build `make <targets>`: reuse what the store holds for the
+/// specs that make would build.
+fn pkgstore_lookup(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, targets: &[String]) {
+    let Some((mut plan, tc)) = pkgstore_plan(c, release, stage, targets, true) else { return };
+    if !plan.iter().any(|p| p.unbuilt) {
+        return;
+    }
+    let excluded = pkgstore_excluded(c, &plan);
+    let remote = pkgstore_remote(c, ps, &plan);
+    let env = crate::pkgstore::Env { store: &ps.store, stage, ctx: &ps.ctx, tc: &tc, remote: &remote, excluded: &excluded };
+    let mut lines = Vec::new();
+    let reused = crate::pkgstore::lookup_all(&mut ps.session, &env, &mut plan, &mut |l| lines.push(l.to_string()));
+    for l in lines {
+        c.say(&l);
+    }
+    ps.filed.extend(reused);
+}
+
+/// After a successful make: file every package it built since `marker`, in
+/// the order they were finished (a dependency before its dependents).
+fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, marker: &Path) {
+    let Ok(since) = fs::metadata(marker).and_then(|m| m.modified()) else { return };
+    let mut first: std::collections::BTreeMap<String, std::time::SystemTime> = Default::default();
+    for f in crate::build::find_files_rec(&stage.join("RPMS"), "", ".rpm") {
+        let Some(t) = fs::metadata(&f).and_then(|m| m.modified()).ok().filter(|t| *t > since) else { continue };
+        let Ok(h) = crate::rpmhdr::read(&f) else { continue };
+        let Some(spec) = h.sourcerpm.as_deref().and_then(|s| s.strip_suffix(".src.rpm")).and_then(|s| parse_rpm_name(&format!("{s}.x.rpm"))).map(|(n, _, _)| n) else { continue };
+        if ps.filed.contains(&spec) {
+            continue;
+        }
+        let e = first.entry(spec).or_insert(t);
+        if t < *e {
+            *e = t;
+        }
+    }
+    if first.is_empty() {
+        return;
+    }
+    let mut names: Vec<(std::time::SystemTime, String)> = first.into_iter().map(|(n, t)| (t, n)).collect();
+    names.sort();
+    let names: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
+    let Some((plan, tc)) = pkgstore_plan(c, release, stage, &names, false) else { return };
+    // describe lists each spec's versions; keep the built ones, in that order
+    let mut ordered = Vec::new();
+    for n in &names {
+        ordered.extend(plan.iter().filter(|p| &p.spec == n && !p.unbuilt).cloned());
+    }
+    let excluded = pkgstore_excluded(c, &ordered);
+    let mut all = ordered.clone();
+    for p in &mut all {
+        p.unbuilt = true; // for the remote decision: how it was built
+    }
+    let remote = pkgstore_remote(c, ps, &all);
+    let env = crate::pkgstore::Env { store: &ps.store, stage, ctx: &ps.ctx, tc: &tc, remote: &remote, excluded: &excluded };
+    let mut lines = Vec::new();
+    crate::pkgstore::file_built(&mut ps.session, &env, &ordered, since, &mut |l| lines.push(l.to_string()));
+    for l in lines {
+        c.say(&l);
+    }
+    ps.filed.extend(names);
 }
 
 /// `--packages`: one make per package, in the order given, each judged by a

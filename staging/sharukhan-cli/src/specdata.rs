@@ -161,6 +161,166 @@ for spec, ver in sorted(reported):
 print("DEPS-OK %d" % len(seen))
 "#;
 
+/// The package store's plan driver: what the package builder builds for a
+/// `make` of the given targets, read with its own code. `expand` takes the
+/// targets' build closure as PackageManager does (PackageBuildDataGenerator
+/// over every version of every spec of each target), with the toolchain specs
+/// the toolchain steps build first; `describe` only the named specs. Per spec:
+/// the version, whether it is built, its builder stage, whether it installs
+/// from published repositories (versioned BuildRequires, ExtraBuildRequires,
+/// ExtraBuildRequiresSansSnapshot), its BuildRequires names and the binary
+/// packages the builder looks for.
+const PLAN_DRIVER: &str = r#"
+import json, os, sys
+pb, common_specs, release_specs, cfg, logdir, rpmdir, preq, mode, names_file = sys.argv[1:10]
+sys.path.insert(0, pb)
+from constants import constants
+c = json.load(open(cfg))
+p = c["photon-build-param"]
+constants.addSpecPath(common_specs)
+constants.addSpecPath(release_specs)
+os.makedirs(logdir, exist_ok=True)
+constants.setLogPath(logdir)
+constants.setLogLevel("error")
+constants.setDist(p["photon-dist-tag"])
+constants.setReleaseVersion(p["photon-release-version"])
+constants.setSubreleaseVersion(p["photon-subrelease"])
+constants.setPhotonBranch(c["photon-branch"])
+constants.setRpmPath(rpmdir)
+if hasattr(constants, "setPkgPreqPath"):
+    if not preq:
+        sys.exit("ERROR: the common tree has no common/data/builder-pkg-preq.json, which its package builder requires")
+    constants.setPkgPreqPath(preq)
+elif preq:
+    constants.setReleasePkgPreqPath(preq)
+constants.initialize()
+from SpecData import SPECS
+from StringUtils import StringUtils
+d = SPECS.getData()
+names = [l.strip() for l in open(names_file) if l.strip()]
+core = set(constants.listCoreToolChainPackages)
+tcs = set(constants.listToolChainPackages)
+for n in constants.listToolChainRPMsToInstall:
+    print("TC " + ("coreutils-selinux" if n == "coreutils" else n))
+def built(spec, ver):
+    for r in d.getRPMPackages(spec, ver):
+        a = d.getBuildArch(r, ver)
+        if not os.path.isfile(os.path.join(rpmdir, a, f"{r}-{ver}.{a}.rpm")):
+            return False
+    return True
+def nv(pkgs):
+    out = []
+    for pkg in pkgs:
+        for base in d.getSpecNames(pkg):
+            for v in d.getVersions(base):
+                if f"{base}-{v}" not in out:
+                    out.append(f"{base}-{v}")
+    return out
+order = []
+if mode == "expand":
+    from PackageBuildDataGenerator import PackageBuildDataGenerator
+    # the toolchain steps first: each builds what of its list is not built
+    for lst in (constants.listCoreToolChainPackages, constants.listToolChainPackages):
+        for x in nv([n for n in lst if d.isRPMPackage(n)]):
+            s, v = StringUtils.splitPackageNameAndVersion(x)
+            if not built(s, v) and x not in order:
+                order.append(x)
+    _, _, srt = PackageBuildDataGenerator(logPath=logdir).getPackageBuildData(nv(names))
+    for x in srt:
+        if x not in order:
+            order.append(x)
+else:
+    order = nv(names)
+for x in order:
+    s, v = StringUtils.splitPackageNameAndVersion(x)
+    stage = "core" if s in core else ("toolchain" if s in tcs else "packages")
+    strict = 1 if d.getStrictBRsForPkg(s, v) else 0
+    extra = 1 if d.getExtraBuildRequiresForPackage(s, v) else 0
+    sans = 1 if d.getExtraBuildRequiresSansSnapshotForPackage(s, v) else 0
+    print(f"PLAN {s} {v} {0 if built(s, v) else 1} {stage} {strict} {extra} {sans} {d.getSpecFile(s, v)}")
+    for b in d._getSpecObjField(s, v, field=lambda o: o.buildRequires):
+        print(f"BR {s} {v} {b.package}")
+    for r in d.getRPMPackages(s, v):
+        print(f"RPM {s} {v} {r} {d.getBuildArch(r, v)}")
+print("PLAN-OK %d" % len(order))
+"#;
+
+/// Parse the plan driver's output: the specs in build order, and the
+/// toolchain every sandbox installs.
+pub fn parse_plan(stdout: &str) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<String>)> {
+    stdout.lines().find(|l| l.starts_with("PLAN-OK "))?;
+    let mut plans: Vec<crate::pkgstore::SpecPlan> = Vec::new();
+    let mut tc = Vec::new();
+    for l in stdout.lines() {
+        let f: Vec<&str> = l.split(' ').collect();
+        match f.first().copied() {
+            Some("TC") if f.len() == 2 => tc.push(f[1].to_string()),
+            Some("PLAN") if f.len() >= 9 => plans.push(crate::pkgstore::SpecPlan {
+                spec: f[1].into(),
+                version: f[2].into(),
+                unbuilt: f[3] == "1",
+                stage: crate::pkgstore::Stage::parse(f[4]),
+                strict: f[5] == "1",
+                extra: f[6] == "1",
+                sans: f[7] == "1",
+                dir: Path::new(&f[8..].join(" ")).parent()?.to_path_buf(),
+                brs: Vec::new(),
+                rpms: Vec::new(),
+            }),
+            Some(t @ ("BR" | "RPM")) if f.len() >= 4 => {
+                let p = plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
+                if t == "BR" {
+                    p.brs.push(f[3].to_string());
+                } else {
+                    p.rpms.push((f[3].to_string(), f.get(4).copied().unwrap_or("x86_64").to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((plans, tc))
+}
+
+/// Run the plan driver (see PLAN_DRIVER) over the release tree and stage.
+pub fn build_plan(
+    inputs: &Inputs,
+    release_specs: &Path,
+    rpm_dir: &Path,
+    names: &[String],
+    expand: bool,
+    log_dir: &Path,
+) -> Result<(Vec<crate::pkgstore::SpecPlan>, Vec<String>), String> {
+    if let Some(m) = inputs.missing() {
+        return Err(format!("cannot run the package builder's spec parser: {m}"));
+    }
+    std::fs::create_dir_all(log_dir).map_err(|e| format!("{}: {e}", log_dir.display()))?;
+    let names_file = log_dir.join("plan-names.txt");
+    let text: String = names.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(&names_file, text).map_err(|e| format!("{}: {e}", names_file.display()))?;
+    let args: Vec<OsString> = vec![
+        "-c".into(),
+        PLAN_DRIVER.into(),
+        inputs.package_builder.clone().into(),
+        inputs.common_specs.clone().into(),
+        release_specs.into(),
+        inputs.build_config.clone().into(),
+        log_dir.into(),
+        rpm_dir.into(),
+        preq_arg(inputs, release_specs),
+        (if expand { "expand" } else { "describe" }).into(),
+        names_file.into(),
+    ];
+    let out = crate::builder::python_command_with(&inputs.package_builder, &args, &[log_dir.to_path_buf()], &mut |l| eprintln!("{l}"))?
+        .output()
+        .map_err(|e| format!("running python3: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match (out.status.success(), parse_plan(&stdout)) {
+        (true, Some(p)) => Ok(p),
+        _ => Err(builder_error(&stdout, &stderr)),
+    }
+}
+
 /// A spec an already-built package needs at runtime whose RPMs are missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unbuilt {

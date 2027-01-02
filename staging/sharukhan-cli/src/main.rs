@@ -12,6 +12,8 @@ mod branchguard;
 mod build;
 mod tslog;
 mod reuse;
+mod rpmhdr;
+mod pkgstore;
 mod safepath;
 mod sdver;
 mod specswitch;
