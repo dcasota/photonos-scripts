@@ -54,7 +54,10 @@
 //! make, a freshly built package is filed under the key computed from the
 //! stage as its sandbox saw it: its own outputs left out, and refused when any
 //! member entered the stage after the package builder started it (its
-//! `stage/LOGS/<spec>-<version>` directory's birth time). Lookups repeat in
+//! `stage/LOGS/<spec>-<version>` directory's birth time). A member's arrival
+//! is its mtime or birth time (rpmbuild writes into the stage's RPMS, which
+//! the sandbox bind-mounts) or, for a placed RPM, the ledger's placement
+//! time; never its ctime, which a link or unlink elsewhere moves. Lookups repeat in
 //! rounds, so a reused toolchain package makes its dependents ready.
 //!
 //! **Consistency within a root.** A reused package is the stored RPMs,
@@ -511,6 +514,10 @@ pub struct Closure {
     pub names: BTreeSet<String>,
     /// requirements nothing in the pool provides
     pub unresolved: BTreeSet<String>,
+    /// every requirement name the closure asked for
+    pub requirements: BTreeSet<String>,
+    /// every name a member provides (its own name included)
+    pub provided: BTreeSet<String>,
 }
 
 /// Everything installable from `seeds` over `pool`: see the module doc.
@@ -539,6 +546,10 @@ pub fn closure_skipping(pool: &Pool, seeds: &[String], skip: Option<&str>) -> Cl
         out.members.push(i);
         let h = &pool.cands[i].hdr;
         out.names.insert(h.name.clone());
+        out.provided.insert(h.name.clone());
+        for pr in &h.provides {
+            out.provided.extend(requirement_names(pr));
+        }
         for r in h.requires.iter().chain(&h.recommends) {
             reqs.extend(requirement_names(r));
         }
@@ -561,6 +572,7 @@ pub fn closure_skipping(pool: &Pool, seeds: &[String], skip: Option<&str>) -> Cl
         } else if let Some(n) = r.strip_prefix('\u{2}') {
             pool.supplementers.get(n).cloned().unwrap_or_default()
         } else {
+            out.requirements.insert(r.clone());
             let v = pool.providers(&r);
             if v.is_empty() {
                 out.unresolved.insert(r.clone());
@@ -621,6 +633,21 @@ pub struct SpecPlan {
     /// (rpm name, arch) of every binary package the builder checks
     pub rpms: Vec<(String, String)>,
     pub unbuilt: bool,
+    /// what its build will put into the stage besides its binary names
+    pub outs: Outputs,
+}
+
+/// A spec's outputs as its spec file declares them, before it is built:
+/// explicit Provides (the package builder's providedBy), and the Obsoletes
+/// and Supplements lines. What rpmbuild generates (sonames, file and
+/// pkgconfig provides) is not known until it is built.
+#[derive(Debug, Clone, Default)]
+pub struct Outputs {
+    pub provides: Vec<String>,
+    pub obsoletes: Vec<String>,
+    pub supplements: Vec<String>,
+    /// a declaration whose name is a macro: it may name anything
+    pub unknown: bool,
 }
 
 impl SpecPlan {
@@ -696,6 +723,8 @@ pub struct KeyCtx {
 pub struct Remote {
     pub snapshot: Result<Vec<Cand>, String>,
     pub packages: Result<Vec<Cand>, String>,
+    /// what was read: see [`remote_stamp`]
+    pub stamp: Option<String>,
 }
 
 impl Remote {
@@ -703,6 +732,7 @@ impl Remote {
         Remote {
             snapshot: Err("not read".into()),
             packages: Err("not read".into()),
+            stamp: None,
         }
     }
 }
@@ -752,7 +782,16 @@ pub struct View<'a> {
     pub ctx: &'a KeyCtx,
 }
 
-type Prov = BTreeMap<String, (String, String, String)>;
+/// The provenance ledger: stage RPM (rel under RPMS) -> its sha256, its
+/// input key, where it was built, and when a restore placed it (None for a
+/// file this stage built and filed).
+pub type Prov = BTreeMap<String, (String, String, String, Option<SystemTime>)>;
+
+fn nanos(t: SystemTime) -> u128 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
 
 pub fn read_provenance(stage: &Path) -> Prov {
     fs::read_to_string(stage.join(PROVENANCE))
@@ -762,10 +801,14 @@ pub fn read_provenance(stage: &Path) -> Prov {
             let mut f = l.split('\t');
             let (rel, sha, key) = (f.next()?, f.next()?, f.next()?);
             let origin = f.next().unwrap_or("-");
+            let placed = f
+                .next()
+                .and_then(|t| t.parse::<u64>().ok())
+                .map(|n| SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(n));
             (sha.len() == 64 && key.len() == 64).then(|| {
                 (
                     rel.to_string(),
-                    (sha.to_string(), key.to_string(), origin.to_string()),
+                    (sha.to_string(), key.to_string(), origin.to_string(), placed),
                 )
             })
         })
@@ -775,7 +818,12 @@ pub fn read_provenance(stage: &Path) -> Prov {
 fn write_provenance(stage: &Path, p: &Prov) -> Result<(), String> {
     let text: String = p
         .iter()
-        .map(|(r, (s, k, o))| format!("{r}\t{s}\t{k}\t{o}\n"))
+        .map(|(r, (s, k, o, t))| {
+            let t = t
+                .map(|t| nanos(t).to_string())
+                .unwrap_or_else(|| "-".into());
+            format!("{r}\t{s}\t{k}\t{o}\t{t}\n")
+        })
         .collect();
     let path = stage.join(PROVENANCE);
     let tmp = stage.join(format!("{PROVENANCE}.tmp"));
@@ -784,11 +832,38 @@ fn write_provenance(stage: &Path, p: &Prov) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The stage RPMs (rel under RPMS) a restore placed: not build output.
+pub fn placed_rels(stage: &Path) -> BTreeSet<String> {
+    read_provenance(stage)
+        .into_iter()
+        .filter(|(_, v)| v.3.is_some())
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// When a stage RPM arrived, as far as anything can tell: the latest of its
+/// mtime, its birth time (where the filesystem keeps one) and the time a
+/// restore placed it. Never its ctime, which any link or unlink of the
+/// inode moves.
+fn arrival(path: &Path, placed: Option<SystemTime>) -> Option<SystemTime> {
+    let md = fs::metadata(path).ok()?;
+    let mut t = md.modified().ok()?;
+    if let Ok(b) = md.created() {
+        t = t.max(b);
+    }
+    if let Some(p) = placed {
+        t = t.max(p);
+    }
+    Some(t)
+}
+
 /// The result of the closure for one spec: its members and what it needs.
 pub struct Computed {
     pub inputs: Inputs,
     pub closure_names: BTreeSet<String>,
     pub unresolved: BTreeSet<String>,
+    pub requirements: BTreeSet<String>,
+    pub provided: BTreeSet<String>,
     /// local members, for the after-the-build check
     pub local_members: Vec<PathBuf>,
 }
@@ -892,7 +967,7 @@ pub fn compute_in(
                     reads.extend(s.macros_read_by(p, &h));
                 }
                 match prov.get(&c.rel) {
-                    Some((sh, k, _)) if *sh == h => format!("key:{k}"),
+                    Some((sh, k, _, _)) if *sh == h => format!("key:{k}"),
                     _ => format!("sha:{h}"),
                 }
             }
@@ -959,6 +1034,8 @@ pub fn compute_in(
         },
         closure_names: cl.names,
         unresolved: cl.unresolved,
+        requirements: cl.requirements,
+        provided: cl.provided,
         local_members,
     })
 }
@@ -1058,6 +1135,15 @@ fn copy_verified(src: &Path, dst: &Path) -> Result<String, String> {
     let r = (|| {
         fs::copy(src, &tmp)
             .map_err(|e| format!("copying {} to {}: {e}", src.display(), tmp.display()))?;
+        // the stored file's mtime: a placed RPM is not new build output
+        let mtime = fs::metadata(src)
+            .and_then(|m| m.modified())
+            .map_err(|e| e.to_string())?;
+        fs::File::options()
+            .append(true)
+            .open(&tmp)
+            .and_then(|f| f.set_modified(mtime))
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
         let h = sha256::file(&tmp)?;
         fs::rename(&tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         Ok(h)
@@ -1210,8 +1296,12 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
         return Lookup::Blocked(format!("placing it failed ({why})"));
     }
     let mut prov = read_provenance(stage);
+    let at = SystemTime::now();
     for (r, h) in &placed {
-        prov.insert(r.clone(), (h.clone(), inp.key.clone(), origin.clone()));
+        prov.insert(
+            r.clone(),
+            (h.clone(), inp.key.clone(), origin.clone(), Some(at)),
+        );
     }
     if let Err(e) = write_provenance(stage, &prov) {
         // unrecorded files would count by their bytes, not the key: take out
@@ -1307,7 +1397,7 @@ pub fn store(
         if let (Ok(rel), Ok(h)) = (f.strip_prefix(&rpms), sha256::file(f)) {
             prov.insert(
                 rel.to_string_lossy().into_owned(),
-                (h, inp.key.clone(), origin.to_string()),
+                (h, inp.key.clone(), origin.to_string(), None),
             );
         }
     }
@@ -1365,6 +1455,10 @@ pub fn prune_at_open(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
         Ok(_l) => prune(root, None, cap, say),
         Err(e) => say(&format!("  package store: not pruned ({e})")),
     }
+    let cache = root.join(".remote");
+    if cache.is_dir() {
+        prune_remote(&cache);
+    }
 }
 
 /// Keep the newest [`KEEP_PER_SPEC`] entries of `spec` (of every spec with
@@ -1400,9 +1494,44 @@ fn prune_spec(root: &Path, spec: &str, say: &mut dyn FnMut(&str)) {
     }
 }
 
-/// The published metadata cache: the primary file the current repomd names
-/// stays, and at most [`KEEP_REMOTE`] of the newest others.
-pub fn prune_remote(cache: &Path, current: &Path) {
+/// The published metadata cache: every repository URL's current primary
+/// (`current.tsv`) stays, and at most [`KEEP_REMOTE`] of the newest others.
+pub fn prune_remote(cache: &Path) {
+    if let Ok(_l) = lock(cache, false) {
+        prune_remote_locked(cache);
+    }
+}
+
+/// [`file_built`] only when the published side read the same when the
+/// attempt's makes began (`at_start`), now, and in the candidates `env`
+/// holds: a package built against other candidates would be filed under a
+/// key it was not built with.
+#[allow(clippy::too_many_arguments)]
+pub fn file_checked(
+    s: &mut Session,
+    env: &Env,
+    plan: &[SpecPlan],
+    since: SystemTime,
+    at_start: Option<&Result<String, String>>,
+    now: &Result<String, String>,
+    say: &mut dyn FnMut(&str),
+) {
+    let why = filing_allowed(at_start, now).err().or_else(|| {
+        (env.remote.stamp.is_some() && env.remote.stamp.as_ref() != now.as_ref().ok())
+            .then(|| "the published repository changed while it was read".to_string())
+    });
+    if let Some(why) = why {
+        say(&format!(
+            "  package store: not filing this attempt's packages: {why}"
+        ));
+        return;
+    }
+    file_built(s, env, plan, since, say);
+}
+
+/// [`prune_remote`] for a caller that holds the cache's lock.
+fn prune_remote_locked(cache: &Path) {
+    let keep: BTreeSet<String> = current_primaries(cache).into_values().collect();
     let mut old: Vec<(SystemTime, PathBuf)> = fs::read_dir(cache)
         .into_iter()
         .flatten()
@@ -1411,9 +1540,8 @@ pub fn prune_remote(cache: &Path, current: &Path) {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("primary-"))
+                .is_some_and(|n| n.starts_with("primary-") && !keep.contains(n))
         })
-        .filter(|p| p != current)
         .map(|p| {
             (
                 p.metadata()
@@ -1521,29 +1649,95 @@ pub fn repomd_primary(repomd: &str) -> Option<(String, String)> {
 /// The published repository `base` (a baseurl) and the snapshot list
 /// `snapshot_url` as candidates. The primary metadata is cached under
 /// `cache` by its sha256 and verified against repomd.xml.
+/// A cache file's temp name, unique to this process and thread.
+fn tmp_name(cache: &Path, what: &str) -> PathBuf {
+    cache.join(
+        format!(
+            ".{what}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(['(', ')'], ""),
+    )
+}
+
+fn fetch_text(cache: &Path, url: &str, what: &str) -> Result<String, String> {
+    let f = tmp_name(cache, what);
+    let r = curl(url, &f)
+        .and_then(|_| fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display())));
+    let _ = fs::remove_file(&f);
+    r
+}
+
+/// What the published side says now, in one line: the primary metadata's
+/// sha256 as repomd.xml names it, and the snapshot list's sha256. Cheap (two
+/// small files); a change means the candidates changed.
+pub fn remote_stamp(cache: &Path, base: &str, snapshot_url: &str) -> Result<String, String> {
+    fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    let repomd = fetch_text(
+        cache,
+        &format!("{}/repodata/repomd.xml", base.trim_end_matches('/')),
+        "repomd",
+    )?;
+    let (_, sha) =
+        repomd_primary(&repomd).ok_or("repomd.xml names no primary metadata with a sha256")?;
+    let list = fetch_text(cache, snapshot_url, "snapshot")?;
+    Ok(format!("{sha}:{}", sha256::bytes(list.as_bytes())))
+}
+
+/// Whether a make's packages may be filed: the published side must read as
+/// it did when the make began. Unknown either way is a no.
+pub fn filing_allowed(
+    at_start: Option<&Result<String, String>>,
+    now: &Result<String, String>,
+) -> Result<(), String> {
+    match (at_start, now) {
+        (Some(Ok(a)), Ok(b)) if a == b => Ok(()),
+        (Some(Ok(_)), Ok(_)) => {
+            Err("the published repository or its snapshot changed during the make".into())
+        }
+        (_, Err(e)) => Err(format!("the published repository cannot be read now ({e})")),
+        (Some(Err(e)), _) => Err(format!(
+            "the published repository could not be read when the make began ({e})"
+        )),
+        (None, _) => Err("the published repository was not read when the make began".into()),
+    }
+}
+
+/// `.remote/current.tsv`: the primary file each repository URL named last.
+fn current_primaries(cache: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(cache.join("current.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(u, f)| (u.to_string(), f.to_string()))
+        .collect()
+}
+
+/// Read the published repository and its snapshot list. The whole fetch,
+/// verify and read holds the cache's exclusive lock, so a concurrent fetch
+/// or prune never removes or half-writes a file another process reads.
 pub fn fetch_remote(cache: &Path, base: &str, snapshot_url: &str) -> Remote {
-    let r = (|| -> Result<(String, String), String> {
-        fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-        let md = cache.join(format!(".repomd-{}.xml", std::process::id()));
-        curl(
+    let r = (|| -> Result<(String, String, String), String> {
+        let _l = lock(cache, false)?;
+        let repomd = fetch_text(
+            cache,
             &format!("{}/repodata/repomd.xml", base.trim_end_matches('/')),
-            &md,
+            "repomd",
         )?;
-        let repomd = fs::read_to_string(&md).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&md);
         let (loc, sha) =
             repomd_primary(&repomd).ok_or("repomd.xml names no primary metadata with a sha256")?;
-        let gz = cache.join(format!(
+        let name = format!(
             "primary-{sha}{}",
             if loc.ends_with(".zst") {
                 ".xml.zst"
             } else {
                 ".xml.gz"
             }
-        ));
-        prune_remote(cache, &gz);
+        );
+        let gz = cache.join(&name);
         if sha256::file(&gz).ok().as_deref() != Some(sha.as_str()) {
-            let part = cache.join(format!(".part-{}", std::process::id()));
+            let part = tmp_name(cache, "part");
             curl(&format!("{}/{loc}", base.trim_end_matches('/')), &part)?;
             let got = sha256::file(&part)?;
             if got != sha {
@@ -1556,6 +1750,15 @@ pub fn fetch_remote(cache: &Path, base: &str, snapshot_url: &str) -> Remote {
             }
             fs::rename(&part, &gz).map_err(|e| e.to_string())?;
         }
+        // this URL's current primary, then the retention over every URL's
+        let mut cur = current_primaries(cache);
+        cur.insert(base.trim_end_matches('/').to_string(), name.clone());
+        let text: String = cur.iter().map(|(u, f)| format!("{u}\t{f}\n")).collect();
+        let tmp = tmp_name(cache, "current");
+        fs::write(&tmp, text)
+            .and_then(|_| fs::rename(&tmp, cache.join("current.tsv")))
+            .map_err(|e| e.to_string())?;
+        prune_remote_locked(cache);
         let tool = if loc.ends_with(".zst") {
             "zstd"
         } else {
@@ -1570,23 +1773,23 @@ pub fn fetch_remote(cache: &Path, base: &str, snapshot_url: &str) -> Remote {
             return Err(format!("{tool} -dc {} failed", gz.display()));
         }
         let xml = String::from_utf8_lossy(&out.stdout).into_owned();
-        let sl = cache.join(format!(".snapshot-{}.list", std::process::id()));
-        curl(snapshot_url, &sl)?;
-        let list = fs::read_to_string(&sl).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&sl);
-        Ok((xml, list))
+        let list = fetch_text(cache, snapshot_url, "snapshot")?;
+        let stamp = format!("{sha}:{}", sha256::bytes(list.as_bytes()));
+        Ok((xml, list, stamp))
     })();
     match r {
-        Ok((xml, list)) => {
+        Ok((xml, list, stamp)) => {
             let snap = parse_snapshot(&list);
             Remote {
                 snapshot: parse_primary(&xml, Repo::Snapshot, Some(&snap)),
                 packages: parse_primary(&xml, Repo::Packages, None),
+                stamp: Some(stamp),
             }
         }
         Err(e) => Remote {
             snapshot: Err(e.clone()),
             packages: Err(e),
+            stamp: None,
         },
     }
 }
@@ -1612,6 +1815,29 @@ pub struct Env<'a> {
 
 fn origin(ctx: &KeyCtx) -> String {
     format!("{} run {}", ctx.root_label, ctx.run_label)
+}
+
+/// Whether what the unbuilt spec `o` will build may enter the sandbox of
+/// `p`, whose closure is `c`: one of its binary names is a member, a
+/// requirement, a BuildRequires or a toolchain name; one of its declared
+/// Provides is a requirement; it obsoletes or supplements a member; or it
+/// declares an output by macro. Outputs rpmbuild generates are not known
+/// before the build; the spec's current RPMs, whose names are checked,
+/// stand for them.
+fn may_enter(o: &SpecPlan, c: &Computed, p: &SpecPlan, tc: &[String]) -> bool {
+    o.outs.unknown
+        || o.rpms.iter().any(|(n, _)| {
+            c.closure_names.contains(n)
+                || c.requirements.contains(n)
+                || p.brs.contains(n)
+                || tc.contains(n)
+        })
+        || o.outs
+            .provides
+            .iter()
+            .any(|x| c.requirements.contains(x) || p.brs.contains(x) || tc.contains(x))
+        || o.outs.obsoletes.iter().any(|x| c.provided.contains(x))
+        || o.outs.supplements.iter().any(|x| c.provided.contains(x))
 }
 
 /// How long one make's lookups may take before the make builds the rest.
@@ -1753,11 +1979,7 @@ pub fn lookup_within(
             let feeds: Vec<&str> = plan
                 .iter()
                 .filter(|o| o.unbuilt && o.spec != p.spec)
-                .filter(|o| {
-                    o.rpms.iter().any(|(n, _)| {
-                        c.closure_names.contains(n) || p.brs.contains(n) || env.tc.contains(n)
-                    })
-                })
+                .filter(|o| may_enter(o, &c, p, env.tc))
                 .map(|o| o.spec.as_str())
                 .collect();
             if !feeds.is_empty() {
@@ -1890,7 +2112,8 @@ pub fn lookup_within(
 /// `plan` it built (every RPM it looks for newer than `since`), in plan order
 /// so a dependency's key is recorded before its dependents are keyed. A
 /// member that entered the stage after the spec's build began (the later of
-/// `since` and its LOGS directory's birth) makes its key unknowable.
+/// `since` and its LOGS directory's birth; see [`arrival`]) makes its key
+/// unknowable.
 pub fn file_built(
     s: &mut Session,
     env: &Env,
@@ -1898,7 +2121,6 @@ pub fn file_built(
     since: SystemTime,
     say: &mut dyn FnMut(&str),
 ) {
-    use std::os::unix::fs::MetadataExt;
     match env.free_gb {
         Some(g) if g >= MIN_FREE_GB => {}
         Some(g) => {
@@ -1925,14 +2147,14 @@ pub fn file_built(
         }
     };
     let mut pools = Pools::new(&local, env.remote);
-    // When each file entered the stage, read before anything is filed: the
-    // store's hard links change a file's ctime.
+    // When each stage RPM arrived (see arrival), read before anything is
+    // filed: the store's hard links must not move it.
+    let prov = read_provenance(env.stage);
     let entered: HashMap<PathBuf, SystemTime> = crate::build::find_files_rec(&rpms, "", ".rpm")
         .into_iter()
         .filter_map(|f| {
-            let md = fs::metadata(&f).ok()?;
-            let t = SystemTime::UNIX_EPOCH
-                + std::time::Duration::new(md.ctime().max(0) as u64, md.ctime_nsec().max(0) as u32);
+            let rel = f.strip_prefix(&rpms).ok()?.to_string_lossy().into_owned();
+            let t = arrival(&f, prov.get(&rel).and_then(|v| v.3))?;
             Some((f, t))
         })
         .collect();
@@ -2141,6 +2363,7 @@ mod tests {
                 (format!("{s}-devel"), "x86_64".into()),
             ],
             unbuilt: true,
+            outs: Default::default(),
         };
         vec![
             mk("lib", vec!["gcc", "mpfr"], Stage::CoreToolchain),
@@ -2185,6 +2408,7 @@ mod tests {
         Remote {
             snapshot: parse_primary(&xml, Repo::Snapshot, None),
             packages: Err("not needed".into()),
+            stamp: None,
         }
     }
 
@@ -2835,6 +3059,7 @@ mod tests {
         Remote {
             snapshot: parse_primary(&xml, Repo::Snapshot, None),
             packages: Ok(Vec::new()),
+            stamp: None,
         }
     }
 
@@ -3075,6 +3300,7 @@ mod tests {
                             (format!("{spec}-devel"), "x86_64".into()),
                         ],
                         unbuilt: true,
+                        outs: Default::default(),
                     });
                 }
             }
@@ -3436,7 +3662,12 @@ mod tests {
         let other = cache.join("keep-me.txt");
         fs::write(&other, "x").unwrap();
         // the current one is the oldest
-        prune_remote(&cache, &paths[0]);
+        let cur = format!(
+            "https://r.example/a\t{}\n",
+            paths[0].file_name().unwrap().to_str().unwrap()
+        );
+        fs::write(cache.join("current.tsv"), &cur).unwrap();
+        prune_remote(&cache);
         let left: Vec<bool> = paths.iter().map(|p| p.exists()).collect();
         assert_eq!(
             left,
@@ -3465,7 +3696,7 @@ mod tests {
             .map(|d| own_bytes(&d))
             .sum();
         assert!(own > 0);
-        let cache_bytes = 3 * 1000 + 1;
+        let cache_bytes = 3 * 1000 + 1 + cur.len() as u64;
         let mut log = Vec::new();
         prune_at_open(&store, own + cache_bytes, &mut |l| log.push(l.to_string()));
         assert_eq!(
@@ -3839,6 +4070,24 @@ mod tests {
             .unwrap();
             let (plan, mut tc) = (out.plans, out.tc);
             tc.extend(out.base.iter().cloned());
+            if let Ok(o) = std::env::var("SHARUKHAN_LIVE_OUTS") {
+                // these specs as if nothing were built: their declared outputs
+                let empty = t.0.join("empty-RPMS");
+                fs::create_dir_all(&empty).unwrap();
+                let targets: Vec<String> = o.split(',').map(String::from).collect();
+                let pl = crate::specdata::build_plan(
+                    &inputs,
+                    &r.join("5.0/SPECS"),
+                    &empty,
+                    &targets,
+                    false,
+                    &t.0.join("log-outs"),
+                )
+                .unwrap();
+                for p in pl.plans.iter().filter(|p| targets.contains(&p.spec)) {
+                    eprintln!("LIVE   outs {}-{}: {:?}", p.spec, p.version, p.outs);
+                }
+            }
             if std::env::var("SHARUKHAN_LIVE_IMAGE").is_ok() {
                 // the full ISO's image make, as the make loop plans it
                 let t1 = std::time::Instant::now();
@@ -3857,6 +4106,12 @@ mod tests {
                     img.plans.iter().filter(|p| p.unbuilt).count(),
                     t1.elapsed()
                 );
+                for p in img.plans.iter().filter(|p| p.unbuilt) {
+                    eprintln!(
+                        "LIVE   unbuilt {}-{}: provides {:?} obsoletes {:?} supplements {:?} unknown {}",
+                        p.spec, p.version, p.outs.provides, p.outs.obsoletes, p.outs.supplements, p.outs.unknown
+                    );
+                }
             }
             let mut s = Session::default();
             let local = stage_cands(&mut s, &stage).unwrap();
@@ -3967,6 +4222,7 @@ mod tests {
         let remote = Remote {
             snapshot: parse_primary(xml, Repo::Snapshot, None),
             packages: Err("x".into()),
+            stamp: None,
         };
         let c = ctx("a");
         let tc: Vec<String> = vec![];
@@ -4003,5 +4259,341 @@ mod tests {
             BTreeSet::from(["a".to_string(), "bash".to_string(), "new-a".to_string()])
         );
         assert!(cl.unresolved.is_empty(), "{:?}", cl.unresolved);
+    }
+    // ---- fifth review ----
+
+    /// A restored RPM keeps the stored file's mtime and is listed as placed:
+    /// neither makes it look like build output.
+    #[test]
+    fn a_restored_rpm_keeps_the_stored_mtime_and_is_listed_as_placed() {
+        let t = tmp("mtime");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let before = SystemTime::now();
+        let (reused, log, _) = lookup_b(&store, &tb, &sb);
+        assert_eq!(reused, vec!["lib", "app"], "{log:?}");
+        let placed = placed_rels(&sb);
+        assert_eq!(placed.len(), 4, "{placed:?}");
+        for rel in &placed {
+            let f = sb.join("RPMS").join(rel);
+            let m = fs::metadata(&f).unwrap().modified().unwrap();
+            assert!(m < before, "{rel} got a fresh mtime");
+        }
+        // the ledger's placement time is the restore's
+        let prov = read_provenance(&sb);
+        assert!(prov
+            .values()
+            .filter(|v| v.3.is_some())
+            .all(|v| v.3.unwrap() >= before));
+    }
+
+    /// A stamp for a file:// repository with a primary named by `sha`.
+    fn file_repo(dir: &Path, sha: &str) -> (String, String) {
+        fs::create_dir_all(dir.join("repodata")).unwrap();
+        fs::write(
+            dir.join("repodata/repomd.xml"),
+            format!("<repomd><data type=\"primary\"><checksum type=\"sha256\">{sha}</checksum><location href=\"repodata/p.xml.gz\"/></data></repomd>"),
+        )
+        .unwrap();
+        fs::write(dir.join("snapshot.list"), "mpfr=4.2.1-1.ph5\n").unwrap();
+        (
+            format!("file://{}", dir.display()),
+            format!("file://{}", dir.join("snapshot.list").display()),
+        )
+    }
+
+    /// The published metadata changes between a make's lookup and its
+    /// filing: nothing of it is filed; unchanged, it is.
+    #[test]
+    fn metadata_changed_between_lookup_and_filing_files_nothing() {
+        for changed in [true, false] {
+            let t = tmp(if changed { "md-changed" } else { "md-same" });
+            let store = t.0.join("store");
+            let none = BTreeMap::new();
+            let (ta, sa) = root(&t.0, "a", b"seed");
+            let (base, snap) = file_repo(&t.0.join("repo"), SHA_A);
+            let cache = store.join(".remote");
+            let at_start = remote_stamp(&cache, &base, &snap);
+            assert!(at_start.is_ok(), "{at_start:?}");
+            let mut s = Session::default();
+            let tc = vec!["gcc".to_string()];
+            let c = ctx("a");
+            let remote = snapshot(SHA_A);
+            let env = Env {
+                store: &store,
+                stage: &sa,
+                ctx: &c,
+                tc: &tc,
+                remote: &remote,
+                excluded: &none,
+                free_gb: Some(100),
+                max_gb: None,
+            };
+            let mut plan = plans(&ta);
+            let mut log = Vec::new();
+            lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+            let since = SystemTime::now() - std::time::Duration::from_millis(5);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut calls = Vec::new();
+            fake_make(&sa, &mut plan, &mut calls);
+            if changed {
+                file_repo(&t.0.join("repo"), SHA_B);
+            }
+            let now = remote_stamp(&cache, &base, &snap);
+            file_checked(
+                &mut s,
+                &env,
+                &plans(&ta),
+                since,
+                Some(&at_start),
+                &now,
+                &mut |l| log.push(l.to_string()),
+            );
+            let n = spec_entries(&store, "lib").len() + spec_entries(&store, "app").len();
+            if changed {
+                assert_eq!(n, 0, "{log:?}");
+                assert!(
+                    log.iter()
+                        .any(|l| l.contains("not filing") && l.contains("changed during the make")),
+                    "{log:?}"
+                );
+            } else {
+                assert_eq!(n, 2, "{log:?}");
+            }
+        }
+        // unknown at either end is a no
+        assert!(filing_allowed(None, &Ok("a".into())).is_err());
+        assert!(filing_allowed(Some(&Err("x".into())), &Ok("a".into())).is_err());
+        assert!(filing_allowed(Some(&Ok("a".into())), &Err("x".into())).is_err());
+    }
+
+    /// An unbuilt spec whose declared Provides names a requirement another
+    /// spec's closure already resolves makes that spec wait: its build could
+    /// put a second provider into the sandbox.
+    #[test]
+    fn an_unbuilt_spec_providing_a_resolved_virtual_blocks_the_lookup() {
+        let t = tmp("virt");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        for kind in ["provides", "obsoletes", "unknown", "none"] {
+            let (tb, sb) = root(&t.0, &format!("b-{kind}"), b"seed");
+            let tc = vec!["gcc".to_string()];
+            let remote = snapshot(SHA_A);
+            let c = ctx("b");
+            let env = Env {
+                store: &store,
+                stage: &sb,
+                ctx: &c,
+                tc: &tc,
+                remote: &remote,
+                excluded: &none,
+                free_gb: Some(100),
+                max_gb: None,
+            };
+            let mut plan = plans(&tb);
+            let mut virt = plan[0].clone();
+            virt.spec = "virt".into();
+            virt.dir = tb.join("5.0/SPECS/virt");
+            virt.rpms = vec![("virt".into(), "x86_64".into())];
+            match kind {
+                // mpfr: resolved in lib's closure by the snapshot
+                "provides" => virt.outs.provides = vec!["mpfr".into()],
+                // gcc: a member of lib's closure
+                "obsoletes" => virt.outs.obsoletes = vec!["gcc".into()],
+                "unknown" => virt.outs.unknown = true,
+                _ => {}
+            }
+            plan.push(virt);
+            let mut s = Session::default();
+            let mut log = Vec::new();
+            let reused = lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+            if kind == "none" {
+                assert!(reused.contains(&"lib".to_string()), "{kind}: {log:?}");
+            } else {
+                assert!(!reused.contains(&"lib".to_string()), "{kind}: {log:?}");
+                assert!(
+                    log.iter().any(|l| l.contains("lib (waits for virt)")),
+                    "{kind}: {log:?}"
+                );
+            }
+        }
+    }
+
+    /// A file:// repository with a real gzip primary; returns its baseurl,
+    /// snapshot URL and the primary's sha256.
+    fn gz_repo(dir: &Path, tag: &str) -> (String, String) {
+        fs::create_dir_all(dir.join("repodata")).unwrap();
+        let xml = format!(
+            "<metadata><package type=\"rpm\"><name>p{tag}</name><arch>x86_64</arch><version epoch=\"0\" ver=\"1\" rel=\"1.ph5\"/>\
+<checksum type=\"sha256\" pkgid=\"YES\">{SHA_A}</checksum><location href=\"x86_64/p{tag}-1-1.ph5.x86_64.rpm\"/>\
+<format><rpm:provides><rpm:entry name=\"p{tag}\"/></rpm:provides></format></package></metadata>"
+        );
+        fs::write(dir.join("p.xml"), xml).unwrap();
+        let st = std::process::Command::new("gzip")
+            .args(["-kf9n"])
+            .arg(dir.join("p.xml"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        fs::rename(dir.join("p.xml.gz"), dir.join("repodata/p.xml.gz")).unwrap();
+        let sha = sha256::file(&dir.join("repodata/p.xml.gz")).unwrap();
+        fs::write(
+            dir.join("repodata/repomd.xml"),
+            format!("<repomd><data type=\"primary\"><checksum type=\"sha256\">{sha}</checksum><location href=\"repodata/p.xml.gz\"/></data></repomd>"),
+        )
+        .unwrap();
+        fs::write(dir.join("snapshot.list"), "\n").unwrap();
+        (
+            format!("file://{}", dir.display()),
+            format!("file://{}", dir.join("snapshot.list").display()),
+        )
+    }
+
+    fn primaries(cache: &Path) -> BTreeSet<String> {
+        fs::read_dir(cache)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .filter(|n| n.starts_with("primary-"))
+            .collect()
+    }
+
+    /// Two repositories used in turn keep each other's current primary
+    /// however many other primaries are newer; concurrent fetches and
+    /// prunes serialize on the cache lock.
+    #[test]
+    fn two_repositories_in_turn_keep_each_others_current_primary() {
+        let t = tmp("two-repos");
+        let cache = t.0.join("store/.remote");
+        let (ua, sa) = gz_repo(&t.0.join("ra"), "a");
+        let (ub, sb) = gz_repo(&t.0.join("rb"), "b");
+        let a = fetch_remote(&cache, &ua, &sa);
+        assert!(
+            a.packages.as_ref().is_ok_and(|v| v.len() == 1),
+            "{:?}",
+            a.packages.as_ref().err()
+        );
+        let b = fetch_remote(&cache, &ub, &sb);
+        assert!(b.packages.is_ok());
+        let current: BTreeSet<String> = current_primaries(&cache).into_values().collect();
+        assert_eq!(current.len(), 2, "{current:?}");
+        // newer primaries of other (gone) repositories
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for i in 0..4 {
+            fs::write(cache.join(format!("primary-{i:064}.xml.gz")), "x").unwrap();
+        }
+        for (u, s) in [(&ua, &sa), (&ub, &sb), (&ua, &sa)] {
+            let r = fetch_remote(&cache, u, s);
+            assert!(r.packages.is_ok());
+            let have = primaries(&cache);
+            assert!(current.is_subset(&have), "{have:?}");
+            assert_eq!(have.len(), current.len() + KEEP_REMOTE, "{have:?}");
+        }
+        // a prune waits for a holder of the lock (a fetch reading its file)
+        fs::write(cache.join(format!("primary-{:064}.xml.gz", 9)), "x").unwrap();
+        let held = lock(&cache, false).unwrap();
+        let c2 = cache.clone();
+        let h = std::thread::spawn(move || prune_remote(&c2));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(
+            primaries(&cache).len(),
+            current.len() + KEEP_REMOTE + 1,
+            "pruned under a held lock"
+        );
+        drop(held);
+        h.join().unwrap();
+        assert_eq!(primaries(&cache).len(), current.len() + KEEP_REMOTE);
+        // concurrent fetches of both repositories all read whole files
+        let hs: Vec<_> = (0..6)
+            .map(|i| {
+                let (c, u, s) = if i % 2 == 0 {
+                    (cache.clone(), ua.clone(), sa.clone())
+                } else {
+                    (cache.clone(), ub.clone(), sb.clone())
+                };
+                std::thread::spawn(move || {
+                    (0..3).all(|_| {
+                        let r = fetch_remote(&c, &u, &s);
+                        prune_remote(&c);
+                        r.packages.is_ok_and(|v| v.len() == 1)
+                    })
+                })
+            })
+            .collect();
+        for h in hs {
+            assert!(h.join().unwrap());
+        }
+        assert!(current.is_subset(&primaries(&cache)));
+    }
+
+    /// Another link to a stage RPM is made and removed during the make (its
+    /// ctime moves): filing is not blocked, arrival is not judged by ctime.
+    #[test]
+    fn an_unlink_of_another_link_to_a_stage_rpm_does_not_block_filing() {
+        let t = tmp("ctime");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let mut s = Session::default();
+        let tc = vec!["gcc".to_string()];
+        let c = ctx("a");
+        let remote = snapshot(SHA_A);
+        let env = Env {
+            store: &store,
+            stage: &sa,
+            ctx: &c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut plan = plans(&ta);
+        let mut log = Vec::new();
+        lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+        let since = SystemTime::now() - std::time::Duration::from_millis(5);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut calls = Vec::new();
+        fake_make(&sa, &mut plan, &mut calls);
+        // after app's build began: link and unlink every stage RPM elsewhere
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let other = t.0.join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        for f in crate::build::find_files_rec(&sa.join("RPMS"), "", ".rpm") {
+            let l = other.join(f.file_name().unwrap());
+            fs::hard_link(&f, &l).unwrap();
+            fs::remove_file(&l).unwrap();
+        }
+        file_built(&mut s, &env, &plans(&ta), since, &mut |l| {
+            log.push(l.to_string())
+        });
+        assert_eq!(spec_entries(&store, "lib").len(), 1, "{log:?}");
+        assert_eq!(spec_entries(&store, "app").len(), 1, "{log:?}");
+        assert!(
+            !log.iter().any(|l| l.contains("entered the stage after")),
+            "{log:?}"
+        );
     }
 }

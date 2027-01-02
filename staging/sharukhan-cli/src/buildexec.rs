@@ -3925,6 +3925,9 @@ restored from the kernel store or left by an earlier phase A",
             clean_sandboxes(c, &stage);
         }
         attempt_start = std::time::SystemTime::now();
+        if let Some(ps) = pkgstore.as_mut() {
+            ps.make_stamp = None;
+        }
         // A kernel profile's pre-build: its own make run, part of the attempt,
         // so a failure is retried and judged like any other - never skipped.
         //
@@ -3983,6 +3986,7 @@ restored from the kernel store or left by an earlier phase A",
             }
         }
         if let Some(ps) = pkgstore.as_mut() {
+            ps.make_stamp = None;
             let names = image_make_targets(&c.spec.tree(Tree::Common), c.spec.img);
             pkgstore_lookup(c, ps, &release, &stage, &names);
         }
@@ -4090,6 +4094,34 @@ struct PkgStore {
     plan_logs: PathBuf,
     /// $releasever, $basearch and SUBRELEASE in the repository URLs
     url_vars: (String, String, String),
+    /// the published side as this attempt's makes began (see note_stamp)
+    make_stamp: Option<Result<String, String>>,
+}
+
+impl PkgStore {
+    fn cache(&self) -> PathBuf {
+        self.store.join(".remote")
+    }
+
+    fn stamp_now(&self) -> Result<String, String> {
+        crate::pkgstore::remote_stamp(&self.cache(), &self.repo_url, &self.snapshot_url)
+    }
+
+    /// Record the published side as a make begins: the first make of the
+    /// attempt sets it, a later one that reads otherwise spoils it.
+    fn note_stamp(&mut self, now: Result<String, String>) {
+        self.make_stamp = match self.make_stamp.take() {
+            None => Some(now),
+            Some(Ok(a)) if now.as_ref() == Ok(&a) => Some(Ok(a)),
+            Some(_) => Some(Err("it changed between this attempt's makes".into())),
+        };
+        // the cached candidates must be the ones the make begins with
+        if let (Some(r), Some(Ok(s))) = (&self.remote, &self.make_stamp) {
+            if r.stamp.as_ref() != Some(s) {
+                self.remote = None;
+            }
+        }
+    }
 }
 
 /// Whether the build runs the packages' %check (build.py: the build
@@ -4279,6 +4311,7 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         repo_url: String::new(),
         snapshot_url: String::new(),
         url_vars: (release_version, arch, sub),
+        make_stamp: None,
         filed: Default::default(),
         base_params,
         plan_logs,
@@ -4370,14 +4403,18 @@ fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(
     Ok((url(param("package-repo-url")), url(param("package-repo-snapshot-file-url"))))
 }
 
+/// Whether a plan's unbuilt specs install from the published repository.
+fn needs_remote(plan: &[crate::pkgstore::SpecPlan]) -> bool {
+    plan.iter().any(|p| p.unbuilt && (p.strict || p.extra || p.sans || p.stage != crate::pkgstore::Stage::Packages))
+}
+
 fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::SpecPlan]) -> crate::pkgstore::Remote {
-    let needs = plan.iter().any(|p| p.unbuilt && (p.strict || p.extra || p.sans || p.stage != crate::pkgstore::Stage::Packages));
-    if !needs {
+    if !needs_remote(plan) {
         return crate::pkgstore::Remote::none();
     }
     if ps.remote.is_none() {
         c.say(&format!("  package store: reading the published repository {} and the snapshot {}", ps.repo_url, ps.snapshot_url));
-        let r = crate::pkgstore::fetch_remote(&ps.store.join(".remote"), &ps.repo_url, &ps.snapshot_url);
+        let r = crate::pkgstore::fetch_remote(&ps.cache(), &ps.repo_url, &ps.snapshot_url);
         if let Err(e) = &r.packages {
             c.say(&format!("  package store: the published repository cannot be identified ({e}): packages that install from it are not shared"));
         }
@@ -4390,6 +4427,8 @@ fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::Spec
 /// specs that make would build.
 fn pkgstore_lookup(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, targets: &[String]) {
     let Some((mut plan, tc)) = pkgstore_plan(c, ps, release, stage, targets, true) else { return };
+    let now = ps.stamp_now();
+    ps.note_stamp(now);
     if !plan.iter().any(|p| p.unbuilt) {
         return;
     }
@@ -4448,6 +4487,17 @@ fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, s
     for p in &mut all {
         p.unbuilt = true; // for the remote decision: how it was built
     }
+    // the published side must read as it did when the attempt's makes began
+    let (at_start, now) = if needs_remote(&all) {
+        (ps.make_stamp.take(), ps.stamp_now())
+    } else {
+        // nothing of it installed from the published side
+        ps.make_stamp = None;
+        (Some(Ok(String::new())), Ok(String::new()))
+    };
+    if needs_remote(&all) && ps.remote.as_ref().and_then(|r| r.stamp.as_ref()) != now.as_ref().ok() {
+        ps.remote = None;
+    }
     let remote = pkgstore_remote(c, ps, &all);
     let env = crate::pkgstore::Env {
         store: &ps.store,
@@ -4460,7 +4510,7 @@ fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, s
         max_gb: crate::pkgstore::max_gb_env(),
     };
     let mut lines = Vec::new();
-    crate::pkgstore::file_built(&mut ps.session, &env, &ordered, since, &mut |l| lines.push(l.to_string()));
+    crate::pkgstore::file_checked(&mut ps.session, &env, &ordered, since, at_start.as_ref(), &now, &mut |l| lines.push(l.to_string()));
     for l in lines {
         c.say(&l);
     }
@@ -4742,14 +4792,19 @@ fn find_iso(stage: &Path, common_stage: &Path, marker: &Path) -> Option<PathBuf>
     best.map(|(_, p)| p)
 }
 
-fn count_newer(roots: &[&Path], marker: &Path) -> u64 {
+pub(crate) fn count_newer(roots: &[&Path], marker: &Path) -> u64 {
     let Ok(m) = marker.metadata().and_then(|x| x.modified()) else {
         return 0;
     };
     let mut n = 0;
     for r in roots {
+        // what the package store placed is not build output either
+        let placed: std::collections::BTreeSet<PathBuf> = crate::pkgstore::placed_rels(r).into_iter().map(|rel| r.join("RPMS").join(rel)).collect();
         // Sandboxes are not progress, and a failed one keeps /proc mounted.
         for p in crate::build::find_files_rec_skipping(r, "", "", &["photonroot"]) {
+            if placed.contains(&p) {
+                continue;
+            }
             // the package store's record of where stage RPMs came from
             if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(crate::pkgstore::PROVENANCE)) {
                 continue;
@@ -5376,6 +5431,25 @@ mod tests {
         for attempt in 1..=2 {
             assert_eq!(count_newer(&[&stage, &common_stage], &marker), 0, "attempt {attempt}");
         }
+        // an RPM the store placed after the marker, as its ledger records:
+        // an instantly failing pre-build after a restore still stops after
+        // 2 attempts (the rule in the pre-build loop: same exit, no progress)
+        let placed = "RPMS/x86_64/p-1-1.ph5.x86_64.rpm";
+        std::fs::write(stage.join(placed), "placed").unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::fs::write(stage.join(crate::pkgstore::PROVENANCE), format!("x86_64/p-1-1.ph5.x86_64.rpm\t{}\t{}\troot-a\t{at}\n", "a".repeat(64), "b".repeat(64))).unwrap();
+        let (mut prev_rc, mut prev_progress, mut stopped) = (0, 0, None);
+        for attempt in 1..=3 {
+            let prc = 2;
+            let progress = count_newer(&[&stage, &common_stage], &marker);
+            if attempt > 1 && prc == prev_rc && progress == 0 && prev_progress == 0 {
+                stopped = Some(attempt);
+                break;
+            }
+            prev_rc = prc;
+            prev_progress = progress;
+        }
+        assert_eq!(stopped, Some(2));
         // a real output still counts
         std::fs::write(stage.join("RPMS/x86_64/a-1-1.ph5.x86_64.rpm"), "rpm").unwrap();
         assert_eq!(count_newer(&[&stage, &common_stage], &marker), 1);

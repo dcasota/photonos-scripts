@@ -815,6 +815,7 @@ mod tests {
             "SHARUKHAN_LIVE_REPO",
             "SHARUKHAN_LIVE_SPECS",
             "SHARUKHAN_LIVE_IMAGE",
+            "SHARUKHAN_LIVE_OUTS",
             // set by a job for the processes it starts, never by a person
             "SHARUKHAN_JOB",
             // the operator's own ssh for git, only asked whether it is set

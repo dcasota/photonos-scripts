@@ -336,6 +336,35 @@ for x in order:
             print(f"BR {s} {v} {b.package}")
     for r in d.getRPMPackages(s, v):
         print(f"RPM {s} {v} {r} {d.getBuildArch(r, v)}")
+    if not built(s, v):
+        # what its build declares it will put into the stage besides its
+        # names: Provides (the parser's providedBy), Obsoletes, Supplements
+        try:
+            mine = set(d.getPackages(s, v))
+            provided = [(getattr(c, "package", c), set(p)) for c, p in constants.providedBy.items()]
+        except Exception:
+            provided = None
+            print(f"OUTX {s} {v}")
+        for cap, provs in provided or []:
+            if mine & provs:
+                print(f"OUTP {s} {v} {cap}")
+        try:
+            text = open(d.getSpecFile(s, v), encoding="utf-8", errors="replace").read()
+        except Exception:
+            text = None
+            print(f"OUTX {s} {v}")
+        for line in (text or "").splitlines():
+            hd, _, val = line.partition(":")
+            tag = {"obsoletes": "OUTO", "supplements": "OUTS"}.get(hd.strip().lower())
+            if not tag:
+                continue
+            for tok in val.replace(",", " ").split():
+                if tok[0] in "<>=" or tok[0].isdigit():
+                    continue
+                if "%" in tok or "(" in tok:
+                    print(f"OUTX {s} {v}")
+                else:
+                    print(f"{tag} {s} {v} {tok}")
 # what the base sandbox installs besides the toolchain: the literal list
 # PackageManager._createBuildImage passes, read from the builder's own
 # source (not imported: it needs the docker module)
@@ -389,7 +418,21 @@ pub fn parse_plan(stdout: &str) -> Option<crate::pkgstore::PlanOut> {
                 dir: Path::new(&f[8..].join(" ")).parent()?.to_path_buf(),
                 brs: Vec::new(),
                 rpms: Vec::new(),
+                outs: Default::default(),
             }),
+            Some(t @ ("OUTP" | "OUTO" | "OUTS")) if f.len() >= 4 => {
+                let p = out.plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
+                let v = match t {
+                    "OUTP" => &mut p.outs.provides,
+                    "OUTO" => &mut p.outs.obsoletes,
+                    _ => &mut p.outs.supplements,
+                };
+                v.push(f[3].to_string());
+            }
+            Some("OUTX") if f.len() >= 3 => {
+                let p = out.plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
+                p.outs.unknown = true;
+            }
             Some(t @ ("BR" | "RPM")) if f.len() >= 4 => {
                 let p = out.plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
                 if t == "BR" {
