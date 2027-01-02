@@ -191,8 +191,31 @@ common_dir = os.path.normpath(os.path.join(pb, "..", ".."))
 common_cfg = os.path.join(common_dir, "build-config.json")
 params = json.load(open(common_cfg)).get("photon-build-param", {}) if os.path.isfile(common_cfg) else {}
 params = merge_dicts(params, c["photon-build-param"])
-if os.environ.get("PHOTON_SUBRELEASE"):
-    params["photon-subrelease"] = os.environ["PHOTON_SUBRELEASE"]
+# build.py: PHOTON_SUBRELEASE over the config's photon-subrelease, which a
+# release (4.0) may not have. A common tree whose build.py stops on an empty
+# one cannot build: the store is off. Otherwise none is set, as there.
+# (os.environ.get with the config as default: a set but empty one wins)
+subrelease = os.environ.get("PHOTON_SUBRELEASE", params.get("photon-subrelease"))
+subrelease = "" if subrelease is None else str(subrelease).strip()
+if subrelease:
+    params["photon-subrelease"] = subrelease
+else:
+    params.pop("photon-subrelease", None)
+    try:
+        stops = "photon-subrelease is empty" in open(os.path.join(common_dir, "build.py")).read()
+    except Exception:
+        stops = True
+    if stops:
+        # the make fails in build.py: nothing to plan, the store is off
+        print("OFF photon-subrelease is empty, and this build.py stops on it")
+        print("PLAN-OK 0")
+        sys.exit(0)
+# build.py set_default_value_of_config: the config's pkg-build-options
+# joined onto <cwd>/common/data/ (string concatenation; the Makefile runs
+# build.py in the common tree); process_env_build_params then replaces it
+# by a non-empty PKG_BUILD_OPTIONS as given, read relative to that cwd
+if "pkg-build-options" in params:
+    params["pkg-build-options"] = common_dir + "/common/data/" + str(params["pkg-build-options"])
 pre = dict(params)
 for k, v in {"KAT_BUILD": "kat-build", "CANISTER_BUILD": "canister-build", "ACVP_BUILD": "acvp-build",
              "BUILD_SRC_RPM": "build-src-rpm", "BUILD_DBGINFO_RPM": "build-dbginfo-rpm", "RPMCHECK": "rpm-check-flag",
@@ -246,13 +269,16 @@ except Exception:
 if any(k.startswith("srp-signing") for k in params):
     print("OFF signing is configured (signing_* macros)")
 for k in sorted(params):
-    if k in ("poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server"):
+    if k in ("poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server", "pkg-build-options"):
         continue
     print("PARAM %s %s" % (k, json.dumps(params[k], sort_keys=True)))
-# the package build options in effect (build.py: common/data/<file>), by content
+# the package build options in effect, by content (the file build.py
+# reads: see above; relative to the common tree, where build.py runs)
 opt = params.get("pkg-build-options")
+if opt is None:
+    print("OFF the config names no pkg-build-options, which build.py requires")
 if opt:
-    optf = opt if os.path.isabs(opt) else os.path.join(pb, "..", "..", "common", "data", opt)
+    optf = opt if os.path.isabs(opt) else os.path.join(common_dir, opt)
     try:
         print("OPTS " + json.dumps(json.load(open(optf)), sort_keys=True))
     except Exception:
@@ -264,7 +290,8 @@ constants.setLogPath(logdir)
 constants.setLogLevel("error")
 constants.setDist(params["photon-dist-tag"])
 constants.setReleaseVersion(params["photon-release-version"])
-constants.setSubreleaseVersion(params["photon-subrelease"])
+if subrelease and hasattr(constants, "setSubreleaseVersion"):
+    constants.setSubreleaseVersion(subrelease)
 constants.setPhotonBranch(c["photon-branch"])
 constants.setRpmPath(rpmdir)
 constants.setRPMCheck(on(params.get("rpm-check-flag", False)))
@@ -294,7 +321,15 @@ if hasattr(constants, "setPkgPreqPath"):
     constants.setPkgPreqPath(preq)
 elif preq:
     constants.setReleasePkgPreqPath(preq)
-constants.initialize()
+try:
+    constants.initialize()
+except Exception as e:
+    if subrelease:
+        raise
+    # a package builder that requires a subrelease, with none configured
+    print("OFF the package builder cannot start without a subrelease (%s)" % e)
+    print("PLAN-OK 0")
+    sys.exit(0)
 from SpecData import SPECS
 from StringUtils import StringUtils
 d = SPECS.getData()
@@ -306,10 +341,18 @@ for n in constants.listToolChainRPMsToInstall:
 # builder-pkg-preq.json's optional toolchain, with the rules that add to it
 if preq and os.path.isfile(preq):
     pq = json.load(open(preq))
-    sr = int(params["photon-subrelease"])
+    try:
+        sr = int(subrelease) if subrelease else None
+    except ValueError:
+        sr = None
+        print("OFF photon-subrelease %r is not a number the toolchain rules can compare" % subrelease)
     opt = list(pq.get("defaults", pq).get("listOptionalToolChainRPMsToInstall", []))
     for rule in pq.get("rules", []):
         if rule.get("field") != "listOptionalToolChainRPMsToInstall":
+            continue
+        bounded = rule.get("minSubrelease") or rule.get("maxSubrelease")
+        if bounded and sr is None:
+            print("OFF a toolchain rule is bounded by subrelease, and there is none")
             continue
         if (rule.get("minSubrelease") and sr < rule["minSubrelease"]) or (rule.get("maxSubrelease") and sr > rule["maxSubrelease"]):
             continue

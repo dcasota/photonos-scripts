@@ -4320,9 +4320,10 @@ fn merged_params(common: &serde_json::Value, release: &serde_json::Value) -> ser
 /// The build parameters that do not reach a package build: the ISO
 /// composer's (`poi-image`, `target`), the thread count, the log level, the
 /// scheduler server; `photon-subrelease` is keyed as the builder's
-/// `photon_subrelease` macro. The plan driver skips the same names
+/// `photon_subrelease` macro, and `pkg-build-options` by the content of the
+/// file in effect, per spec (its path is this root's). The plan driver skips the same names
 /// (specdata::PLAN_DRIVER).
-pub(crate) const PARAMS_NOT_KEYED: &[&str] = &["poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server"];
+pub(crate) const PARAMS_NOT_KEYED: &[&str] = &["poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server", "pkg-build-options"];
 
 /// The build-config.json values that reach a package build: the common
 /// `photon-build-param` with the release's merged over it (build.py's
@@ -5804,7 +5805,7 @@ mod tests {
         let pb = t.join("common/support/package-builder");
         std::fs::create_dir_all(&pb).unwrap();
         std::fs::create_dir_all(t.join("common/common/data")).unwrap();
-        std::fs::write(pb.join("constants.py"), "class _C:\n    listCoreToolChainPackages = []\n    listToolChainPackages = []\n    listToolChainRPMsToInstall = []\n    extraPackagesList = []\n    userDefinedMacros = {'dist': '.ph5'}\n    def setSubreleaseVersion(self, v):\n        self.userDefinedMacros['photon_subrelease'] = v\n    def __getattr__(self, n):\n        return lambda *a, **k: None\nconstants = _C()\n").unwrap();
+        std::fs::write(pb.join("constants.py"), "class _C:\n    listCoreToolChainPackages = []\n    listToolChainPackages = []\n    listToolChainRPMsToInstall = []\n    extraPackagesList = []\n    userDefinedMacros = {'dist': '.ph5'}\n    def setSubreleaseVersion(self, v):\n        self.userDefinedMacros['photon_subrelease'] = v\n    def initialize(self):\n        import os\n        if os.environ.get('STANDIN_REQUIRES_SUBRELEASE') and 'photon_subrelease' not in self.userDefinedMacros:\n            raise Exception('Photon subrelease version must be set')\n    def __getattr__(self, n):\n        return lambda *a, **k: None\nconstants = _C()\n").unwrap();
         std::fs::write(pb.join("SpecData.py"), "class _D:\n    pass\nclass SPECS:\n    @staticmethod\n    def getData():\n        return _D()\n").unwrap();
         std::fs::write(pb.join("StringUtils.py"), "class StringUtils:\n    pass\n").unwrap();
         if !pb.join("PackageManager.py").exists() {
@@ -5815,7 +5816,11 @@ mod tests {
         std::fs::write(t.join("common/common/data/opts-b.json"), r#"{"llvm": {"macros": ["b"]}}"#).unwrap();
         let mut rp = serde_json::json!({"photon-dist-tag": ".ph5", "photon-release-version": "5.0", "photon-subrelease": "93"});
         for (k, v) in release_params.as_object().unwrap() {
-            rp[k] = v.clone();
+            if v == "<absent>" {
+                rp.as_object_mut().unwrap().remove(k); // the release config lacks it
+            } else {
+                rp[k] = v.clone();
+            }
         }
         let cfg = t.join("release-build-config.json");
         std::fs::write(&cfg, serde_json::json!({"photon-branch": "5.0", "photon-build-param": rp}).to_string()).unwrap();
@@ -5838,6 +5843,73 @@ mod tests {
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         crate::specdata::parse_plan(&String::from_utf8_lossy(&o.stdout)).unwrap()
+    }
+
+    /// PKG_BUILD_OPTIONS as build.py reads it: the config value joined onto
+    /// <common>/common/data/, a make variable replacing it as given and read
+    /// relative to the common tree (build.py's cwd). The file build.py would
+    /// read is the one whose content is keyed.
+    #[test]
+    fn pkg_build_options_resolve_as_build_py_resolves_them() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-optpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let vars = ("5.0".to_string(), "x86_64".to_string(), "93".to_string());
+        let key = |out: &crate::pkgstore::PlanOut| {
+            let mut ctx = crate::pkgstore::KeyCtx::default();
+            apply_plan(&mut ctx, "base", &vars, out).map(|_| ctx.build_options.get("llvm").cloned())
+        };
+        // the layout plan_driver_out writes, plus a common-tree-level opts.json
+        plan_driver_out(&t, serde_json::json!({}), &[]);
+        std::fs::write(t.join("common/opts.json"), r#"{"llvm": {"macros": ["top"]}}"#).unwrap();
+        std::fs::write(t.join("common/common/data/opts.json"), r#"{"llvm": {"macros": ["data"]}}"#).unwrap();
+        let b = Some(r#"{"macros":["b"]}"#.to_string());
+        // config value: under common/data
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({"pkg-build-options": "opts-b.json"}), &[])).unwrap(), b);
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({"pkg-build-options": "opts.json"}), &[])).unwrap(), Some(r#"{"macros":["data"]}"#.to_string()));
+        // make variable: as given, from the common tree
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "common/data/opts-b.json")])).unwrap(), b);
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "opts.json")])).unwrap(), Some(r#"{"macros":["top"]}"#.to_string()), "opts.json from the common tree, as build.py opens it");
+        let abs = t.join("common/common/data/opts-b.json");
+        assert_eq!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", abs.to_str().unwrap())])).unwrap(), b);
+        // a make variable naming what is only under common/data: build.py would not find it
+        assert!(key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "opts-b.json")])).unwrap_err().contains("opts-b.json"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A release config without photon-subrelease (4.0) or with an empty
+    /// one: the driver still reports a plan, sets no subrelease, and the
+    /// key's shelf is sr-none. A common tree whose build.py stops on an
+    /// empty subrelease turns the store off instead.
+    #[test]
+    fn a_missing_or_empty_subrelease_does_not_crash_the_plan_driver() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-nosub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        // a build.py (4.0's) that takes no subrelease
+        std::fs::create_dir_all(t.join("common")).unwrap();
+        std::fs::write(t.join("common/build.py"), "# sets no subrelease\n").unwrap();
+        for rp in [serde_json::json!({"photon-subrelease": "<absent>", "photon-release-version": "4.0", "photon-dist-tag": ".ph4"}), serde_json::json!({"photon-subrelease": ""})] {
+            let out = plan_driver_out(&t, rp.clone(), &[]);
+            assert!(out.off.is_empty(), "{rp}: {:?}", out.off);
+            assert!(!out.macros.contains_key("photon_subrelease"), "{rp}");
+            let mut ctx = crate::pkgstore::KeyCtx::default();
+            apply_plan(&mut ctx, "base", &("5.0".into(), "x86_64".into(), String::new()), &out).unwrap();
+            assert_eq!(crate::pkgstore::shelf_of(&ctx), "sr-none");
+        }
+        // this build.py stops on an empty subrelease
+        std::fs::write(t.join("common/build.py"), "raise Exception(\"ERROR: photon-subrelease is empty\")\n").unwrap();
+        let out = plan_driver_out(&t, serde_json::json!({"photon-subrelease": ""}), &[]);
+        assert!(out.off.iter().any(|o| o.contains("photon-subrelease is empty")), "{:?}", out.off);
+        // a package builder that requires a subrelease, with a build.py that does not stop: off, PLAN-OK
+        std::fs::write(t.join("common/build.py"), "# sets no subrelease\n").unwrap();
+        let out = plan_driver_out(&t, serde_json::json!({"photon-subrelease": "<absent>"}), &[("STANDIN_REQUIRES_SUBRELEASE", "1")]);
+        assert!(out.off.iter().any(|o| o.contains("cannot start without a subrelease")), "{:?}", out.off);
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("STANDIN_REQUIRES_SUBRELEASE", "1")]);
+        assert!(out.off.is_empty(), "with a subrelease the builder starts: {:?}", out.off);
+        std::fs::write(t.join("common/build.py"), "raise Exception(\"ERROR: photon-subrelease is empty\")\n").unwrap();
+        // a set but empty PHOTON_SUBRELEASE wins over the config, as in build.py
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("PHOTON_SUBRELEASE", "")]);
+        assert!(out.off.iter().any(|o| o.contains("photon-subrelease is empty")), "{:?}", out.off);
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     /// $releasever as tdnf expands it per use: the release's own version
@@ -5881,11 +5953,11 @@ mod tests {
         // the release config names another options file: its content is keyed
         let rel = key(&plan_driver_out(&t, serde_json::json!({"pkg-build-options": "opts-b.json"}), &[]));
         assert_eq!(rel.1.get("llvm").map(String::as_str), Some(r#"{"macros":["b"]}"#));
-        assert_ne!(rel.0, base.0);
-        // make variables: the options file and the repository
-        let env = key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "opts-b.json")]));
+        assert_eq!(rel.0, base.0, "the options file's path is not keyed, its content per spec is");
+        // make variables: the options file (as given, relative to the
+        // common tree, where build.py runs) and the repository
+        let env = key(&plan_driver_out(&t, serde_json::json!({}), &[("PKG_BUILD_OPTIONS", "common/data/opts-b.json")]));
         assert_eq!(env.1, rel.1);
-        assert_ne!(env.0, base.0);
         let repo = key(&plan_driver_out(&t, serde_json::json!({}), &[("PACKAGE_REPO_URL", "https://mirror/$basearch")]));
         assert_eq!(repo.2 .0, "https://mirror/x86_64");
         assert_ne!(repo.0, base.0);
