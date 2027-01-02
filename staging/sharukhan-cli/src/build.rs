@@ -298,6 +298,7 @@ const HARNESS_COMMON_PATHS: &[&str] = &[
     "build-config.json",                         // rewired by the driver every run
     "common/data/mc_pkg_build_options.json",     // generated canister macros
     "support/package-builder/run-in-chroot.sh",  // fixup: run-in-chroot-fd-255
+    "support/package-builder/PackageBuilder.py", // fixup: package-builder-inputs-at-info
     "support/package-builder/ToolChainUtils.py", // embedded: sans-snapshot-local-canister
 ];
 

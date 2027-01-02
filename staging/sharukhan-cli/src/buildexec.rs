@@ -1188,6 +1188,7 @@ fn spec_fixup(c: &mut Ctx, f: Fixup) -> Result<(), String> {
         ),
         Fixup::OpenJdkWsl2 => return openjdk_wsl2(c),
         Fixup::SpecBlankLines => return spec_blank_lines(c),
+        Fixup::PackageBuilderInputsAtInfo => return builder_inputs_at_info(c),
     };
     // A spec fixup applies to every copy of the spec: the subrelease copies
     // (SPECS/90/python3) are what a pinned subrelease builds, and a fixup
@@ -1225,6 +1226,103 @@ fn spec_fixup(c: &mut Ctx, f: Fixup) -> Result<(), String> {
     }
     if fixed == 0 {
         c.skip(f.as_str(), "already correct in this tree");
+    }
+    Ok(())
+}
+
+/// The package builder's file that lists each build's installed set.
+pub(crate) const INPUTS_RECORD_FILE: &str = "support/package-builder/PackageBuilder.py";
+/// The line [`Fixup::PackageBuilderInputsAtInfo`] adds (after its indent).
+const INPUTS_RECORD_LINE: &str = "self.logger.info(response)  # sharukhan: package-builder-inputs-at-info";
+
+/// Where the package builder's final-build-inputs record stands in a
+/// PackageBuilder.py.
+#[derive(Debug, PartialEq)]
+pub(crate) enum InputsRecord {
+    /// the info record follows the listing
+    AtInfo,
+    /// the listing is there, unrecorded at info: the text with the record
+    Fixable(String),
+    /// the expected code is not there (or not exactly once)
+    NotFound,
+}
+
+/// Find, by content, PackageBuilder's one listing of the sandbox's
+/// installed set:
+///
+/// ```text
+/// response = tdnf.run(
+///     args=["list", "--installed", "--disablerepo=*", "-j"],
+///     errMsg="Listing final build inputs",
+/// )
+/// inputRPMS = tdnf.processInstalled(response)
+/// ```
+///
+/// TDNF.run logs that output at debug only (`logfn`: `self.logger.debug`).
+/// The fixup adds one `self.logger.info(response)` right after it, at the
+/// same indent, into the same per-build logger: the same text, at info.
+pub(crate) fn inputs_record(text: &str) -> InputsRecord {
+    const SHAPE: [&str; 5] = [
+        "response = tdnf.run(",
+        "args=[\"list\", \"--installed\", \"--disablerepo=*\", \"-j\"],",
+        "errMsg=\"Listing final build inputs\",",
+        ")",
+        "inputRPMS = tdnf.processInstalled(response)",
+    ];
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at: Vec<usize> = (0..lines.len().saturating_sub(SHAPE.len() - 1))
+        .filter(|&i| SHAPE.iter().enumerate().all(|(k, s)| lines[i + k].trim() == *s))
+        .collect();
+    let [i] = at[..] else {
+        return InputsRecord::NotFound;
+    };
+    let last = i + SHAPE.len() - 1;
+    if lines.get(last + 1).map(|l| l.trim()) == Some(INPUTS_RECORD_LINE) {
+        return InputsRecord::AtInfo;
+    }
+    // the rest of the file must not carry the record elsewhere
+    if text.contains(INPUTS_RECORD_LINE) {
+        return InputsRecord::NotFound;
+    }
+    let l = lines[last];
+    let indent = &l[..l.len() - l.trim_start().len()];
+    let mut out = String::with_capacity(text.len() + 100);
+    for (k, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if k == last {
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{indent}{INPUTS_RECORD_LINE}\n"));
+        }
+    }
+    InputsRecord::Fixable(out)
+}
+
+/// [`Fixup::PackageBuilderInputsAtInfo`]: logging only; no build input
+/// changes. Without it (pattern not found) the package store is off for
+/// the build ([`pkgstore_open`] checks the tree as the build runs it).
+fn builder_inputs_at_info(c: &mut Ctx) -> Result<(), String> {
+    let name = crate::buildmode::Fixup::PackageBuilderInputsAtInfo.as_str();
+    let path = c.spec.tree(Tree::Common).join(INPUTS_RECORD_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        c.skip(name, "PackageBuilder.py not in this tree; the package store is off for this build");
+        return Ok(());
+    };
+    match inputs_record(&text) {
+        InputsRecord::AtInfo => c.skip(name, "already at info"),
+        InputsRecord::NotFound => c.skip(
+            name,
+            "pattern not found (PackageBuilder's \"Listing final build inputs\" listing); the package store is off for this build",
+        ),
+        InputsRecord::Fixable(out) => {
+            if c.dry {
+                c.say(&format!("  would fix {INPUTS_RECORD_FILE}: log the final build inputs at info"));
+            } else {
+                fs::write(&path, out).map_err(|e| format!("{}: {e}", path.display()))?;
+                c.say(&format!("  fixed {INPUTS_RECORD_FILE}: log the final build inputs at info (logging only)"));
+            }
+        }
     }
     Ok(())
 }
@@ -4256,6 +4354,20 @@ fn builder_code_hash(common: &Path, release: &Path, params: &serde_json::Value) 
     Some(sha256::bytes(acc.as_bytes()))
 }
 
+/// Why the store is off for the builder in `common`, if it is: its
+/// PackageBuilder.py does not record the final build inputs at info.
+fn inputs_record_off(common: &Path) -> Option<String> {
+    let f = common.join(INPUTS_RECORD_FILE);
+    match fs::read_to_string(&f).map(|t| inputs_record(&t)) {
+        Ok(InputsRecord::AtInfo) => None,
+        Ok(_) => Some(format!(
+            "the package builder does not log its final build inputs at info ({} without the package-builder-inputs-at-info fixup)",
+            f.display()
+        )),
+        Err(e) => Some(format!("{}: {e}", f.display())),
+    }
+}
+
 /// Set up the package store for this build, or say why it is not used.
 fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
     if c.dry {
@@ -4306,6 +4418,14 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
     let mut rparams = rp.clone();
     if let Some(m) = rparams.as_object_mut() {
         m.remove("photon-subrelease");
+    }
+    // The store files a build only with the sandbox's installed set, which
+    // the builder logs at info only with the fixup in effect. This runs in
+    // the make stage, after every injection: the tree, and so the builder
+    // code hash below, is the one the build runs.
+    if let Some(why) = inputs_record_off(&common) {
+        c.say(&format!("  package store off: {why}"));
+        return None;
     }
     let Some(builder_code) = builder_code_hash(&common, release, &merged_params(cp, rp)) else {
         c.say("  package store: not used - the package builder's code cannot be read");
@@ -7429,6 +7549,122 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
     }
+    // ---- package-builder-inputs-at-info ----
+
+    const REAL_PACKAGE_BUILDER: &str = include_str!("../tests/fixtures/photon-common/PackageBuilder.py");
+
+    fn run_inputs_fixup(base: &Path) -> Vec<String> {
+        let s = spec_at(base);
+        let mut seen = Vec::new();
+        {
+            let mut c = Ctx {
+                spec: &s,
+                dry: false,
+                log: &mut |l: &str| seen.push(l.to_string()),
+            };
+            spec_fixup(&mut c, Fixup::PackageBuilderInputsAtInfo).unwrap();
+        }
+        seen
+    }
+
+    /// On a copy of the real PackageBuilder.py (vmware/photon common
+    /// 229c1fb38b): exactly one line is added, right after the listing, at
+    /// its indent, and the file still parses as Python; a second run skips.
+    #[test]
+    fn the_inputs_fixup_adds_one_info_record_to_the_real_package_builder() {
+        let tmp = crate::safepath::test_base().join(format!("shk-inputs-fixup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let f = tmp.join("common").join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, REAL_PACKAGE_BUILDER).unwrap();
+        assert!(inputs_record_off(&tmp.join("common")).is_some(), "unfixed: the store is off");
+        let seen = run_inputs_fixup(&tmp);
+        assert!(seen.iter().any(|l| l.contains("fixed support/package-builder/PackageBuilder.py")), "{seen:?}");
+        let after = fs::read_to_string(&f).unwrap();
+        let (a, b): (Vec<&str>, Vec<&str>) = (REAL_PACKAGE_BUILDER.lines().collect(), after.lines().collect());
+        assert_eq!(b.len(), a.len() + 1);
+        let at = a.iter().position(|l| l.trim() == "inputRPMS = tdnf.processInstalled(response)").unwrap();
+        assert_eq!(&b[..=at], &a[..=at]);
+        assert_eq!(&b[at + 2..], &a[at + 1..]);
+        assert_eq!(b[at + 1], "                self.logger.info(response)  # sharukhan: package-builder-inputs-at-info");
+        let o = Command::new("python3")
+            .args(["-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())"])
+            .arg(&f)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(inputs_record_off(&tmp.join("common")), None, "fixed: the store may run");
+        // idempotent
+        let seen = run_inputs_fixup(&tmp);
+        assert!(seen.iter().any(|l| l.contains("[skip] package-builder-inputs-at-info: already at info")), "{seen:?}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), after);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Code that is not the expected listing is left alone, said, and the
+    /// store is off for the build.
+    #[test]
+    fn an_inputs_fixup_without_its_pattern_turns_the_store_off() {
+        let tmp = crate::safepath::test_base().join(format!("shk-inputs-nf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let f = tmp.join("common").join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let changed = REAL_PACKAGE_BUILDER.replace("errMsg=\"Listing final build inputs\",", "errMsg=\"Listing inputs\",");
+        let twice = format!("{REAL_PACKAGE_BUILDER}\n{REAL_PACKAGE_BUILDER}");
+        for text in [changed.as_str(), twice.as_str(), "print('no builder')\n"] {
+            fs::write(&f, text).unwrap();
+            let seen = run_inputs_fixup(&tmp);
+            assert!(seen.iter().any(|l| l.contains("[skip] package-builder-inputs-at-info: pattern not found")), "{seen:?}");
+            assert_eq!(fs::read_to_string(&f).unwrap(), text, "untouched");
+            let why = inputs_record_off(&tmp.join("common")).expect("store off");
+            assert!(why.contains("does not log its final build inputs at info"), "{why}");
+        }
+        fs::remove_file(&f).unwrap();
+        let seen = run_inputs_fixup(&tmp);
+        assert!(seen.iter().any(|l| l.contains("not in this tree")), "{seen:?}");
+        assert!(inputs_record_off(&tmp.join("common")).is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The key's builder code hash is taken of the tree the build runs: the
+    /// fixup is an injection, every injection precedes the make stage (where
+    /// the store opens), and the hash after it is that of the fixed file.
+    #[test]
+    fn the_store_key_is_computed_over_the_fixed_up_package_builder() {
+        let tmp = crate::safepath::test_base().join(format!("shk-inputs-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let common = tmp.join("common");
+        let rel = tmp.join("5.0");
+        let f = common.join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::create_dir_all(common.join("common/data")).unwrap();
+        fs::create_dir_all(&rel).unwrap();
+        for (d, n) in [(&common, "build.py"), (&common, "Makefile"), (&common, "build-config.json"), (&rel, "Makefile"), (&rel, "build-config.json")] {
+            fs::write(d.join(n), "x\n").unwrap();
+        }
+        fs::write(common.join("common/data/builder-pkg-preq.json"), "{}").unwrap();
+        fs::write(&f, REAL_PACKAGE_BUILDER).unwrap();
+        let p = serde_json::json!({});
+        let before = builder_code_hash(&common, &rel, &p).unwrap();
+        run_inputs_fixup(&tmp);
+        let after = builder_code_hash(&common, &rel, &p).unwrap();
+        assert_ne!(before, after);
+        let InputsRecord::Fixable(fixed) = inputs_record(REAL_PACKAGE_BUILDER) else { panic!() };
+        fs::write(&f, fixed).unwrap();
+        assert_eq!(builder_code_hash(&common, &rel, &p).unwrap(), after, "the hash is of the fixed file");
+        // the ordering: the fixup is an injection, and all of them precede the make
+        let sp = crate::buildmode::spec_for(&tmp.to_string_lossy(), "common", "5.0", "/out", "minimal-iso", "prebuilt", None, "2.8", &tmp.to_string_lossy(), None, None).unwrap();
+        let stages = sp.cascade();
+        let make = stages.iter().position(|s| matches!(s, Stage::Make)).unwrap();
+        let fix = stages
+            .iter()
+            .position(|s| matches!(s, Stage::Inject(Injection::SpecFixup(Fixup::PackageBuilderInputsAtInfo))))
+            .expect("the fixup is in every cascade");
+        assert!(fix < make);
+        assert!(stages.iter().enumerate().all(|(i, s)| !matches!(s, Stage::Inject(_)) || i < make));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
 }
 
 #[cfg(test)]

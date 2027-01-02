@@ -31,9 +31,10 @@ $ sharukhan build --dry-run
    4. inject:patch[release]:poi-2.8.patch
    5. inject:embedded[release]:canister-equivalent
    6. inject:embedded[common]:sans-snapshot-local-canister
-   7. inject:pkg-build-options[equivalent-b]      13. sources
-   8. inject:fixup[release]:spec-blank-lines      14. preflight
-  12. inject:fixup[common]:run-in-chroot-fd-255   15. purge / 16. make / 17. post
+   7. inject:pkg-build-options[equivalent-b]      14. sources
+   8. inject:fixup[release]:spec-blank-lines      15. preflight
+  12. inject:fixup[common]:run-in-chroot-fd-255   16. purge / 17. make / 18. post
+  13. inject:fixup[common]:package-builder-inputs-at-info
 
   [skip] sssd-serial-make-install: already correct in this tree
 ```
@@ -60,6 +61,21 @@ injection stage gives such a change a home, as data rather than a script edit.
 
 The plan this came from, with its September 2026 status notes, is archived as
 [specs/archive/build-mode-plan-2026-09.md](../../specs/archive/build-mode-plan-2026-09.md).
+
+### The host fixups
+
+| fixup | tree | what it fixes | skipped when |
+|---|---|---|---|
+| `spec-consecutive-blank-lines` | release | consecutive blank lines fail Photon's spec checker | no spec has them |
+| `openjdk-wsl2-build-flag` | release | openjdk's configure misdetects a WSL2 host; `--build=` overrides it | the host is not WSL2 |
+| `python3-pgo-test-generators` | release | python3's PGO training runs test_generators, which hangs on WSL2 | the spec already sets `PROFILE_TASK` |
+| `sssd-serial-make-install` | release | sssd's parallel `%make_install` races with itself | already serial |
+| `run-in-chroot-fd-255` | common | `run-in-chroot.sh` closes fd 255, bash's own terminal fd | already spares fd 255 |
+| `package-builder-inputs-at-info` | common | PackageBuilder lists each build's installed set (`tdnf list --installed -j`, "Listing final build inputs") but logs it only at debug. The fixup adds one `self.logger.info(response)` right after that listing, into the same per-build log (`LOGS/<spec>-<version>/build-<spec>-<version>.log`). Logging only: no build input changes. The package store files a build only with this record | `[skip] … already at info`; `[skip] … pattern not found` when the listing is not there exactly once, as PackageBuilder.py has it, and then the package store is off for the build |
+
+The package store keys the package builder's code as the build runs it: it
+opens in the make stage, after every injection, so a build that carries
+`package-builder-inputs-at-info` is keyed over the fixed PackageBuilder.py.
 
 ### Two trees, and why that matters
 

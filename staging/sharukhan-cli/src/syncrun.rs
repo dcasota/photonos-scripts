@@ -697,6 +697,7 @@ const SHARUKHAN_WRITES: &[&str] = &[
     "build-config.json",
     "common/data/mc_pkg_build_options.json",
     "support/package-builder/run-in-chroot.sh",
+    "support/package-builder/PackageBuilder.py",
     "SPECS/openjdk/",
     "SPECS/python3/python3.spec",
     "SPECS/sssd/sssd.spec",

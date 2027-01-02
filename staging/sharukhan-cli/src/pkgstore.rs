@@ -2406,7 +2406,7 @@ fn sandbox_installed(stage: &Path, p: &SpecPlan) -> Result<Vec<(String, String, 
     }
     found.ok_or_else(|| {
         format!(
-            "the package builder did not record the sandbox's installed set in {} (it logs `tdnf list --installed` only at loglevel debug)",
+            "the package builder did not record the sandbox's installed set in {} (at info it logs `tdnf list --installed` only with the package-builder-inputs-at-info fixup)",
             dir.display()
         )
     })
@@ -2857,7 +2857,7 @@ mod tests {
         fs::write(stage.join("images/sandboxBase.tsv"), text).unwrap();
     }
 
-    /// The package builder's own log of a build at loglevel debug, with the
+    /// The package builder's own log of a build (info, with the inputs fixup), with the
     /// sandbox's installed set (`tdnf list --installed -j`).
     fn build_log(stage: &Path, p: &SpecPlan, installed: &[(&str, &str)]) {
         fs::create_dir_all(p.logs_dir(stage)).unwrap();
@@ -2869,7 +2869,7 @@ mod tests {
         let text = format!(
             "2027-01-02 10:00:00,001 - INFO - {name} - Building package : {}\n\
 2027-01-02 10:00:01,002 - DEBUG - {name} - Container.runCmd(['tdnf', 'list', '--installed', '--disablerepo=*', '-j'], env={{}})\n\
-2027-01-02 10:00:01,500 - DEBUG - {name} - {}\n\
+2027-01-02 10:00:01,500 - INFO - {name} - {}\n\
 2027-01-02 10:00:02,000 - DEBUG - {name} - done\n",
             p.spec,
             serde_json::to_string_pretty(&list).unwrap()
