@@ -101,6 +101,8 @@ pub const FREE_SHARE_PCT: u64 = 15;
 /// Below this much free space (GB) on its filesystem nothing is filed: the
 /// gate's own build headroom.
 pub const MIN_FREE_GB: u64 = 60;
+/// Old primary metadata files kept in `.remote` besides the current one.
+pub const KEEP_REMOTE: usize = 2;
 /// The macros the package builder passes that differ between roots and runs.
 pub const VARIANT_MACROS: &[&str] = &["photon_subrelease", "photon_build_number", "phvcs"];
 
@@ -1037,10 +1039,17 @@ fn copy_verified(src: &Path, dst: &Path) -> Result<String, String> {
         ".{}.shk-tmp",
         dst.file_name().and_then(|n| n.to_str()).unwrap_or("rpm")
     ));
-    fs::copy(src, &tmp).map_err(|e| format!("copying {}: {e}", src.display()))?;
-    let h = sha256::file(&tmp)?;
-    fs::rename(&tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    Ok(h)
+    let r = (|| {
+        fs::copy(src, &tmp)
+            .map_err(|e| format!("copying {} to {}: {e}", src.display(), tmp.display()))?;
+        let h = sha256::file(&tmp)?;
+        fs::rename(&tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        Ok(h)
+    })();
+    if r.is_err() && tmp.is_file() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1055,28 +1064,40 @@ pub enum Lookup {
 }
 
 /// Place the entry stored under `inp` into the stage, or say why not.
+/// Why `inp` has no entry: the inputs that differ from the spec's newest
+/// one. Reads the store only; never writes the stage.
+pub fn explain_miss(root: &Path, spec: &str, inp: &Inputs) -> Vec<String> {
+    match spec_entries(root, spec).first() {
+        Some(prev) => {
+            let r = explain(
+                &fs::read_to_string(prev.join("inputs.tsv")).unwrap_or_default(),
+                &inp.text,
+            );
+            if r.is_empty() {
+                vec!["the newest stored entry has unreadable inputs".into()]
+            } else {
+                r
+            }
+        }
+        None => vec![format!("nothing stored for {spec} yet")],
+    }
+}
+
+/// Place the entry stored under `inp` into the stage, or say why not.
+///
+/// An entry is discarded only when the store shows it is bad: its inputs
+/// do not match its key, or a stored file does not match its manifest. A
+/// failure on the stage's side (no space, I/O, permissions) blocks this
+/// restore and keeps the entry. A failed restore takes out only the files it
+/// created; a file that was already there with the same bytes stays.
 pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Lookup {
     let _l = match lock(root, true) {
         Ok(l) => l,
-        Err(e) => return Lookup::Refused(e),
+        Err(e) => return Lookup::Blocked(e),
     };
     let dir = root.join(&plan.spec).join(&inp.key);
     let Ok(man_text) = fs::read_to_string(dir.join("manifest.tsv")) else {
-        let reasons = match spec_entries(root, &plan.spec).first() {
-            Some(prev) => {
-                let r = explain(
-                    &fs::read_to_string(prev.join("inputs.tsv")).unwrap_or_default(),
-                    &inp.text,
-                );
-                if r.is_empty() {
-                    vec!["the newest stored entry has unreadable inputs".into()]
-                } else {
-                    r
-                }
-            }
-            None => vec![format!("nothing stored for {} yet", plan.spec)],
-        };
-        return Lookup::Miss(reasons);
+        return Lookup::Miss(explain_miss(root, &plan.spec, inp));
     };
     let origin = fs::read_to_string(dir.join("origin.tsv"))
         .unwrap_or_default()
@@ -1085,11 +1106,14 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
         .unwrap_or("-")
         .to_string();
     let man = parse_manifest(&man_text);
-    if fs::read_to_string(dir.join("inputs.tsv")).ok().as_deref() != Some(inp.text.as_str()) {
-        drop(_l);
+    let bad = |why: String, l: fs::File| {
+        drop(l);
         let _x = lock(root, false);
         discard(&dir);
-        return Lookup::Refused("the entry's inputs do not match its key".into());
+        Lookup::Refused(why)
+    };
+    if fs::read_to_string(dir.join("inputs.tsv")).ok().as_deref() != Some(inp.text.as_str()) {
+        return bad("the entry's inputs do not match its key".into(), _l);
     }
     let rels: BTreeSet<&str> = man.iter().map(|(r, _)| r.as_str()).collect();
     if let Some(m) = plan.rpm_rels().iter().find(|r| !rels.contains(r.as_str())) {
@@ -1097,28 +1121,58 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
             "the entry lacks {m}, which the package builder looks for"
         ));
     }
+    // the stored files against their manifest: the only proof of a bad entry
+    for (rel, want) in &man {
+        match sha256::file(&dir.join("rpms").join(rel)) {
+            Ok(h) if h == *want => {}
+            Ok(h) => {
+                return bad(
+                    format!(
+                        "the stored {rel} reads as sha256 {} but was stored as {}",
+                        short(&h),
+                        short(want)
+                    ),
+                    _l,
+                )
+            }
+            Err(e) => return Lookup::Blocked(format!("the stored {rel} cannot be read ({e})")),
+        }
+    }
     let rpms = stage.join("RPMS");
     // A file already in the stage under the same name but with other bytes
     // would be replaced under metadata createrepo --update may keep: the
-    // build makes the package instead.
+    // build makes the package instead. One with the same bytes is kept as is.
+    let mut there: BTreeSet<String> = BTreeSet::new();
     for (rel, want) in &man {
         let dst = rpms.join(rel);
-        if dst.exists() && sha256::file(&dst).ok().as_deref() != Some(want.as_str()) {
-            return Lookup::Blocked(format!(
-                "the stage already holds {rel} with other bytes, and replacing it could leave its repository metadata stale"
-            ));
+        if dst.exists() {
+            if sha256::file(&dst).ok().as_deref() != Some(want.as_str()) {
+                return Lookup::Blocked(format!(
+                    "the stage already holds {rel} with other bytes, and replacing it could leave its repository metadata stale"
+                ));
+            }
+            there.insert(rel.clone());
         }
     }
-    let mut placed = Vec::new();
+    let mut placed: Vec<(String, String)> = Vec::new();
+    let mut created: Vec<String> = Vec::new();
     let mut fail = None;
     for (rel, want) in &man {
+        if there.contains(rel) {
+            placed.push((rel.clone(), want.clone()));
+            continue;
+        }
         let dst = rpms.join(rel);
         match copy_verified(&dir.join("rpms").join(rel), &dst) {
-            Ok(h) if h == *want => placed.push((rel.clone(), h)),
+            Ok(h) if h == *want => {
+                created.push(rel.clone());
+                placed.push((rel.clone(), h));
+            }
             Ok(h) => {
-                let _ = fs::remove_file(&dst);
+                // the stored file was sound a moment ago: the stage side failed
+                created.push(rel.clone());
                 fail = Some(format!(
-                    "{rel} reads as sha256 {} but was stored as {}",
+                    "{rel} reads as sha256 {} in the stage but {} in the store",
                     short(&h),
                     short(want)
                 ));
@@ -1130,24 +1184,23 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
             }
         }
     }
-    if let Some(why) = fail {
-        for (r, _) in &placed {
+    let undo = |created: &[String]| {
+        for r in created {
             let _ = fs::remove_file(rpms.join(r));
         }
-        drop(_l);
-        let _x = lock(root, false);
-        discard(&dir);
-        return Lookup::Refused(why);
+    };
+    if let Some(why) = fail {
+        undo(&created);
+        return Lookup::Blocked(format!("placing it failed ({why})"));
     }
     let mut prov = read_provenance(stage);
     for (r, h) in &placed {
         prov.insert(r.clone(), (h.clone(), inp.key.clone(), origin.clone()));
     }
     if let Err(e) = write_provenance(stage, &prov) {
-        // unrecorded files would count by their bytes, not the key: take them out
-        for (r, _) in &placed {
-            let _ = fs::remove_file(rpms.join(r));
-        }
+        // unrecorded files would count by their bytes, not the key: take out
+        // what this restore created
+        undo(&created);
         return Lookup::Blocked(format!("the provenance record cannot be written ({e})"));
     }
     // a reused entry is the newest one when old ones are pruned
@@ -1272,6 +1325,20 @@ pub fn max_gb_env() -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// As a make opens the store: prune it under its bound, when the free space
+/// is known. Unknown is not zero: a bound of 0 would empty the store.
+pub fn prune_on_open(
+    root: &Path,
+    free_gb: Option<u64>,
+    max_gb: Option<u64>,
+    say: &mut dyn FnMut(&str),
+) {
+    match free_gb {
+        Some(free) => prune_at_open(root, cap_bytes(max_gb, free), say),
+        None => say("  package store: not pruned, the free space of its filesystem cannot be read"),
+    }
+}
+
 /// Prune the whole store under its bound: as a make opens it, and after a
 /// filing pass.
 pub fn prune_at_open(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
@@ -1317,6 +1384,35 @@ fn prune_spec(root: &Path, spec: &str, say: &mut dyn FnMut(&str)) {
     }
 }
 
+/// The published metadata cache: the primary file the current repomd names
+/// stays, and at most [`KEEP_REMOTE`] of the newest others.
+pub fn prune_remote(cache: &Path, current: &Path) {
+    let mut old: Vec<(SystemTime, PathBuf)> = fs::read_dir(cache)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("primary-"))
+        })
+        .filter(|p| p != current)
+        .map(|p| {
+            (
+                p.metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH),
+                p,
+            )
+        })
+        .collect();
+    old.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in old.into_iter().skip(KEEP_REMOTE) {
+        let _ = fs::remove_file(p);
+    }
+}
+
 fn prune_bytes(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
     let mut all: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
     for e in fs::read_dir(root).into_iter().flatten().flatten() {
@@ -1334,7 +1430,13 @@ fn prune_bytes(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
             all.push((t, d, b));
         }
     }
-    let mut total: u64 = all.iter().map(|x| x.2).sum();
+    // the published metadata cache counts against the bound too
+    let remote: u64 = crate::build::find_files_rec(&root.join(".remote"), "", "")
+        .iter()
+        .filter_map(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    let mut total: u64 = all.iter().map(|x| x.2).sum::<u64>() + remote;
     all.sort_by_key(|e| e.0);
     for (_, d, b) in all {
         if total <= cap {
@@ -1423,6 +1525,7 @@ pub fn fetch_remote(cache: &Path, base: &str, snapshot_url: &str) -> Remote {
                 ".xml.gz"
             }
         ));
+        prune_remote(cache, &gz);
         if sha256::file(&gz).ok().as_deref() != Some(sha.as_str()) {
             let part = cache.join(format!(".part-{}", std::process::id()));
             curl(&format!("{}/{loc}", base.trim_end_matches('/')), &part)?;
@@ -1498,14 +1601,29 @@ fn origin(ctx: &KeyCtx) -> String {
 /// How long one make's lookups may take before the make builds the rest.
 pub const LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The headers of a stored entry's RPMs, when `inp` has one.
-fn peek(s: &mut Session, root: &Path, plan: &SpecPlan, inp: &Inputs) -> Option<Vec<Cand>> {
+/// What a stored entry holds for `inp`. Reads the store only.
+enum Peek {
+    /// the headers of its RPMs
+    Hit(Vec<Cand>),
+    /// no entry: why not, against the newest one
+    Miss(Vec<String>),
+    /// an entry whose RPM headers cannot be read
+    Unreadable(String),
+}
+
+fn peek(s: &mut Session, root: &Path, plan: &SpecPlan, inp: &Inputs) -> Peek {
     let dir = root.join(&plan.spec).join(&inp.key);
-    let man = parse_manifest(&fs::read_to_string(dir.join("manifest.tsv")).ok()?);
+    let Ok(text) = fs::read_to_string(dir.join("manifest.tsv")) else {
+        return Peek::Miss(explain_miss(root, &plan.spec, inp));
+    };
+    let man = parse_manifest(&text);
     let mut v = Vec::new();
     for (rel, _) in man {
         let p = dir.join("rpms").join(&rel);
-        let hdr = s.hdr(&p).ok()?;
+        let hdr = match s.hdr(&p) {
+            Ok(h) => h,
+            Err(e) => return Peek::Unreadable(format!("{rel}: {e}")),
+        };
         v.push(Cand {
             repo: Repo::Local,
             rel,
@@ -1514,7 +1632,7 @@ fn peek(s: &mut Session, root: &Path, plan: &SpecPlan, inp: &Inputs) -> Option<V
             path: Some(p),
         });
     }
-    Some(v)
+    Peek::Hit(v)
 }
 
 /// Before a make: every unbuilt spec of `plan` whose closure resolves and
@@ -1636,21 +1754,23 @@ pub fn lookup_within(
         let mut hits: Vec<(usize, Computed, Vec<Cand>)> = Vec::new();
         for (i, c) in ready {
             settled.insert(id(&plan[i]));
-            match peek(s, env.store, &plan[i], &c.inputs) {
-                Some(cands) => hits.push((i, c, cands)),
-                None => {
-                    let p = &plan[i];
-                    let key = short(&c.inputs.key).to_string();
-                    if let Lookup::Miss(why) = restore(env.store, p, &c.inputs, env.stage) {
-                        say(&format!("  package store: no {}-{} stored under key {key}; the build makes it, because:", p.spec, p.version));
-                        for w in why.iter().take(8) {
-                            say(&format!("    - {w}"));
-                        }
-                        if why.len() > 8 {
-                            say(&format!("    - and {} more input(s)", why.len() - 8));
-                        }
+            let p = &plan[i];
+            let key = short(&c.inputs.key).to_string();
+            match peek(s, env.store, p, &c.inputs) {
+                Peek::Hit(cands) => hits.push((i, c, cands)),
+                Peek::Miss(why) => {
+                    say(&format!("  package store: no {}-{} stored under key {key}; the build makes it, because:", p.spec, p.version));
+                    for w in why.iter().take(8) {
+                        say(&format!("    - {w}"));
+                    }
+                    if why.len() > 8 {
+                        say(&format!("    - and {} more input(s)", why.len() - 8));
                     }
                 }
+                Peek::Unreadable(why) => say(&format!(
+                    "  package store: {}-{} not reused (key {key}): the stored RPM headers cannot be read ({why}); the build makes it",
+                    p.spec, p.version
+                )),
             }
         }
         // A hit whose closure, with every hit's RPMs in the stage, would take
@@ -3091,6 +3211,253 @@ mod tests {
         assert!(
             log.iter().any(|l| l.contains("lookups stopped after")),
             "{log:?}"
+        );
+    }
+
+    /// Obstruct the stage-side temp file of `rel`: its copy fails (EISDIR),
+    /// as a full disk or an I/O error would.
+    fn obstruct(stage: &Path, file: &str) -> PathBuf {
+        let p = stage.join(format!("RPMS/x86_64/.{file}.shk-tmp"));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn lookup_b(
+        store: &Path,
+        tree: &Path,
+        stage: &Path,
+    ) -> (Vec<String>, Vec<String>, Vec<SpecPlan>) {
+        let mut s = Session::default();
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let c = ctx("b");
+        let none = BTreeMap::new();
+        let env = Env {
+            store,
+            stage,
+            ctx: &c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut plan = plans(tree);
+        let mut log = Vec::new();
+        let reused = lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+        (reused, log, plan)
+    }
+
+    #[test]
+    fn a_stage_side_failure_keeps_the_entry_and_a_later_lookup_hits() {
+        let t = tmp("dstfail");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let o = obstruct(&sb, "lib-devel-1-1.ph5.x86_64.rpm");
+        let (reused, log, _) = lookup_b(&store, &tb, &sb);
+        assert!(reused.is_empty(), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains("lib-1-1.ph5 not reused") && l.contains("placing it failed")),
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|l| l.contains("REFUSED")), "{log:?}");
+        assert!(
+            !sb.join("RPMS/x86_64/lib-1-1.ph5.x86_64.rpm").exists(),
+            "what it created is taken out"
+        );
+        assert_eq!(
+            spec_entries(&store, "lib").len(),
+            1,
+            "a good entry survives a stage-side failure"
+        );
+        fs::remove_dir(&o).unwrap();
+        let (reused, log, _) = lookup_b(&store, &tb, &sb);
+        assert_eq!(reused, vec!["lib", "app"], "{log:?}");
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_a_file_that_was_already_there() {
+        let t = tmp("keepthere");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        // b already holds lib's main RPM, with the stored bytes
+        let entry = spec_entries(&store, "lib")[0].clone();
+        let foo = sb.join("RPMS/x86_64/lib-1-1.ph5.x86_64.rpm");
+        fs::copy(entry.join("rpms/x86_64/lib-1-1.ph5.x86_64.rpm"), &foo).unwrap();
+        obstruct(&sb, "lib-devel-1-1.ph5.x86_64.rpm");
+        let (reused, log, _) = lookup_b(&store, &tb, &sb);
+        assert!(reused.is_empty(), "{log:?}");
+        assert!(foo.is_file(), "the file that was there stays: {log:?}");
+        assert!(!sb.join("RPMS/x86_64/lib-devel-1-1.ph5.x86_64.rpm").exists());
+    }
+
+    #[test]
+    fn an_entry_whose_headers_cannot_be_read_leaves_the_stage_untouched() {
+        let t = tmp("peekbad");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        // the stored RPM is no RPM, but its manifest line matches it
+        let entry = spec_entries(&store, "lib")[0].clone();
+        let f = entry.join("rpms/x86_64/lib-1-1.ph5.x86_64.rpm");
+        fs::remove_file(&f).unwrap();
+        fs::write(&f, b"junk").unwrap();
+        let man = fs::read_to_string(entry.join("manifest.tsv")).unwrap();
+        let man: String = man
+            .lines()
+            .map(|l| {
+                if l.starts_with("x86_64/lib-1-1") {
+                    format!(
+                        "x86_64/lib-1-1.ph5.x86_64.rpm\t{}\n",
+                        sha256::bytes(b"junk")
+                    )
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        fs::write(entry.join("manifest.tsv"), man).unwrap();
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let before: Vec<PathBuf> = crate::build::find_files_rec(&sb, "", "");
+        let (reused, log, _) = lookup_b(&store, &tb, &sb);
+        assert!(reused.is_empty(), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains("the stored RPM headers cannot be read")),
+            "{log:?}"
+        );
+        assert_eq!(
+            crate::build::find_files_rec(&sb, "", ""),
+            before,
+            "the stage is unchanged"
+        );
+    }
+
+    #[test]
+    fn unknown_free_space_at_open_deletes_nothing() {
+        let t = tmp("unknownfree");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        fs::remove_dir_all(sa.join("RPMS")).unwrap(); // the entries now hold bytes of their own
+        let mut log = Vec::new();
+        prune_on_open(&store, None, None, &mut |l| log.push(l.to_string()));
+        assert_eq!(spec_entries(&store, "lib").len(), 1, "{log:?}");
+        assert_eq!(spec_entries(&store, "app").len(), 1);
+        assert!(
+            log.iter().any(|l| l.contains("not pruned, the free space")),
+            "{log:?}"
+        );
+        // known and tiny: it prunes
+        prune_on_open(&store, Some(0), None, &mut |_| {});
+        assert!(spec_entries(&store, "lib").is_empty());
+    }
+
+    #[test]
+    fn old_primary_metadata_is_pruned_and_the_current_stays() {
+        let t = tmp("remote");
+        let cache = t.0.join("store/.remote");
+        fs::create_dir_all(&cache).unwrap();
+        let base = SystemTime::now() - std::time::Duration::from_secs(1000);
+        let mut paths = Vec::new();
+        for i in 0..6 {
+            let p = cache.join(format!("primary-{i:064}.xml.gz"));
+            fs::write(&p, vec![0u8; 1000]).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(i * 10))
+                .unwrap();
+            paths.push(p);
+        }
+        let other = cache.join("keep-me.txt");
+        fs::write(&other, "x").unwrap();
+        // the current one is the oldest
+        prune_remote(&cache, &paths[0]);
+        let left: Vec<bool> = paths.iter().map(|p| p.exists()).collect();
+        assert_eq!(
+            left,
+            vec![true, false, false, false, true, true],
+            "the current one and the 2 newest others"
+        );
+        assert!(other.exists());
+        // and the cache counts against the store's bound: an entry that
+        // fits alone goes once the cache is counted
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        fs::remove_dir_all(sa.join("RPMS")).unwrap();
+        let own: u64 = ["lib", "app"]
+            .iter()
+            .flat_map(|s| spec_entries(&store, s))
+            .map(|d| own_bytes(&d))
+            .sum();
+        assert!(own > 0);
+        let cache_bytes = 3 * 1000 + 1;
+        let mut log = Vec::new();
+        prune_at_open(&store, own + cache_bytes, &mut |l| log.push(l.to_string()));
+        assert_eq!(
+            spec_entries(&store, "lib").len() + spec_entries(&store, "app").len(),
+            2,
+            "fits with the cache: {log:?}"
+        );
+        prune_at_open(&store, own + cache_bytes - 2, &mut |l| {
+            log.push(l.to_string())
+        });
+        assert!(
+            spec_entries(&store, "lib").len() + spec_entries(&store, "app").len() < 2,
+            "the cache's bytes count: {log:?}"
         );
     }
 

@@ -4123,27 +4123,60 @@ fn json_file(p: &Path) -> serde_json::Value {
     fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
 }
 
+/// build.py's merge: the release config's parameters over the common ones.
+fn merged_params(common: &serde_json::Value, release: &serde_json::Value) -> serde_json::Value {
+    let mut merged = common.clone();
+    if let (Some(m), Some(r)) = (merged.as_object_mut(), release.as_object()) {
+        for (k, v) in r {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
 /// The package builder's own code, as it reaches a package build: every file
-/// of support/package-builder (no byte-code caches, no tests), the files it
-/// copies into each sandbox, and the toolchain lists.
+/// of support/package-builder (no byte-code caches, no tests), what it
+/// copies into each sandbox (`copy-to-sandbox` of the merged parameters:
+/// a file by its bytes, a directory by its sorted relative paths and their
+/// bytes; relative to the common tree, or absolute as it is), and the
+/// toolchain lists. None only when one of them cannot be read.
 fn builder_code_hash(common: &Path, params: &serde_json::Value) -> Option<String> {
     let pb = common.join("support/package-builder");
-    let mut files: Vec<PathBuf> = crate::build::find_files_rec(&pb, "", "")
+    let mut files: Vec<(String, PathBuf)> = crate::build::find_files_rec(&pb, "", "")
         .into_iter()
-        .filter(|f| {
-            let r = f.strip_prefix(&pb).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-            !r.contains("__pycache__") && !r.ends_with(".pyc") && !r.starts_with("tests/")
+        .filter_map(|f| {
+            let r = f.strip_prefix(common).ok()?.to_string_lossy().into_owned();
+            let in_pb = f.strip_prefix(&pb).ok()?.to_string_lossy().into_owned();
+            (!in_pb.contains("__pycache__") && !in_pb.ends_with(".pyc") && !in_pb.starts_with("tests/")).then_some((r, f))
         })
         .collect();
     if let Some(m) = params["copy-to-sandbox"].as_object() {
-        files.extend(m.values().filter_map(|v| v["src"].as_str()).map(|s| common.join(s)));
+        for v in m.values() {
+            let src = v["src"].as_str()?;
+            let p = if Path::new(src).is_absolute() { PathBuf::from(src) } else { common.join(src) };
+            let md = fs::metadata(&p).ok()?;
+            if md.is_dir() {
+                let mut inner: Vec<PathBuf> = crate::build::find_files_rec(&p, "", "");
+                inner.sort();
+                if inner.is_empty() {
+                    files.push((format!("{src}/"), PathBuf::new()));
+                }
+                for f in inner {
+                    let rel = f.strip_prefix(&p).ok()?.to_string_lossy().into_owned();
+                    files.push((format!("{src}/{rel}"), f));
+                }
+            } else {
+                files.push((src.to_string(), p));
+            }
+        }
     }
-    files.push(common.join("common/data/builder-pkg-preq.json"));
+    files.push(("common/data/builder-pkg-preq.json".into(), common.join("common/data/builder-pkg-preq.json")));
     files.sort();
+    files.dedup();
     let mut acc = String::new();
-    for f in &files {
-        let rel = f.strip_prefix(common).ok()?.to_string_lossy().into_owned();
-        acc.push_str(&format!("{rel}\t{}\n", sha256::file(f).ok()?));
+    for (label, f) in &files {
+        let h = if f.as_os_str().is_empty() { "empty-dir".to_string() } else { sha256::file(f).ok()? };
+        acc.push_str(&format!("{label}\t{h}\n"));
     }
     Some(sha256::bytes(acc.as_bytes()))
 }
@@ -4199,7 +4232,7 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
     if let Some(m) = rparams.as_object_mut() {
         m.remove("photon-subrelease");
     }
-    let Some(builder_code) = builder_code_hash(&common, cp) else {
+    let Some(builder_code) = builder_code_hash(&common, &merged_params(cp, rp)) else {
         c.say("  package store: not used - the package builder's code cannot be read");
         return None;
     };
@@ -4230,10 +4263,8 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         run_label: std::env::var("SHARUKHAN_JOB").unwrap_or_else(|_| "-".into()),
     };
     let store = crate::pkgstore::store_root(&crate::config::Config::load().work, &c.spec.release);
-    let free = store_free_gb(&store);
-    let cap = crate::pkgstore::cap_bytes(crate::pkgstore::max_gb_env(), free.unwrap_or(0));
     let mut lines = Vec::new();
-    crate::pkgstore::prune_at_open(&store, cap, &mut |l| lines.push(l.to_string()));
+    crate::pkgstore::prune_on_open(&store, store_free_gb(&store), crate::pkgstore::max_gb_env(), &mut |l| lines.push(l.to_string()));
     for l in lines {
         c.say(&l);
     }
@@ -5164,6 +5195,47 @@ fn subrelease_enter(c: &mut Ctx, stage: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// What reaches each sandbox is keyed wherever it lives: a directory by
+    /// its files, an absolute path as it is, the release config's list over
+    /// the common one; only an unreadable entry gives no key.
+    #[test]
+    fn the_sandbox_copies_are_keyed_as_files_directories_and_absolute_paths() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-sandboxcopy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let common = t.join("common");
+        std::fs::create_dir_all(common.join("support/package-builder")).unwrap();
+        std::fs::create_dir_all(common.join("common/data")).unwrap();
+        std::fs::write(common.join("support/package-builder/constants.py"), "x").unwrap();
+        std::fs::write(common.join("common/data/builder-pkg-preq.json"), "{}").unwrap();
+        std::fs::create_dir_all(common.join("tools/dir/sub")).unwrap();
+        std::fs::write(common.join("tools/dir/a"), "a").unwrap();
+        std::fs::write(common.join("tools/dir/sub/b"), "b").unwrap();
+        let abs = t.join("elsewhere/helper.sh");
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, "1").unwrap();
+        let cp = serde_json::json!({"copy-to-sandbox": {"d": {"src": "tools/dir"}, "h": {"src": abs.to_str().unwrap()}}});
+        let base = builder_code_hash(&common, &merged_params(&cp, &serde_json::json!({}))).expect("a directory and an absolute path are keyed");
+        // a file inside the directory
+        std::fs::write(common.join("tools/dir/sub/b"), "B").unwrap();
+        let dir_changed = builder_code_hash(&common, &cp).unwrap();
+        assert_ne!(dir_changed, base);
+        // the absolute file
+        std::fs::write(&abs, "2").unwrap();
+        let abs_changed = builder_code_hash(&common, &cp).unwrap();
+        assert_ne!(abs_changed, dir_changed);
+        // the release config's list replaces the common one
+        std::fs::write(common.join("tools/other"), "o").unwrap();
+        let rp = serde_json::json!({"copy-to-sandbox": {"o": {"src": "tools/other"}}});
+        let over = builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap();
+        assert_ne!(over, abs_changed);
+        std::fs::write(common.join("tools/other"), "O").unwrap();
+        assert_ne!(builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap(), over, "the override's file is what is keyed");
+        // unreadable: no key
+        let gone = serde_json::json!({"copy-to-sandbox": {"x": {"src": "tools/missing"}}});
+        assert!(builder_code_hash(&common, &gone).is_none());
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     /// The plan driver over a stand-in package builder: what it reports
     /// for a build config, a release override and make variables.
