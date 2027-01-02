@@ -256,6 +256,11 @@ pub mod testing {
     }
 
     pub fn bytes(s: &Spec) -> Vec<u8> {
+        bytes_recommending(s, &[])
+    }
+
+    /// [`bytes`], with weak dependencies (Recommends).
+    pub fn bytes_recommending(s: &Spec, recommends: &[&str]) -> Vec<u8> {
         let mut lead = vec![0u8; 96];
         lead[..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
         let mut out = lead;
@@ -274,7 +279,11 @@ pub mod testing {
         }
         let mut prov: Vec<&str> = vec![s.name];
         prov.extend_from_slice(s.provides);
-        for (tag, v) in [(TAG_PROVIDENAME, &prov[..]), (TAG_REQUIRENAME, s.requires)] {
+        for (tag, v) in [
+            (TAG_PROVIDENAME, &prov[..]),
+            (TAG_REQUIRENAME, s.requires),
+            (TAG_RECOMMENDNAME, recommends),
+        ] {
             let (b, n) = strs(v);
             if n > 0 {
                 e.push((tag, TYPE_STRING_ARRAY, b, n));

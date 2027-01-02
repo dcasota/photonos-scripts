@@ -3982,6 +3982,10 @@ restored from the kernel store or left by an earlier phase A",
                 continue;
             }
         }
+        if let Some(ps) = pkgstore.as_mut() {
+            let names = image_make_targets(&c.spec.tree(Tree::Common), c.spec.img);
+            pkgstore_lookup(c, ps, &release, &stage, &names);
+        }
         let img = format!("IMG_NAME={}", c.spec.img.as_str());
         let mut args: Vec<&str> = vec!["make", &jflag, target];
         if target == "image" {
@@ -4078,6 +4082,31 @@ struct PkgStore {
     repo_url: String,
     snapshot_url: String,
     filed: std::collections::BTreeSet<String>,
+    /// the parameters read from the config files; the plan driver's
+    /// effective ones (the make variables included) are hashed over them
+    base_params: String,
+    /// where the plan driver's package-builder logs go: outside the stage,
+    /// so a lookup is never mistaken for build progress (count_newer)
+    plan_logs: PathBuf,
+}
+
+/// Whether the build runs the packages' %check (build.py: the build
+/// config's rpm-check-flag, or the make variable RPMCHECK). Those builds
+/// differ by more than a macro, and their results are not shared.
+fn rpm_check_on(common_params: &serde_json::Value, release_params: &serde_json::Value, env: Option<&str>) -> bool {
+    let truthy = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "y" | "yes" | "t" | "true" | "on" | "enable_stop_on_error");
+    let flag = |v: &serde_json::Value| match v {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(s) => truthy(s),
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    };
+    if let Some(e) = env.filter(|e| !e.is_empty()) {
+        if truthy(e) {
+            return true;
+        }
+    }
+    flag(&release_params["rpm-check-flag"]) || flag(&common_params["rpm-check-flag"])
 }
 
 fn json_file(p: &Path) -> serde_json::Value {
@@ -4117,6 +4146,15 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
     if !crate::pkgstore::enabled_env() {
         c.say("  package store: off (SHARUKHAN_PKG_STORE)");
         return None;
+    }
+    {
+        let common = c.spec.tree(Tree::Common);
+        let cp = json_file(&common.join("build-config.json"));
+        let rp = json_file(&release.join("build-config.json"));
+        if rpm_check_on(&cp["photon-build-param"], &rp["photon-build-param"], std::env::var("RPMCHECK").ok().as_deref()) {
+            c.say("  package store off: rpm check mode");
+            return None;
+        }
     }
     if !matches!(crate::builder::mode(), Ok(crate::builder::Mode::Container)) {
         c.say("  package store: not used - the builder is the host, which has no image digest to key builds on");
@@ -4170,20 +4208,22 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
     let release_version = s(&rp["photon-release-version"]);
     let sub = s(&rp["photon-subrelease"]);
     let url = |u: &str| u.replace("$releasever", &release_version).replace("$basearch", &arch).replace("SUBRELEASE", &sub);
+    let base_params = sha256::bytes(format!("{params}\n{rparams}").as_bytes());
+    let root_label = c.spec.base_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.spec.base_dir.display().to_string());
+    let plan_logs = crate::config::Config::load().build_log_dir.join("pkg-store-plan").join(&root_label);
     let ctx = crate::pkgstore::KeyCtx {
         arch: arch.clone(),
-        dist: s(&rp["photon-dist-tag"]),
-        release_version: release_version.clone(),
-        with_check: "0".into(),
+        // set from the plan driver before every lookup (pkgstore_plan)
+        macros: Default::default(),
         variant: [("photon_subrelease", sub.clone()), ("photon_build_number", bn.clone()), ("phvcs", format!("{bn};{cbn}"))]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
         build_options,
-        build_params: sha256::bytes(format!("{params}\n{rparams}").as_bytes()),
+        build_params: base_params.clone(),
         builder_code,
         builder_image,
-        root_label: c.spec.base_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.spec.base_dir.display().to_string()),
+        root_label,
         run_label: std::env::var("SHARUKHAN_JOB").unwrap_or_else(|_| "-".into()),
     };
     let store = crate::pkgstore::store_root(&crate::config::Config::load().work, &c.spec.release);
@@ -4195,6 +4235,8 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         repo_url: url(cp["package-repo-url"].as_str().unwrap_or("")),
         snapshot_url: url(cp["package-repo-snapshot-file-url"].as_str().unwrap_or("")),
         filed: Default::default(),
+        base_params,
+        plan_logs,
     })
 }
 
@@ -4207,17 +4249,31 @@ fn pkgstore_excluded(c: &Ctx, plan: &[crate::pkgstore::SpecPlan]) -> std::collec
         .collect()
 }
 
-/// The package builder's plan for `names`, and the toolchain every sandbox installs.
-fn pkgstore_plan(c: &mut Ctx, release: &Path, stage: &Path, names: &[String], expand: bool) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<String>)> {
+/// The package builder's plan for `names`, with the toolchain every sandbox
+/// installs; sets the key's macros and parameters from what the builder
+/// itself reads. None, said why, when the plan cannot be read or names a
+/// mode the store cannot key.
+fn pkgstore_plan(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, names: &[String], expand: bool) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<String>)> {
     let common = c.spec.tree(Tree::Common);
     let inputs = crate::specdata::Inputs::from_trees(&common, release.join("build-config.json"));
-    match crate::specdata::build_plan(&inputs, &release.join("SPECS"), &stage.join("RPMS"), names, expand, &stage.join("sharukhan-pkg-plan")) {
-        Ok(p) => Some(p),
+    let out = match crate::specdata::build_plan(&inputs, &release.join("SPECS"), &stage.join("RPMS"), names, expand, &ps.plan_logs) {
+        Ok(p) => p,
         Err(e) => {
             c.say(&format!("  package store: the package builder's plan cannot be read ({e}); not used for this make"));
-            None
+            return None;
         }
+    };
+    if !out.off.is_empty() {
+        c.say(&format!("  package store off: {}", out.off.join("; ")));
+        return None;
     }
+    if out.macros.is_empty() {
+        c.say("  package store: the package builder's macros cannot be read; not used for this make");
+        return None;
+    }
+    ps.ctx.macros = out.macros;
+    ps.ctx.build_params = sha256::bytes(format!("{}\n{}", ps.base_params, out.params.join("\n")).as_bytes());
+    Some((out.plans, out.tc))
 }
 
 fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::SpecPlan]) -> crate::pkgstore::Remote {
@@ -4239,7 +4295,7 @@ fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::Spec
 /// Before a pre-build `make <targets>`: reuse what the store holds for the
 /// specs that make would build.
 fn pkgstore_lookup(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, targets: &[String]) {
-    let Some((mut plan, tc)) = pkgstore_plan(c, release, stage, targets, true) else { return };
+    let Some((mut plan, tc)) = pkgstore_plan(c, ps, release, stage, targets, true) else { return };
     if !plan.iter().any(|p| p.unbuilt) {
         return;
     }
@@ -4277,7 +4333,7 @@ fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, m
     let mut names: Vec<(std::time::SystemTime, String)> = first.into_iter().map(|(n, t)| (t, n)).collect();
     names.sort();
     let names: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
-    let Some((plan, tc)) = pkgstore_plan(c, release, stage, &names, false) else { return };
+    let Some((plan, tc)) = pkgstore_plan(c, ps, release, stage, &names, false) else { return };
     // describe lists each spec's versions; keep the built ones, in that order
     let mut ordered = Vec::new();
     for n in &names {
@@ -4305,6 +4361,30 @@ fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, m
 /// at the spec's NEVR is already in the stage, without building anything. A
 /// package list exists to get a fresh build, so a 0 with no fresh RPM is an
 /// error, never a pass.
+/// What the image make builds, as the plan driver names it (`@image` first:
+/// the extra packages are left out, as build.py does): the image's
+/// package lists (build.py's buildPackagesInJson), or every spec
+/// (buildPackagesForAllSpecs) for the full ISO.
+fn image_make_targets(common: &Path, img: ImgType) -> Vec<String> {
+    let lists = image_package_lists(common, img);
+    if lists.is_empty() {
+        return vec!["@image".to_string(), "@all".to_string()];
+    }
+    let arch = format!("packages_{}", std::env::consts::ARCH);
+    let mut out: Vec<String> = vec!["@image".to_string()];
+    for l in lists {
+        let v = json_file(&l);
+        for key in ["packages", arch.as_str()] {
+            for n in v[key].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+                if !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The package lists build.py builds for `img` before it runs poi. The full
 /// ISO builds every spec, so nothing it needs can be left unbuilt.
 fn image_package_lists(common: &Path, img: ImgType) -> Vec<PathBuf> {
@@ -4557,6 +4637,10 @@ fn count_newer(roots: &[&Path], marker: &Path) -> u64 {
     for r in roots {
         // Sandboxes are not progress, and a failed one keeps /proc mounted.
         for p in crate::build::find_files_rec_skipping(r, "", "", &["photonroot"]) {
+            // the package store's record of where stage RPMs came from
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(crate::pkgstore::PROVENANCE)) {
+                continue;
+            }
             if let Ok(t) = p.metadata().and_then(|x| x.modified()) {
                 if t > m {
                     n += 1;
@@ -5013,6 +5097,62 @@ fn subrelease_enter(c: &mut Ctx, stage: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The store's own files never count as build progress: an instantly
+    /// failing pre-build still shows zero new output and stops after two
+    /// identical attempts. The plan driver's logs are not in the stage at
+    /// all, and the provenance record is skipped.
+    #[test]
+    fn the_package_stores_files_are_not_build_progress() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-progress-{}", std::process::id()));
+        let stage = t.join("5.0/stage");
+        let common_stage = t.join("common/stage");
+        std::fs::create_dir_all(stage.join("RPMS/x86_64")).unwrap();
+        std::fs::create_dir_all(&common_stage).unwrap();
+        let marker = stage.join(".sharukhan-iso-marker");
+        std::fs::write(&marker, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // what a lookup writes in the stage: the provenance record (and its temp file)
+        std::fs::write(stage.join(crate::pkgstore::PROVENANCE), "x\n").unwrap();
+        std::fs::write(stage.join(format!("{}.tmp", crate::pkgstore::PROVENANCE)), "x\n").unwrap();
+        for attempt in 1..=2 {
+            assert_eq!(count_newer(&[&stage, &common_stage], &marker), 0, "attempt {attempt}");
+        }
+        // a real output still counts
+        std::fs::write(stage.join("RPMS/x86_64/a-1-1.ph5.x86_64.rpm"), "rpm").unwrap();
+        assert_eq!(count_newer(&[&stage, &common_stage], &marker), 1);
+        // the plan driver's log dir is the build log dir's, never the stage's
+        let logs = crate::config::Config::load().build_log_dir.join("pkg-store-plan").join("sr91-root");
+        assert!(!logs.starts_with(&stage) && !logs.starts_with(&common_stage));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn rpm_check_mode_turns_the_store_off() {
+        let off = serde_json::json!({});
+        assert!(!rpm_check_on(&off, &off, None));
+        assert!(!rpm_check_on(&off, &off, Some("")));
+        assert!(!rpm_check_on(&serde_json::json!({"rpm-check-flag": false}), &off, Some("0")));
+        assert!(rpm_check_on(&serde_json::json!({"rpm-check-flag": true}), &off, None));
+        assert!(rpm_check_on(&off, &serde_json::json!({"rpm-check-flag": "true"}), None));
+        assert!(rpm_check_on(&off, &off, Some("1")));
+        assert!(rpm_check_on(&off, &off, Some("enable_stop_on_error")));
+    }
+
+    /// The image make's own builds are looked up before it starts: the
+    /// image's package lists, or every spec for the full ISO.
+    #[test]
+    fn the_image_make_is_looked_up_over_what_it_builds() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-imgtargets-{}", std::process::id()));
+        let data = t.join("common/data");
+        std::fs::create_dir_all(&data).unwrap();
+        let arch = format!("packages_{}", std::env::consts::ARCH);
+        std::fs::write(data.join("packages_minimal.json"), serde_json::json!({"packages": ["bash", "llvm"], arch.clone(): ["grub2-efi"], "packages_other": ["nope"]}).to_string()).unwrap();
+        std::fs::write(data.join("packages_installer_initrd.json"), serde_json::json!({"packages": ["llvm", "initramfs"]}).to_string()).unwrap();
+        assert_eq!(image_make_targets(&t, ImgType::MinimalIso), vec!["@image", "bash", "llvm", "grub2-efi", "initramfs"]);
+        assert_eq!(image_make_targets(&t, ImgType::Iso), vec!["@image", "@all"]);
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     /// A retried make must not destroy the evidence of the attempt it retries:
     /// the failed (and the unfinished) packages' logs are kept, the built ones

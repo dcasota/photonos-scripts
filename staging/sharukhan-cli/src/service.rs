@@ -107,6 +107,8 @@ pub const SETTINGS: &[&str] = &[
     "PHOTON_KERNEL_TREE",
     "PHOTON_TREE",
     "POI_TREE",
+    // photon's make variable for %check builds; the package store is off under it
+    "RPMCHECK",
     "SERIAL_LOG_PREFIX",
     "SHARUKHAN_CHECK_PRS",
     "SHARUKHAN_DB",
@@ -811,6 +813,7 @@ mod tests {
             "SHARUKHAN_LIVE_BUILD_ROOT",
             "SHARUKHAN_LIVE_REPO",
             "SHARUKHAN_LIVE_SPECS",
+            "SHARUKHAN_LIVE_IMAGE",
             // set by a job for the processes it starts, never by a person
             "SHARUKHAN_JOB",
             // the operator's own ssh for git, only asked whether it is set

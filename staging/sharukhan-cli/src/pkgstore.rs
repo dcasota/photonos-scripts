@@ -612,13 +612,27 @@ impl SpecPlan {
     }
 }
 
+/// What the plan driver reads for one make.
+#[derive(Debug, Clone, Default)]
+pub struct PlanOut {
+    pub plans: Vec<SpecPlan>,
+    /// what every sandbox installs: the toolchain and the optional toolchain
+    pub tc: Vec<String>,
+    /// every macro the package builder passes to rpmbuild
+    pub macros: BTreeMap<String, String>,
+    /// the effective build parameters, `name json`
+    pub params: Vec<String>,
+    /// why the store cannot key this make at all
+    pub off: Vec<String>,
+}
+
 /// The inputs every package of one build shares.
 #[derive(Debug, Clone, Default)]
 pub struct KeyCtx {
     pub arch: String,
-    pub dist: String,
-    pub release_version: String,
-    pub with_check: String,
+    /// every macro the builder passes (the plan driver's), keyed always;
+    /// [`VARIANT_MACROS`] among them only as `variant` says
+    pub macros: BTreeMap<String, String>,
     /// values of [`VARIANT_MACROS`]
     pub variant: BTreeMap<String, String>,
     /// canonical JSON of each spec's pkg-build-options entry
@@ -798,10 +812,12 @@ pub fn compute(s: &mut Session, plan: &SpecPlan, view: &View) -> Result<Computed
         format!("stage\t{}", plan.stage.as_str()),
         format!("arch\t{}", ctx.arch),
         format!("specdir\t{dir_hash}"),
-        format!("macro:dist\t{}", ctx.dist),
-        format!("macro:photon_release_version\t{}", ctx.release_version),
-        format!("macro:with_check\t{}", ctx.with_check),
     ];
+    for (k, v) in &ctx.macros {
+        if !VARIANT_MACROS.contains(&k.as_str()) {
+            lines.push(format!("macro:{k}\t{v}"));
+        }
+    }
     for m in VARIANT_MACROS {
         let v = if reads.contains(*m) {
             ctx.variant.get(*m).cloned().unwrap_or_else(|| "-".into())
@@ -816,6 +832,15 @@ pub fn compute(s: &mut Session, plan: &SpecPlan, view: &View) -> Result<Computed
             .get(&plan.spec)
             .map(String::as_str)
             .unwrap_or("-")
+    ));
+    // what every sandbox installs, by name: a list change is a key change even
+    // before the closure shows it
+    let mut tc: Vec<&String> = view.tc.iter().collect();
+    tc.sort();
+    tc.dedup();
+    lines.push(format!(
+        "toolchain\t{}",
+        tc.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")
     ));
     lines.push(format!("buildparams\t{}", ctx.build_params));
     lines.push(format!("buildercode\t{}", ctx.builder_code));
@@ -854,6 +879,7 @@ pub fn explain(stored: &str, now: &str) -> Vec<String> {
             "buildparams" => "the common build parameters".into(),
             "buildercode" => "the package builder's code".into(),
             "builder" => "the builder image digest".into(),
+            "toolchain" => "the toolchain every sandbox installs (builder-pkg-preq.json)".into(),
             k if k.starts_with("macro:") => format!("the rpmbuild macro {}", &k[6..]),
             k if k.starts_with("in:") => format!("the build root RPM {}", &k[3..]),
             k => k.to_string(),
@@ -937,7 +963,10 @@ pub enum Lookup {
     /// the files placed (rel under stage/RPMS), and the origin
     Reused(Vec<String>, String),
     Miss(Vec<String>),
+    /// the entry is bad and was discarded
     Refused(String),
+    /// the entry is fine but cannot be placed here; it is kept
+    Blocked(String),
 }
 
 /// Place the entry stored under `inp` into the stage, or say why not.
@@ -984,6 +1013,17 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
         ));
     }
     let rpms = stage.join("RPMS");
+    // A file already in the stage under the same name but with other bytes
+    // would be replaced under metadata createrepo --update may keep: the
+    // build makes the package instead.
+    for (rel, want) in &man {
+        let dst = rpms.join(rel);
+        if dst.exists() && sha256::file(&dst).ok().as_deref() != Some(want.as_str()) {
+            return Lookup::Blocked(format!(
+                "the stage already holds {rel} with other bytes, and replacing it could leave its repository metadata stale"
+            ));
+        }
+    }
     let mut placed = Vec::new();
     let mut fail = None;
     for (rel, want) in &man {
@@ -1368,15 +1408,23 @@ pub fn lookup_all(
                     continue;
                 }
             };
+            // A requirement nothing provides yet may be what this make builds
+            // under another name: the spec waits, and builds if it still does.
+            if !c.unresolved.is_empty() {
+                let u: Vec<&str> = c.unresolved.iter().take(3).map(String::as_str).collect();
+                waiting.push(format!(
+                    "{} (needs {}, which nothing in its build root provides)",
+                    p.spec,
+                    u.join(", ")
+                ));
+                continue;
+            }
             let feeds: Vec<&str> = plan
                 .iter()
                 .filter(|o| o.unbuilt && o.spec != p.spec)
                 .filter(|o| {
                     o.rpms.iter().any(|(n, _)| {
-                        c.closure_names.contains(n)
-                            || c.unresolved.contains(n)
-                            || p.brs.contains(n)
-                            || env.tc.contains(n)
+                        c.closure_names.contains(n) || p.brs.contains(n) || env.tc.contains(n)
                     })
                 })
                 .map(|o| o.spec.as_str())
@@ -1405,12 +1453,16 @@ pub fn lookup_all(
                     }
                 }
                 Lookup::Refused(why) => say(&format!("  package store: REFUSED the stored {}-{} under key {key}: {why}; the build makes it", p.spec, p.version)),
+                Lookup::Blocked(why) => say(&format!(
+                    "  package store: {}-{} not reused (key {key}): {why}; the build makes it",
+                    p.spec, p.version
+                )),
             }
         }
         if !progress {
             for w in waiting {
                 say(&format!(
-                    "  package store: not looked up: {w}, built in this make first"
+                    "  package store: not looked up: {w}; the build makes it"
                 ));
             }
             return reused;
@@ -1612,6 +1664,14 @@ mod tests {
             &[],
             seed,
         );
+        rpm(
+            &stage,
+            "build-essential",
+            "0.1-1.ph5",
+            "build-essential-0.1-1.ph5.src.rpm",
+            &[],
+            seed,
+        );
         // glibc provides libc.so.6
         let p = stage.join("RPMS/x86_64/glibc-2.43-9.ph5.x86_64.rpm");
         fs::write(
@@ -1649,7 +1709,7 @@ mod tests {
             unbuilt: true,
         };
         vec![
-            mk("lib", vec!["gcc"], Stage::CoreToolchain),
+            mk("lib", vec!["gcc", "mpfr"], Stage::CoreToolchain),
             mk("app", vec!["lib-devel", "gcc"], Stage::Packages),
         ]
     }
@@ -1659,9 +1719,14 @@ mod tests {
     fn ctx(root: &str) -> KeyCtx {
         KeyCtx {
             arch: "x86_64".into(),
-            dist: ".ph5".into(),
-            release_version: "5.0".into(),
-            with_check: "0".into(),
+            macros: BTreeMap::from([
+                ("dist".into(), ".ph5".into()),
+                ("photon_release_version".into(), "5.0".into()),
+                ("with_check".into(), "0".into()),
+                ("KERNEL_VERSION".into(), "6.1.160".into()),
+                ("KERNEL_RELEASE".into(), "1.ph5".into()),
+                ("kernelsubrelease".into(), ".0601160001".into()),
+            ]),
             variant: BTreeMap::from([("photon_subrelease".into(), "91".into())]),
             build_params: "p".into(),
             builder_code: "c".into(),
@@ -1672,12 +1737,12 @@ mod tests {
         }
     }
 
-    /// The published snapshot: one package the core toolchain installs.
+    /// The published snapshot: one package the core-toolchain spec lib installs.
     fn snapshot(sha: &str) -> Remote {
         let xml = format!(
-            "<metadata><package type=\"rpm\"><name>gmp</name><arch>x86_64</arch><version epoch=\"0\" ver=\"6.3.0\" rel=\"1.ph5\"/>\
-<checksum type=\"sha256\" pkgid=\"YES\">{sha}</checksum><location href=\"x86_64/gmp-6.3.0-1.ph5.x86_64.rpm\"/>\
-<format><rpm:provides><rpm:entry name=\"gmp\"/></rpm:provides></format></package></metadata>"
+            "<metadata><package type=\"rpm\"><name>mpfr</name><arch>x86_64</arch><version epoch=\"0\" ver=\"4.2.1\" rel=\"1.ph5\"/>\
+<checksum type=\"sha256\" pkgid=\"YES\">{sha}</checksum><location href=\"x86_64/mpfr-4.2.1-1.ph5.x86_64.rpm\"/>\
+<format><rpm:provides><rpm:entry name=\"mpfr\"/></rpm:provides></format></package></metadata>"
         );
         Remote {
             snapshot: parse_primary(&xml, Repo::Snapshot, None),
@@ -1738,8 +1803,22 @@ mod tests {
         excluded: &BTreeMap<String, String>,
         mutate: &dyn Fn(&mut Vec<SpecPlan>),
     ) -> Run {
+        run_tc(store, tree, stage, ctx, remote, excluded, mutate, &["gcc"])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tc(
+        store: &Path,
+        tree: &Path,
+        stage: &Path,
+        ctx: &KeyCtx,
+        remote: &Remote,
+        excluded: &BTreeMap<String, String>,
+        mutate: &dyn Fn(&mut Vec<SpecPlan>),
+        tc: &[&str],
+    ) -> Run {
         let mut s = Session::default();
-        let tc = vec!["gmp".to_string()];
+        let tc: Vec<String> = tc.iter().map(|x| x.to_string()).collect();
         let env = Env {
             store,
             stage,
@@ -1879,14 +1958,14 @@ mod tests {
             b.log
                 .iter()
                 .any(|l| l
-                    .contains("the build root RPM snapshot:gmp-6.3.0-1.ph5.x86_64.rpm changed")),
+                    .contains("the build root RPM snapshot:mpfr-4.2.1-1.ph5.x86_64.rpm changed")),
             "{:?}",
             b.log
         );
         assert!(
-            b.log
-                .iter()
-                .any(|l| l.contains("not looked up: app (waits for lib)")),
+            b.log.iter().any(|l| l.contains(
+                "not looked up: app (needs lib-devel, which nothing in its build root provides)"
+            )),
             "{:?}",
             b.log
         );
@@ -1947,7 +2026,9 @@ mod tests {
             ),
             (
                 "macro",
-                Box::new(|_, _, c| c.dist = ".ph6".into()),
+                Box::new(|_, _, c| {
+                    c.macros.insert("dist".into(), ".ph6".into());
+                }),
                 "the rpmbuild macro dist changed",
             ),
             (
@@ -2043,6 +2124,262 @@ mod tests {
             b.log
         );
         assert!(b.calls.contains(&"lib".to_string()));
+    }
+
+    #[test]
+    fn an_unresolved_recommends_blocks_the_lookup() {
+        let t = tmp("unresolved");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        // gcc recommends a virtual name nothing in b's build root provides:
+        // this make may build its provider, so lib waits and then builds
+        fs::write(
+            sb.join("RPMS/x86_64/gcc-12-1.ph5.x86_64.rpm"),
+            crate::rpmhdr::testing::bytes_recommending(
+                &Spec {
+                    name: "gcc",
+                    version: "12",
+                    release: "1.ph5",
+                    arch: "x86_64",
+                    sourcerpm: "gcc-12-1.ph5.src.rpm",
+                    provides: &[],
+                    requires: &["libc.so.6"],
+                    files: &[],
+                    payload: b"seed",
+                },
+                &["foo-virtual"],
+            ),
+        )
+        .unwrap();
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert!(b.reused.is_empty(), "{:?}", b.log);
+        assert_eq!(b.calls, vec!["lib", "app"]);
+        assert!(
+            b.log.iter().any(|l| l.contains(
+                "not looked up: lib (needs foo-virtual, which nothing in its build root provides)"
+            )),
+            "{:?}",
+            b.log
+        );
+        assert!(
+            !b.log.iter().any(|l| l.contains("no lib-1-1.ph5 stored")),
+            "no lookup at all: {:?}",
+            b.log
+        );
+    }
+
+    #[test]
+    fn an_optional_toolchain_rpm_changes_the_key() {
+        let t = tmp("opttc");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run_tc(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+            &["gcc"],
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        // listOptionalToolChainRPMsToInstall gains glibc: already in the
+        // closure, so only the toolchain list itself can tell
+        let b = run_tc(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+            &["gcc", "glibc"],
+        );
+        assert!(b.reused.is_empty(), "{:?}", b.log);
+        assert_eq!(b.calls, vec!["lib", "app"]);
+        assert!(
+            b.log.iter().any(|l| l
+                .contains("the toolchain every sandbox installs (builder-pkg-preq.json) changed")),
+            "{:?}",
+            b.log
+        );
+    }
+
+    #[test]
+    fn a_kernel_release_bump_changes_the_key_of_every_spec() {
+        let t = tmp("kernrel");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        // lib reads the kernel's release the way sysdig's spec does
+        let spec = ta.join("SPECS/lib/lib.spec");
+        let text = fs::read_to_string(&spec).unwrap();
+        fs::write(
+            &spec,
+            format!("{text}Requires: linux = %{{KERNEL_VERSION}}-%{{KERNEL_RELEASE}}\n"),
+        )
+        .unwrap();
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        fs::write(tb.join("SPECS/lib/lib.spec"), fs::read(&spec).unwrap()).unwrap();
+        let mut c = ctx("b");
+        c.macros.insert("KERNEL_RELEASE".into(), "2.ph5".into());
+        c.macros
+            .insert("kernelsubrelease".into(), ".0601160002".into());
+        let b = run(&store, &tb, &sb, &c, &snapshot(SHA_A), &none, &no_change);
+        assert!(b.reused.is_empty(), "{:?}", b.log);
+        assert_eq!(b.calls, vec!["lib", "app"]);
+        let at = b
+            .log
+            .iter()
+            .position(|l| l.contains("no lib-1-1.ph5 stored"))
+            .unwrap_or_else(|| panic!("{:?}", b.log));
+        assert!(
+            b.log[at + 1..]
+                .iter()
+                .take_while(|l| l.starts_with("    - "))
+                .any(|l| l.contains("the rpmbuild macro KERNEL_RELEASE changed")),
+            "{:?}",
+            b.log
+        );
+        // app never reads the kernel's release: its key changes all the same,
+        // over the same build root
+        let mut s = Session::default();
+        let local = stage_cands(&mut s, &sa).unwrap();
+        let remote = snapshot(SHA_A);
+        let tc = vec!["gcc".to_string()];
+        let app = plans(&ta).remove(1);
+        let key = |s: &mut Session, c: &KeyCtx| {
+            compute(
+                s,
+                &app,
+                &View {
+                    stage: &sa,
+                    local: &local,
+                    remote: &remote,
+                    tc: &tc,
+                    ctx: c,
+                },
+            )
+            .unwrap()
+            .inputs
+        };
+        let (old, new) = (key(&mut s, &ctx("a")), key(&mut s, &c));
+        assert_ne!(old.key, new.key);
+        assert!(explain(&old.text, &new.text)
+            .contains(&"the rpmbuild macro KERNEL_RELEASE changed".to_string()));
+        // and the same kernel again shares
+        let (tc, sc) = root(&t.0, "c", b"seed");
+        fs::write(tc.join("SPECS/lib/lib.spec"), fs::read(&spec).unwrap()).unwrap();
+        let again = run(
+            &store,
+            &tc,
+            &sc,
+            &ctx("c"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert_eq!(again.reused, vec!["lib", "app"], "{:?}", again.log);
+    }
+
+    #[test]
+    fn a_stage_file_with_other_bytes_is_never_replaced_by_a_restore() {
+        let t = tmp("samename");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        // b's stage already has lib's file name, with other bytes (and
+        // repodata createrepo --update may keep for it)
+        let mine = sb.join("RPMS/x86_64/lib-1-1.ph5.x86_64.rpm");
+        fs::write(
+            &mine,
+            bytes(&Spec {
+                name: "lib",
+                version: "1",
+                release: "1.ph5",
+                arch: "x86_64",
+                sourcerpm: "lib-1-1.ph5.src.rpm",
+                provides: &[],
+                requires: &[],
+                files: &[],
+                payload: b"another lib build",
+            }),
+        )
+        .unwrap();
+        let before = fs::read(&mine).unwrap();
+        let mut s = Session::default();
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let c = ctx("b");
+        let env = Env {
+            store: &store,
+            stage: &sb,
+            ctx: &c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+        };
+        let mut plan = plans(&tb);
+        let mut log = Vec::new();
+        let reused = lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+        assert!(!reused.contains(&"lib".to_string()), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains("lib-1-1.ph5 not reused") && l.contains("other bytes")),
+            "{log:?}"
+        );
+        assert_eq!(
+            fs::read(&mine).unwrap(),
+            before,
+            "untouched: the build replaces it, with a full metadata update"
+        );
+        assert!(
+            !sb.join("RPMS/x86_64/lib-devel-1-1.ph5.x86_64.rpm").exists(),
+            "nothing of lib placed"
+        );
+        assert!(plan[0].unbuilt, "lib is still built");
+        // the entry itself is fine and stays
+        assert_eq!(spec_entries(&store, "lib").len(), 1);
     }
 
     #[test]
@@ -2163,7 +2500,7 @@ mod tests {
                 .to_string();
             let t0 = std::time::Instant::now();
             let names: Vec<String> = specs.split(',').map(String::from).collect();
-            let (plan, tc) = crate::specdata::build_plan(
+            let out = crate::specdata::build_plan(
                 &inputs,
                 &r.join("5.0/SPECS"),
                 &stage.join("RPMS"),
@@ -2172,6 +2509,26 @@ mod tests {
                 &t.0.join("log"),
             )
             .unwrap();
+            let (plan, tc) = (out.plans, out.tc);
+            if std::env::var("SHARUKHAN_LIVE_IMAGE").is_ok() {
+                // the full ISO's image make, as the make loop plans it
+                let t1 = std::time::Instant::now();
+                let img = crate::specdata::build_plan(
+                    &inputs,
+                    &r.join("5.0/SPECS"),
+                    &stage.join("RPMS"),
+                    &["@image".to_string(), "@all".to_string()],
+                    true,
+                    &t.0.join("log-image"),
+                )
+                .unwrap();
+                eprintln!(
+                    "LIVE image make plan: {} spec version(s), {} unbuilt, in {:?}",
+                    img.plans.len(),
+                    img.plans.iter().filter(|p| p.unbuilt).count(),
+                    t1.elapsed()
+                );
+            }
             let mut s = Session::default();
             let local = stage_cands(&mut s, &stage).unwrap();
             let remote = fetch_remote(
@@ -2180,6 +2537,13 @@ mod tests {
                 &format!("https://packages.broadcom.com/photon/5.0/photon_snapshots_5.0_x86_64/{sub}/snapshot-{sub}-latest.x86_64.list"),
             );
             let mut c = ctx("live");
+            c.macros = out.macros;
+            eprintln!(
+                "LIVE macros: {:?}; off: {:?}; toolchain: {} name(s)",
+                c.macros,
+                out.off,
+                tc.len()
+            );
             c.variant.insert("photon_subrelease".into(), sub.clone());
             let view = View {
                 stage: &stage,

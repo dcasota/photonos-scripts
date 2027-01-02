@@ -176,17 +176,51 @@ pb, common_specs, release_specs, cfg, logdir, rpmdir, preq, mode, names_file = s
 sys.path.insert(0, pb)
 from constants import constants
 c = json.load(open(cfg))
-p = c["photon-build-param"]
+# build.py's configdict: the common tree's build-config.json, the release's
+# over it, then the make variables build.py reads from the environment
+common_cfg = os.path.join(pb, "..", "..", "build-config.json")
+params = dict(json.load(open(common_cfg)).get("photon-build-param", {})) if os.path.isfile(common_cfg) else {}
+params.update(c["photon-build-param"])
+for k, v in {"KAT_BUILD": "kat-build", "CANISTER_BUILD": "canister-build", "ACVP_BUILD": "acvp-build",
+             "BUILD_SRC_RPM": "build-src-rpm", "BUILD_DBGINFO_RPM": "build-dbginfo-rpm", "RPMCHECK": "rpm-check-flag",
+             "RESUME_BUILD": "resume-build", "REBUILD": "rebuild", "PKG_BUILD_OPTIONS": "pkg-build-options",
+             "PACKAGE_REPO_URL": "package-repo-url", "PACKAGE_REPO_PATH": "package-repo-path",
+             "PACKAGE_REPO_SNAPSHOT_FILE_URL": "package-repo-snapshot-file-url", "BOOTSTRAP_REPO_PATH": "bootstrap-repo-path",
+             "TOOLCHAIN_BOOTSTRAP": "toolchain-bootstrap"}.items():
+    if os.environ.get(k):
+        params[v] = os.environ[k]
+def on(v):
+    return str(v).strip().lower() in ("1", "true", "yes", "y", "on", "enable_stop_on_error")
+# what the package store cannot key: it is turned off for this make
+if on(params.get("rpm-check-flag", False)):
+    print("OFF rpm check mode")
+for k, why in (("bootstrap-repo-path", "a bootstrap repository is enabled"), ("package-repo-path", "the published repository is a local path"),
+               ("resume-build", "resume-build reuses half-built trees"), ("rebuild", "rebuild mode"), ("toolchain-bootstrap", "toolchain bootstrap mode")):
+    if params.get(k) and str(params.get(k)).strip().lower() not in ("0", "false", "no", ""):
+        print("OFF " + why)
+if any(k.startswith("srp-signing") for k in params):
+    print("OFF signing is configured (signing_* macros)")
+for k in sorted(params):
+    if k in ("poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server"):
+        continue
+    print("PARAM %s %s" % (k, json.dumps(params[k], sort_keys=True)))
 constants.addSpecPath(common_specs)
 constants.addSpecPath(release_specs)
 os.makedirs(logdir, exist_ok=True)
 constants.setLogPath(logdir)
 constants.setLogLevel("error")
-constants.setDist(p["photon-dist-tag"])
-constants.setReleaseVersion(p["photon-release-version"])
-constants.setSubreleaseVersion(p["photon-subrelease"])
+constants.setDist(params["photon-dist-tag"])
+constants.setReleaseVersion(params["photon-release-version"])
+constants.setSubreleaseVersion(params["photon-subrelease"])
 constants.setPhotonBranch(c["photon-branch"])
 constants.setRpmPath(rpmdir)
+constants.setRPMCheck(on(params.get("rpm-check-flag", False)))
+constants.setKatBuild(on(params.get("kat-build", False)))
+constants.setCanisterBuild(on(params.get("canister-build", False)))
+constants.setAcvpBuild(on(params.get("acvp-build", False)))
+if hasattr(constants, "setCompressionMacro") and params.get("compression-macro"):
+    constants.setCompressionMacro(params["compression-macro"])
+constants.extraPackagesList = list(params.get("extra-packages-list", []))
 if hasattr(constants, "setPkgPreqPath"):
     if not preq:
         sys.exit("ERROR: the common tree has no common/data/builder-pkg-preq.json, which its package builder requires")
@@ -202,6 +236,19 @@ core = set(constants.listCoreToolChainPackages)
 tcs = set(constants.listToolChainPackages)
 for n in constants.listToolChainRPMsToInstall:
     print("TC " + ("coreutils-selinux" if n == "coreutils" else n))
+# builder-pkg-preq.json's optional toolchain, with the rules that add to it
+if preq and os.path.isfile(preq):
+    pq = json.load(open(preq))
+    sr = int(params["photon-subrelease"])
+    opt = list(pq.get("defaults", pq).get("listOptionalToolChainRPMsToInstall", []))
+    for rule in pq.get("rules", []):
+        if rule.get("field") != "listOptionalToolChainRPMsToInstall":
+            continue
+        if (rule.get("minSubrelease") and sr < rule["minSubrelease"]) or (rule.get("maxSubrelease") and sr > rule["maxSubrelease"]):
+            continue
+        opt += rule.get("packages", [])
+    for n in opt:
+        print("TC " + n)
 def built(spec, ver):
     for r in d.getRPMPackages(spec, ver):
         a = d.getBuildArch(r, ver)
@@ -225,6 +272,13 @@ if mode == "expand":
             s, v = StringUtils.splitPackageNameAndVersion(x)
             if not built(s, v) and x not in order:
                 order.append(x)
+    # the image make (build.py's buildPackagesInJson / ForAllSpecs) leaves the
+    # extra packages out; a pre-build `make <pkg>` builds its package even so
+    if names[:1] == ["@image"]:
+        names = names[1:]
+        if names == ["@all"]:
+            names = list(d.getListPackages())
+        names = [n for n in names if n not in constants.extraPackagesList]
     _, _, srt = PackageBuildDataGenerator(logPath=logdir).getPackageBuildData(nv(names))
     for x in srt:
         if x not in order:
@@ -242,20 +296,28 @@ for x in order:
         print(f"BR {s} {v} {b.package}")
     for r in d.getRPMPackages(s, v):
         print(f"RPM {s} {v} {r} {d.getBuildArch(r, v)}")
+# every macro the builder passes to rpmbuild (SpecData adds the KERNEL_* ones)
+for k in sorted(constants.userDefinedMacros):
+    print("MACRO %s %s" % (k, constants.userDefinedMacros[k]))
 print("PLAN-OK %d" % len(order))
 "#;
 
-/// Parse the plan driver's output: the specs in build order, and the
-/// toolchain every sandbox installs.
-pub fn parse_plan(stdout: &str) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<String>)> {
+/// Parse the plan driver's output: the specs in build order, the toolchain
+/// every sandbox installs, the builder's macros and parameters, and why the
+/// store must stay off, if it must.
+pub fn parse_plan(stdout: &str) -> Option<crate::pkgstore::PlanOut> {
     stdout.lines().find(|l| l.starts_with("PLAN-OK "))?;
-    let mut plans: Vec<crate::pkgstore::SpecPlan> = Vec::new();
-    let mut tc = Vec::new();
+    let mut out = crate::pkgstore::PlanOut::default();
     for l in stdout.lines() {
         let f: Vec<&str> = l.split(' ').collect();
         match f.first().copied() {
-            Some("TC") if f.len() == 2 => tc.push(f[1].to_string()),
-            Some("PLAN") if f.len() >= 9 => plans.push(crate::pkgstore::SpecPlan {
+            Some("TC") if f.len() == 2 => out.tc.push(f[1].to_string()),
+            Some("OFF") => out.off.push(f[1..].join(" ")),
+            Some("PARAM") => out.params.push(f[1..].join(" ")),
+            Some("MACRO") if f.len() >= 2 => {
+                out.macros.insert(f[1].to_string(), f[2..].join(" "));
+            }
+            Some("PLAN") if f.len() >= 9 => out.plans.push(crate::pkgstore::SpecPlan {
                 spec: f[1].into(),
                 version: f[2].into(),
                 unbuilt: f[3] == "1",
@@ -268,7 +330,7 @@ pub fn parse_plan(stdout: &str) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<S
                 rpms: Vec::new(),
             }),
             Some(t @ ("BR" | "RPM")) if f.len() >= 4 => {
-                let p = plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
+                let p = out.plans.iter_mut().rev().find(|p| p.spec == f[1] && p.version == f[2])?;
                 if t == "BR" {
                     p.brs.push(f[3].to_string());
                 } else {
@@ -278,7 +340,7 @@ pub fn parse_plan(stdout: &str) -> Option<(Vec<crate::pkgstore::SpecPlan>, Vec<S
             _ => {}
         }
     }
-    Some((plans, tc))
+    Some(out)
 }
 
 /// Run the plan driver (see PLAN_DRIVER) over the release tree and stage.
@@ -289,7 +351,7 @@ pub fn build_plan(
     names: &[String],
     expand: bool,
     log_dir: &Path,
-) -> Result<(Vec<crate::pkgstore::SpecPlan>, Vec<String>), String> {
+) -> Result<crate::pkgstore::PlanOut, String> {
     if let Some(m) = inputs.missing() {
         return Err(format!("cannot run the package builder's spec parser: {m}"));
     }
@@ -575,6 +637,21 @@ pub fn builder_error(stdout: &str, stderr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_plan_output_carries_macros_params_the_optional_toolchain_and_off_reasons() {
+        let out = "OFF rpm check mode\nPARAM build-dbginfo-rpm true\nTC gcc\nTC opt-tool\n\
+PLAN sysdig 0.1-2.ph5 1 packages 0 0 0 /t/SPECS/sysdig/sysdig.spec\nBR sysdig 0.1-2.ph5 linux-devel\n\
+RPM sysdig 0.1-2.ph5 sysdig x86_64\nMACRO KERNEL_RELEASE 2.ph5\nMACRO _binary_payload w19.zstdio\nPLAN-OK 1\n";
+        let p = parse_plan(out).unwrap();
+        assert_eq!(p.off, vec!["rpm check mode"]);
+        assert_eq!(p.tc, vec!["gcc", "opt-tool"]);
+        assert_eq!(p.params, vec!["build-dbginfo-rpm true"]);
+        assert_eq!(p.macros.get("KERNEL_RELEASE").map(String::as_str), Some("2.ph5"));
+        assert_eq!(p.plans[0].brs, vec!["linux-devel"]);
+        assert_eq!(p.plans[0].dir, Path::new("/t/SPECS/sysdig"));
+        assert!(parse_plan("PLAN x 1 1 packages 0 0 0 /a/b.spec\n").is_none(), "no PLAN-OK: no plan");
+    }
+
     use super::*;
     use std::process::Command;
 
