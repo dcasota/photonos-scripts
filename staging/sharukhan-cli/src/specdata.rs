@@ -171,16 +171,28 @@ print("DEPS-OK %d" % len(seen))
 /// ExtraBuildRequiresSansSnapshot), its BuildRequires names and the binary
 /// packages the builder looks for.
 pub(crate) const PLAN_DRIVER: &str = r#"
-import json, os, sys
+import ast, json, os, subprocess, sys
 pb, common_specs, release_specs, cfg, logdir, rpmdir, preq, mode, names_file = sys.argv[1:10]
 sys.path.insert(0, pb)
 from constants import constants
 c = json.load(open(cfg))
-# build.py's configdict: the common tree's build-config.json, the release's
-# over it, then the make variables build.py reads from the environment
-common_cfg = os.path.join(pb, "..", "..", "build-config.json")
-params = dict(json.load(open(common_cfg)).get("photon-build-param", {})) if os.path.isfile(common_cfg) else {}
-params.update(c["photon-build-param"])
+# build.py's configdict: the common tree's build-config.json with the
+# release's merged over it (its merge_dicts: dicts recursively, anything
+# else replaced), then the make variables build.py reads from the environment
+def merge_dicts(a, b):
+    m = dict(a)
+    for k, v in b.items():
+        if isinstance(v, dict) and k in m and isinstance(m[k], dict):
+            m[k] = merge_dicts(m[k], v)
+        else:
+            m[k] = v
+    return m
+common_dir = os.path.normpath(os.path.join(pb, "..", ".."))
+common_cfg = os.path.join(common_dir, "build-config.json")
+params = json.load(open(common_cfg)).get("photon-build-param", {}) if os.path.isfile(common_cfg) else {}
+params = merge_dicts(params, c["photon-build-param"])
+if os.environ.get("PHOTON_SUBRELEASE"):
+    params["photon-subrelease"] = os.environ["PHOTON_SUBRELEASE"]
 for k, v in {"KAT_BUILD": "kat-build", "CANISTER_BUILD": "canister-build", "ACVP_BUILD": "acvp-build",
              "BUILD_SRC_RPM": "build-src-rpm", "BUILD_DBGINFO_RPM": "build-dbginfo-rpm", "RPMCHECK": "rpm-check-flag",
              "RESUME_BUILD": "resume-build", "REBUILD": "rebuild", "PKG_BUILD_OPTIONS": "pkg-build-options",
@@ -232,6 +244,20 @@ constants.setAcvpBuild(on(params.get("acvp-build", False)))
 if hasattr(constants, "setCompressionMacro") and params.get("compression-macro"):
     constants.setCompressionMacro(params["compression-macro"])
 constants.extraPackagesList = list(params.get("extra-packages-list", []))
+# the build numbers, as build.py takes them: `git rev-parse --short HEAD` in
+# the common tree (the Makefile runs build.py there) and in the release tree,
+# INPUT_PHOTON_BUILD_NUMBER over the latter
+def short_head(d):
+    try:
+        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=d, capture_output=True, text=True, check=True).stdout.strip() or None
+    except Exception:
+        return None
+bn = os.environ.get("INPUT_PHOTON_BUILD_NUMBER") or short_head(os.path.dirname(os.path.abspath(release_specs)))
+cbn = short_head(common_dir)
+if bn and hasattr(constants, "setBuildNumber"):
+    constants.setBuildNumber(bn)
+if cbn and hasattr(constants, "setCommonBuildNumber"):
+    constants.setCommonBuildNumber(cbn)
 if hasattr(constants, "setPkgPreqPath"):
     if not preq:
         sys.exit("ERROR: the common tree has no common/data/builder-pkg-preq.json, which its package builder requires")
@@ -310,6 +336,25 @@ for x in order:
             print(f"BR {s} {v} {b.package}")
     for r in d.getRPMPackages(s, v):
         print(f"RPM {s} {v} {r} {d.getBuildArch(r, v)}")
+# what the base sandbox installs besides the toolchain: the literal list
+# PackageManager._createBuildImage passes, read from the builder's own
+# source (not imported: it needs the docker module)
+try:
+    tree = ast.parse(open(os.path.join(pb, "PackageManager.py")).read())
+    fn = [n for c in ast.walk(tree) if isinstance(c, ast.ClassDef) and c.name == "PackageManager"
+          for n in c.body if isinstance(n, ast.FunctionDef) and n.name == "_createBuildImage"]
+    base = None
+    for node in (ast.walk(fn[0]) if fn else []):
+        if isinstance(node, ast.keyword) and node.arg == "packagesToInstall" and isinstance(node.value, ast.List):
+            base = [e.value for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+            if len(base) != len(node.value.elts):
+                base = None
+    if base is None:
+        print("OFF the base sandbox's install list cannot be read from PackageManager")
+    for n in base or []:
+        print("BASE " + n)
+except Exception as e:
+    print("OFF the base sandbox's install list cannot be read (%s)" % type(e).__name__)
 # every macro the builder passes to rpmbuild (SpecData adds the KERNEL_* ones)
 for k in sorted(constants.userDefinedMacros):
     print("MACRO %s %s" % (k, constants.userDefinedMacros[k]))
@@ -329,6 +374,7 @@ pub fn parse_plan(stdout: &str) -> Option<crate::pkgstore::PlanOut> {
             Some("OFF") => out.off.push(f[1..].join(" ")),
             Some("PARAM") => out.params.push(f[1..].join(" ")),
             Some("OPTS") => out.opts = Some(f[1..].join(" ")),
+            Some("BASE") if f.len() == 2 => out.base.push(f[1].to_string()),
             Some("MACRO") if f.len() >= 2 => {
                 out.macros.insert(f[1].to_string(), f[2..].join(" "));
             }

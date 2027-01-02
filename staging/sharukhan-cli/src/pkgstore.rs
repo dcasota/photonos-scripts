@@ -208,31 +208,19 @@ impl Session {
         if let Some(s) = self.macro_reads.get(sha) {
             return s.clone();
         }
-        use std::process::{Command, Stdio};
-        // rpm2cpio's archive into cpio, each by its argument vector
-        let text = (|| -> Option<String> {
-            let mut src = Command::new("rpm2cpio")
-                .arg(p)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let out = Command::new("cpio")
-                .args([
-                    "-i",
-                    "--quiet",
-                    "--to-stdout",
-                    "./usr/lib/rpm/*macros*",
-                    "./usr/lib/rpm/macros.d/*",
-                    "./etc/rpm/*",
-                ])
-                .stdin(src.stdout.take()?)
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            let ok = src.wait().ok()?.success();
-            ok.then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-        })();
+        let text = macro_text(
+            p,
+            &["rpm2cpio"],
+            &[
+                "cpio",
+                "-i",
+                "--quiet",
+                "--to-stdout",
+                "./usr/lib/rpm/*macros*",
+                "./usr/lib/rpm/macros.d/*",
+                "./etc/rpm/*",
+            ],
+        );
         let set: BTreeSet<String> = match text {
             // unreadable: assume it reads every one
             None => VARIANT_MACROS.iter().map(|s| s.to_string()).collect(),
@@ -245,6 +233,28 @@ impl Session {
         self.macro_reads.insert(sha.to_string(), set.clone());
         set
     }
+}
+
+/// The text of an RPM's macro files: `unpack <rpm>` (rpm2cpio) into
+/// `extract` (cpio), each by its argument vector. None unless both succeed:
+/// a failed or partial read says nothing about what the files mention.
+fn macro_text(p: &Path, unpack: &[&str], extract: &[&str]) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut src = Command::new(unpack.first()?)
+        .args(&unpack[1..])
+        .arg(p)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let out = Command::new(extract.first()?)
+        .args(&extract[1..])
+        .stdin(src.stdout.take()?)
+        .stderr(Stdio::null())
+        .output();
+    let unpacked = src.wait().ok()?.success();
+    let out = out.ok()?;
+    (unpacked && out.status.success()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Every RPM under `stage/RPMS`, header read.
@@ -658,6 +668,8 @@ pub struct PlanOut {
     pub off: Vec<String>,
     /// the package build options file in effect, as canonical JSON
     pub opts: Option<String>,
+    /// what the base sandbox installs (PackageManager._createBuildImage)
+    pub base: Vec<String>,
 }
 
 /// The inputs every package of one build shares.
@@ -907,7 +919,11 @@ pub fn compute_in(
     }
     for m in VARIANT_MACROS {
         let v = if reads.contains(*m) {
-            ctx.variant.get(*m).cloned().unwrap_or_else(|| "-".into())
+            ctx.variant.get(*m).cloned().ok_or_else(|| {
+                format!(
+                    "its build may read %{{{m}}}, whose value the package builder does not report"
+                )
+            })?
         } else {
             "not read".into()
         };
@@ -1870,9 +1886,11 @@ pub fn lookup_within(
     }
 }
 
-/// After a successful make: file every spec of `plan` the make built (every
-/// RPM it looks for newer than `since`), in plan order so a dependency's key
-/// is recorded before its dependents are keyed.
+/// After a successful make attempt that began at `since`: file every spec of
+/// `plan` it built (every RPM it looks for newer than `since`), in plan order
+/// so a dependency's key is recorded before its dependents are keyed. A
+/// member that entered the stage after the spec's build began (the later of
+/// `since` and its LOGS directory's birth) makes its key unknowable.
 pub fn file_built(
     s: &mut Session,
     env: &Env,
@@ -1941,14 +1959,13 @@ pub fn file_built(
             .filter(|c| c.hdr.sourcerpm.as_deref() == Some(own.as_str()))
             .filter_map(|c| c.path.clone())
             .collect();
-        let Ok(began) = fs::metadata(p.logs_dir(env.stage)).and_then(|m| m.created()) else {
-            say(&format!(
-                "  package store: {}-{} not stored: no build start time ({} has no birth time)",
-                p.spec,
-                p.version,
-                p.logs_dir(env.stage).display()
-            ));
-            continue;
+        // The build began no earlier than the attempt (`since`) and than its
+        // LOGS directory, which the package builder recreates before the
+        // sandbox install; a directory left from an earlier attempt is older
+        // than the attempt and does not count.
+        let began = match fs::metadata(p.logs_dir(env.stage)).and_then(|m| m.created()) {
+            Ok(b) => b.max(since),
+            Err(_) => since,
         };
         let view = View {
             stage: env.stage,
@@ -2144,7 +2161,11 @@ mod tests {
                 ("KERNEL_RELEASE".into(), "1.ph5".into()),
                 ("kernelsubrelease".into(), ".0601160001".into()),
             ]),
-            variant: BTreeMap::from([("photon_subrelease".into(), "91".into())]),
+            variant: BTreeMap::from([
+                ("photon_subrelease".into(), "91".into()),
+                ("photon_build_number".into(), "abc1234".into()),
+                ("phvcs".into(), "https://github.com/vmware/photon/commit/abc1234;https://github.com/vmware/photon/commit/def5678".into()),
+            ]),
             build_params: "p".into(),
             builder_code: "c".into(),
             builder_image: "sha256:img".into(),
@@ -3462,6 +3483,234 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_macro_read_keeps_every_variant_macro() {
+        let t = tmp("cpio");
+        let f = t.0.join("macros");
+        fs::write(&f, "%foo %{photon_subrelease}\n").unwrap();
+        // both steps succeed: what the text mentions
+        assert_eq!(
+            macro_text(&f, &["cat"], &["cat"]).as_deref(),
+            Some("%foo %{photon_subrelease}\n")
+        );
+        // the extraction fails (or the unpacking does): nothing is known
+        assert_eq!(macro_text(&f, &["cat"], &["false"]), None);
+        assert_eq!(macro_text(&f, &["false"], &["cat"]), None);
+        // and a real RPM whose payload cpio cannot read reads as every macro
+        let (_, stage) = root(&t.0, "a", b"seed");
+        let mut s = Session::default();
+        let rpm = stage.join("RPMS/x86_64/gcc-12-1.ph5.x86_64.rpm");
+        let h = s.sha(&rpm).unwrap();
+        let all: BTreeSet<String> = VARIANT_MACROS.iter().map(|m| m.to_string()).collect();
+        assert_eq!(s.macros_read_by(&rpm, &h), all);
+    }
+
+    #[test]
+    fn the_variant_macros_are_the_builders_values_and_an_unreported_one_is_not_shared() {
+        let t = tmp("variant");
+        let (tree, stage) = root(&t.0, "a", b"seed");
+        // lib's spec reads the build number
+        let spec = tree.join("SPECS/lib/lib.spec");
+        let text = fs::read_to_string(&spec).unwrap();
+        fs::write(
+            &spec,
+            format!("{text}Provides: lib-build = %{{photon_build_number}}\n"),
+        )
+        .unwrap();
+        let mut s = Session::default();
+        let local = stage_cands(&mut s, &stage).unwrap();
+        let remote = snapshot(SHA_A);
+        let tc = vec!["gcc".to_string()];
+        let lib = plans(&tree).remove(0);
+        let mut key = |c: &KeyCtx| {
+            compute(
+                &mut s,
+                &lib,
+                &View {
+                    stage: &stage,
+                    local: &local,
+                    remote: &remote,
+                    tc: &tc,
+                    ctx: c,
+                },
+            )
+            .map(|c| c.inputs)
+        };
+        let a = key(&ctx("a")).unwrap();
+        let mut other = ctx("a");
+        other
+            .variant
+            .insert("photon_build_number".into(), "0f0f0f0".into());
+        let b = key(&other).unwrap();
+        assert_ne!(a.key, b.key, "the builder's value is keyed");
+        assert!(explain(&a.text, &b.text)
+            .contains(&"the rpmbuild macro photon_build_number changed".to_string()));
+        let mut unreported = ctx("a");
+        unreported.variant.remove("photon_build_number");
+        let e = key(&unreported).unwrap_err();
+        assert!(
+            e.contains("%{photon_build_number}, whose value the package builder does not report"),
+            "{e}"
+        );
+    }
+
+    /// A LOGS directory left from an earlier attempt, deps restaged after
+    /// it, and a fresh attempt that builds: the attempt's start is the build
+    /// start, and the package is filed.
+    #[test]
+    fn a_stale_logs_dir_with_a_fresh_attempt_still_files() {
+        let t = tmp("attempt");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let all = plans(&ta);
+        // an earlier attempt's LOGS dirs
+        for p in &all {
+            fs::create_dir_all(p.logs_dir(&sa)).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // the deps are restaged after them
+        rpm(
+            &sa,
+            "gcc",
+            "12-1.ph5",
+            "gcc-12-1.ph5.src.rpm",
+            &["libc.so.6"],
+            b"seed",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let attempt = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // this attempt builds lib, then app (their LOGS dirs stay the old ones)
+        for p in &all {
+            for (n, _) in &p.rpms {
+                let req: Vec<&str> = if p.spec == "app" {
+                    vec!["lib-devel"]
+                } else {
+                    vec![]
+                };
+                fs::write(
+                    sa.join(format!("RPMS/x86_64/{n}-1-1.ph5.x86_64.rpm")),
+                    bytes(&Spec {
+                        name: n,
+                        version: "1",
+                        release: "1.ph5",
+                        arch: "x86_64",
+                        sourcerpm: &p.srpm(),
+                        provides: &[],
+                        requires: &req,
+                        files: &[],
+                        payload: b"x",
+                    }),
+                )
+                .unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let c = ctx("a");
+        let env = Env {
+            store: &store,
+            stage: &sa,
+            ctx: &c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut s = Session::default();
+        let mut log = Vec::new();
+        file_built(&mut s, &env, &plans(&ta), attempt, &mut |l| {
+            log.push(l.to_string())
+        });
+        assert_eq!(spec_entries(&store, "lib").len(), 1, "{log:?}");
+        // app's member lib-devel entered during the attempt, after app's build could have begun by the attempt's clock
+        assert!(
+            log.iter()
+                .any(|l| l.contains("app-1-1.ph5 not stored")
+                    && l.contains("entered the stage after")),
+            "{log:?}"
+        );
+    }
+
+    /// The base sandbox's packages (shadow among them) are in every closure:
+    /// a shadow bump changes the key of a spec that never names it.
+    #[test]
+    fn a_base_sandbox_package_bump_changes_the_key_of_an_unrelated_spec() {
+        let t = tmp("base");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let base = ["gcc", "shadow"];
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        rpm(
+            &sa,
+            "shadow",
+            "4.16-1.ph5",
+            "shadow-4.16-1.ph5.src.rpm",
+            &[],
+            b"seed",
+        );
+        run_tc(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+            &base,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        rpm(
+            &sb,
+            "shadow",
+            "4.16-2.ph5",
+            "shadow-4.16-2.ph5.src.rpm",
+            &[],
+            b"seed",
+        );
+        let b = run_tc(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+            &base,
+        );
+        assert!(b.reused.is_empty(), "{:?}", b.log);
+        assert!(
+            b.log.iter().any(|l| l
+                .contains("the build root RPM local:shadow-4.16-2.ph5.x86_64.rpm is a new input")),
+            "{:?}",
+            b.log
+        );
+        // the same shadow again: shared
+        let (tc, sc) = root(&t.0, "c", b"seed");
+        rpm(
+            &sc,
+            "shadow",
+            "4.16-2.ph5",
+            "shadow-4.16-2.ph5.src.rpm",
+            &[],
+            b"seed",
+        );
+        let c = run_tc(
+            &store,
+            &tc,
+            &sc,
+            &ctx("c"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+            &base,
+        );
+        assert_eq!(c.reused, vec!["lib", "app"], "{:?}", c.log);
+    }
+
+    #[test]
     fn kernel_and_canister_packages_never_come_from_the_store() {
         let t = tmp("kernel");
         let store = t.0.join("store");
@@ -3588,7 +3837,8 @@ mod tests {
                 &t.0.join("log"),
             )
             .unwrap();
-            let (plan, tc) = (out.plans, out.tc);
+            let (plan, mut tc) = (out.plans, out.tc);
+            tc.extend(out.base.iter().cloned());
             if std::env::var("SHARUKHAN_LIVE_IMAGE").is_ok() {
                 // the full ISO's image make, as the make loop plans it
                 let t1 = std::time::Instant::now();
@@ -3616,14 +3866,18 @@ mod tests {
                 &format!("https://packages.broadcom.com/photon/5.0/photon_snapshots_5.0_x86_64/{sub}/snapshot-{sub}-latest.x86_64.list"),
             );
             let mut c = ctx("live");
+            c.variant = VARIANT_MACROS
+                .iter()
+                .filter_map(|m| out.macros.get(*m).map(|v| (m.to_string(), v.clone())))
+                .collect();
             c.macros = out.macros;
             eprintln!(
-                "LIVE macros: {:?}; off: {:?}; toolchain: {} name(s)",
+                "LIVE macros: {:?}; off: {:?}; toolchain: {} name(s); base sandbox: {:?}",
                 c.macros,
                 out.off,
-                tc.len()
+                tc.len(),
+                out.base
             );
-            c.variant.insert("photon_subrelease".into(), sub.clone());
             let view = View {
                 stage: &stage,
                 local: &local,

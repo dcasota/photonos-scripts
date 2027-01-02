@@ -3956,7 +3956,7 @@ restored from the kernel store or left by an earlier phase A",
             }
             if prc == 0 {
                 if let Some(ps) = pkgstore.as_mut() {
-                    pkgstore_file(c, ps, &release, &stage, &marker);
+                    pkgstore_file(c, ps, &release, &stage, attempt_start);
                 }
                 let left = crate::bootstrap::retire(&stage, &mut |l| c.say(l))?;
                 if !left.is_empty() {
@@ -4035,7 +4035,7 @@ restored from the kernel store or left by an earlier phase A",
         if let Some(iso) = find_iso(&stage, &common_stage, &marker) {
             c.say(&format!("  built ISO: {}", iso.display()));
             if let Some(ps) = pkgstore.as_mut() {
-                pkgstore_file(c, ps, &release, &stage, &marker);
+                pkgstore_file(c, ps, &release, &stage, attempt_start);
             }
             // The Azure variant: the installed system's console is the
             // target's serial port (azure.rs), set on the composed media.
@@ -4123,12 +4123,18 @@ fn json_file(p: &Path) -> serde_json::Value {
     fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
 }
 
-/// build.py's merge: the release config's parameters over the common ones.
+/// build.py's merge_dicts: the release config's values over the common
+/// ones, a dict merged into a dict recursively, anything else (a list
+/// included) replacing what was there.
 fn merged_params(common: &serde_json::Value, release: &serde_json::Value) -> serde_json::Value {
     let mut merged = common.clone();
     if let (Some(m), Some(r)) = (merged.as_object_mut(), release.as_object()) {
         for (k, v) in r {
-            m.insert(k.clone(), v.clone());
+            let next = match m.get(k) {
+                Some(old) if old.is_object() && v.is_object() => merged_params(old, v),
+                _ => v.clone(),
+            };
+            m.insert(k.clone(), next);
         }
     }
     merged
@@ -4236,8 +4242,6 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         c.say("  package store: not used - the package builder's code cannot be read");
         return None;
     };
-    let head = |d: &Path| run(d, "git", &["rev-parse", "--short", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_else(|_| "-".into());
-    let (bn, cbn) = (head(release), head(&common));
     let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     // set from the plan driver's effective options file (pkgstore_plan)
     let build_options = std::collections::BTreeMap::new();
@@ -4251,10 +4255,8 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         arch: arch.clone(),
         // set from the plan driver before every lookup (pkgstore_plan)
         macros: Default::default(),
-        variant: [("photon_subrelease", sub.clone()), ("photon_build_number", bn.clone()), ("phvcs", format!("{bn};{cbn}"))]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
+        // the builder's own values, from the plan driver (apply_plan)
+        variant: Default::default(),
         build_options,
         build_params: base_params.clone(),
         builder_code,
@@ -4324,7 +4326,11 @@ fn pkgstore_plan(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, n
             return None;
         }
     }
-    Some((out.plans, out.tc))
+    // the base sandbox's install list counts like the toolchain: seeds of
+    // every closure, and a feeder of every spec
+    let mut tc = out.tc;
+    tc.extend(out.base);
+    Some((out.plans, tc))
 }
 
 /// Set the key's builder values from what the plan driver read: the macros,
@@ -4340,6 +4346,12 @@ fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(
         return Err("the package builder's macros cannot be read".into());
     }
     ctx.macros = out.macros.clone();
+    // the macros that differ between roots and runs: only as the builder
+    // reports them; one it does not report cannot be keyed (pkgstore::compute)
+    ctx.variant = crate::pkgstore::VARIANT_MACROS
+        .iter()
+        .filter_map(|m| out.macros.get(*m).map(|v| (m.to_string(), v.clone())))
+        .collect();
     ctx.build_params = sha256::bytes(format!("{base_params}\n{}", out.params.join("\n")).as_bytes());
     ctx.build_options = match &out.opts {
         Some(j) => match serde_json::from_str::<serde_json::Value>(j) {
@@ -4352,6 +4364,8 @@ fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(
         out.params.iter().find_map(|l| l.strip_prefix(&format!("{name} "))).and_then(|j| serde_json::from_str::<String>(j).ok()).unwrap_or_default()
     };
     let (rv, arch, sub) = url_vars;
+    // PHOTON_SUBRELEASE may override the config's subrelease
+    let sub = ctx.variant.get("photon_subrelease").unwrap_or(sub);
     let url = |u: String| u.replace("$releasever", rv).replace("$basearch", arch).replace("SUBRELEASE", sub);
     Ok((url(param("package-repo-url")), url(param("package-repo-snapshot-file-url"))))
 }
@@ -4401,8 +4415,9 @@ fn pkgstore_lookup(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path,
 
 /// After a successful make: file every package it built since `marker`, in
 /// the order they were finished (a dependency before its dependents).
-fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, marker: &Path) {
-    let Ok(since) = fs::metadata(marker).and_then(|m| m.modified()) else { return };
+/// `since` is the start of this make attempt: only what the attempt built
+/// is filed, and judged against the stage as it stood then.
+fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, since: std::time::SystemTime) {
     let mut first: std::collections::BTreeMap<String, std::time::SystemTime> = Default::default();
     for f in crate::build::find_files_rec(&stage.join("RPMS"), "", ".rpm") {
         let Some(t) = fs::metadata(&f).and_then(|m| m.modified()).ok().filter(|t| *t > since) else { continue };
@@ -5224,13 +5239,24 @@ mod tests {
         std::fs::write(&abs, "2").unwrap();
         let abs_changed = builder_code_hash(&common, &cp).unwrap();
         assert_ne!(abs_changed, dir_changed);
-        // the release config's list replaces the common one
+        // the release config's entries merge into the common ones (build.py's
+        // merge_dicts: a dict recursively), and one it names again wins
         std::fs::write(common.join("tools/other"), "o").unwrap();
         let rp = serde_json::json!({"copy-to-sandbox": {"o": {"src": "tools/other"}}});
-        let over = builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap();
+        let merged = merged_params(&cp, &rp);
+        assert_eq!(merged["copy-to-sandbox"].as_object().unwrap().len(), 3, "{merged}");
+        let over = builder_code_hash(&common, &merged).unwrap();
         assert_ne!(over, abs_changed);
         std::fs::write(common.join("tools/other"), "O").unwrap();
-        assert_ne!(builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap(), over, "the override's file is what is keyed");
+        let over2 = builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap();
+        assert_ne!(over2, over, "the release's own entry is keyed");
+        std::fs::write(common.join("tools/dir/a"), "A").unwrap();
+        assert_ne!(builder_code_hash(&common, &merged_params(&cp, &rp)).unwrap(), over2, "and the common ones still are");
+        let swap = merged_params(&cp, &serde_json::json!({"copy-to-sandbox": {"d": {"src": "tools/other"}}}));
+        assert_eq!(swap["copy-to-sandbox"]["d"]["src"], "tools/other", "a named entry is replaced");
+        // a list replaces, as merge_dicts does
+        let lists = merged_params(&serde_json::json!({"l": [1, 2], "x": {"a": 1, "b": 2}}), &serde_json::json!({"l": [3], "x": {"b": 3}}));
+        assert_eq!(lists, serde_json::json!({"l": [3], "x": {"a": 1, "b": 3}}));
         // unreadable: no key
         let gone = serde_json::json!({"copy-to-sandbox": {"x": {"src": "tools/missing"}}});
         assert!(builder_code_hash(&common, &gone).is_none());
@@ -5243,9 +5269,12 @@ mod tests {
         let pb = t.join("common/support/package-builder");
         std::fs::create_dir_all(&pb).unwrap();
         std::fs::create_dir_all(t.join("common/common/data")).unwrap();
-        std::fs::write(pb.join("constants.py"), "class _C:\n    listCoreToolChainPackages = []\n    listToolChainPackages = []\n    listToolChainRPMsToInstall = []\n    extraPackagesList = []\n    userDefinedMacros = {'dist': '.ph5'}\n    def __getattr__(self, n):\n        return lambda *a, **k: None\nconstants = _C()\n").unwrap();
+        std::fs::write(pb.join("constants.py"), "class _C:\n    listCoreToolChainPackages = []\n    listToolChainPackages = []\n    listToolChainRPMsToInstall = []\n    extraPackagesList = []\n    userDefinedMacros = {'dist': '.ph5'}\n    def setSubreleaseVersion(self, v):\n        self.userDefinedMacros['photon_subrelease'] = v\n    def __getattr__(self, n):\n        return lambda *a, **k: None\nconstants = _C()\n").unwrap();
         std::fs::write(pb.join("SpecData.py"), "class _D:\n    pass\nclass SPECS:\n    @staticmethod\n    def getData():\n        return _D()\n").unwrap();
         std::fs::write(pb.join("StringUtils.py"), "class StringUtils:\n    pass\n").unwrap();
+        if !pb.join("PackageManager.py").exists() {
+            std::fs::write(pb.join("PackageManager.py"), "class PackageManager:\n    def _createBuildImage(self, overwrite=False):\n        self._createSandboxBase(\n            overwrite=overwrite,\n            packagesToInstall=[\n                \"coreutils-selinux\",\n                \"shadow\",\n                \"rpm-build\",\n            ],\n        )\n").unwrap();
+        }
         std::fs::write(t.join("common/build-config.json"), serde_json::json!({"photon-build-param": {"pkg-build-options": "opts-a.json", "package-repo-url": "https://repo/$releasever/common"}}).to_string()).unwrap();
         std::fs::write(t.join("common/common/data/opts-a.json"), r#"{"llvm": {"macros": ["a"]}}"#).unwrap();
         std::fs::write(t.join("common/common/data/opts-b.json"), r#"{"llvm": {"macros": ["b"]}}"#).unwrap();
@@ -5309,6 +5338,21 @@ mod tests {
         let out = plan_driver_out(&t, serde_json::json!({"pkg-build-options": "missing.json"}), &[]);
         let mut ctx = crate::pkgstore::KeyCtx::default();
         assert!(apply_plan(&mut ctx, "base", &vars, &out).unwrap_err().contains("missing.json"));
+        // the base sandbox's install list, from the builder's own code
+        let out = plan_driver_out(&t, serde_json::json!({}), &[]);
+        assert_eq!(out.base, vec!["coreutils-selinux", "shadow", "rpm-build"]);
+        // PHOTON_SUBRELEASE over the config, as build.py takes it
+        assert_eq!(out.macros.get("photon_subrelease").map(String::as_str), Some("93"));
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("PHOTON_SUBRELEASE", "91")]);
+        assert_eq!(out.macros.get("photon_subrelease").map(String::as_str), Some("91"));
+        let mut ctx = crate::pkgstore::KeyCtx::default();
+        apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(ctx.variant.get("photon_subrelease").map(String::as_str), Some("91"));
+        // a builder whose list is not a literal: off
+        let pb = t.join("common/support/package-builder");
+        std::fs::write(pb.join("PackageManager.py"), "PKGS = ['a']\nclass PackageManager:\n    def _createBuildImage(self):\n        self._createSandboxBase(packagesToInstall=PKGS)\n").unwrap();
+        let out = plan_driver_out(&t, serde_json::json!({}), &[]);
+        assert!(out.off.iter().any(|o| o.contains("base sandbox's install list")), "{:?}", out.off);
         let _ = std::fs::remove_dir_all(&t);
     }
 
