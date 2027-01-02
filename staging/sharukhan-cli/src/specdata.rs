@@ -170,7 +170,7 @@ print("DEPS-OK %d" % len(seen))
 /// from published repositories (versioned BuildRequires, ExtraBuildRequires,
 /// ExtraBuildRequiresSansSnapshot), its BuildRequires names and the binary
 /// packages the builder looks for.
-const PLAN_DRIVER: &str = r#"
+pub(crate) const PLAN_DRIVER: &str = r#"
 import json, os, sys
 pb, common_specs, release_specs, cfg, logdir, rpmdir, preq, mode, names_file = sys.argv[1:10]
 sys.path.insert(0, pb)
@@ -190,9 +190,12 @@ for k, v in {"KAT_BUILD": "kat-build", "CANISTER_BUILD": "canister-build", "ACVP
     if os.environ.get(k):
         params[v] = os.environ[k]
 def on(v):
-    return str(v).strip().lower() in ("1", "true", "yes", "y", "on", "enable_stop_on_error")
-# what the package store cannot key: it is turned off for this make
-if on(params.get("rpm-check-flag", False)):
+    return str(v).strip().lower() in ("1", "y", "yes", "t", "true", "on", "enable", "enable_stop_on_error")
+# what the package store cannot key: it is turned off for this make. The
+# builder tests rpm-check-flag by Python truth, and build.py stores any
+# non-empty RPMCHECK it does not read as true as that string ("0" included):
+# a set RPMCHECK, or a truthy flag, is check mode.
+if os.environ.get("RPMCHECK") or params.get("rpm-check-flag", False):
     print("OFF rpm check mode")
 for k, why in (("bootstrap-repo-path", "a bootstrap repository is enabled"), ("package-repo-path", "the published repository is a local path"),
                ("resume-build", "resume-build reuses half-built trees"), ("rebuild", "rebuild mode"), ("toolchain-bootstrap", "toolchain bootstrap mode")):
@@ -204,6 +207,14 @@ for k in sorted(params):
     if k in ("poi-image", "target", "threads", "loglevel", "photon-subrelease", "start-scheduler-server"):
         continue
     print("PARAM %s %s" % (k, json.dumps(params[k], sort_keys=True)))
+# the package build options in effect (build.py: common/data/<file>), by content
+opt = params.get("pkg-build-options")
+if opt:
+    optf = opt if os.path.isabs(opt) else os.path.join(pb, "..", "..", "common", "data", opt)
+    try:
+        print("OPTS " + json.dumps(json.load(open(optf)), sort_keys=True))
+    except Exception:
+        print("OFF the package build options file %s cannot be read" % opt)
 constants.addSpecPath(common_specs)
 constants.addSpecPath(release_specs)
 os.makedirs(logdir, exist_ok=True)
@@ -292,8 +303,11 @@ for x in order:
     extra = 1 if d.getExtraBuildRequiresForPackage(s, v) else 0
     sans = 1 if d.getExtraBuildRequiresSansSnapshotForPackage(s, v) else 0
     print(f"PLAN {s} {v} {0 if built(s, v) else 1} {stage} {strict} {extra} {sans} {d.getSpecFile(s, v)}")
-    for b in d._getSpecObjField(s, v, field=lambda o: o.buildRequires):
-        print(f"BR {s} {v} {b.package}")
+    # what the sandbox installs besides the toolchain: BuildRequires, and the
+    # ExtraBuildRequires (with or without the snapshot)
+    for fld in (lambda o: o.buildRequires, lambda o: o.extraBuildRequires, lambda o: o.extraBuildRequiresSansSnapshot):
+        for b in d._getSpecObjField(s, v, field=fld) or []:
+            print(f"BR {s} {v} {b.package}")
     for r in d.getRPMPackages(s, v):
         print(f"RPM {s} {v} {r} {d.getBuildArch(r, v)}")
 # every macro the builder passes to rpmbuild (SpecData adds the KERNEL_* ones)
@@ -314,6 +328,7 @@ pub fn parse_plan(stdout: &str) -> Option<crate::pkgstore::PlanOut> {
             Some("TC") if f.len() == 2 => out.tc.push(f[1].to_string()),
             Some("OFF") => out.off.push(f[1..].join(" ")),
             Some("PARAM") => out.params.push(f[1..].join(" ")),
+            Some("OPTS") => out.opts = Some(f[1..].join(" ")),
             Some("MACRO") if f.len() >= 2 => {
                 out.macros.insert(f[1].to_string(), f[2..].join(" "));
             }

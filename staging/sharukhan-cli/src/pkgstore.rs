@@ -74,7 +74,10 @@
 //! an entry. Every placed file is hashed against the manifest; a mismatch
 //! discards the entry and the package is built. The newest
 //! [`KEEP_PER_SPEC`] entries of each spec are kept, and the store's own bytes
-//! (files no stage links any more) are held under [`MAX_OWN_BYTES`].
+//! (files no stage links any more) are held under the smaller of
+//! SHARUKHAN_PKG_STORE_MAX_GB (default [`DEFAULT_MAX_GB`] GiB) and
+//! [`FREE_SHARE_PCT`] % of the free space; below [`MIN_FREE_GB`] GB free
+//! nothing is filed, and every make prunes the store as it opens it.
 //! `SHARUKHAN_PKG_STORE=off` turns it off.
 
 use crate::rpmhdr::Hdr;
@@ -91,8 +94,13 @@ pub const PROVENANCE: &str = ".sharukhan-pkg-provenance.tsv";
 const SCHEMA: &str = "1";
 pub const KEEP_PER_SPEC: usize = 3;
 /// The store's own bytes (files no stage shares by hard link) are pruned,
-/// oldest entry first, beyond this.
-pub const MAX_OWN_BYTES: u64 = 20 << 30;
+/// oldest entry first, beyond SHARUKHAN_PKG_STORE_MAX_GB or this many GiB.
+pub const DEFAULT_MAX_GB: u64 = 10;
+/// ... and beyond this share (%) of the free space at filing time.
+pub const FREE_SHARE_PCT: u64 = 15;
+/// Below this much free space (GB) on its filesystem nothing is filed: the
+/// gate's own build headroom.
+pub const MIN_FREE_GB: u64 = 60;
 /// The macros the package builder passes that differ between roots and runs.
 pub const VARIANT_MACROS: &[&str] = &["photon_subrelease", "photon_build_number", "phvcs"];
 
@@ -433,13 +441,25 @@ fn requirement_names(dep: &str) -> Vec<String> {
 impl Pool {
     pub fn new(cands: Vec<Rc<Cand>>) -> Pool {
         let mut p = Pool {
-            cands,
+            cands: Vec::with_capacity(cands.len()),
             by_prov: HashMap::new(),
             by_file: HashMap::new(),
             obsoleters: HashMap::new(),
             supplementers: HashMap::new(),
         };
-        for (i, c) in p.cands.iter().enumerate() {
+        for c in cands {
+            p.push(c);
+        }
+        p
+    }
+
+    /// Index one more candidate (an RPM a lookup placed).
+    pub fn push(&mut self, c: Rc<Cand>) {
+        let i = self.cands.len();
+        self.cands.push(c);
+        let p = self;
+        {
+            let c = p.cands[i].clone();
             let h = &c.hdr;
             p.by_prov.entry(h.name.clone()).or_default().push(i);
             for pr in &h.provides {
@@ -461,7 +481,6 @@ impl Pool {
                 }
             }
         }
-        p
     }
 
     fn providers(&self, req: &str) -> Vec<usize> {
@@ -483,8 +502,19 @@ pub struct Closure {
 }
 
 /// Everything installable from `seeds` over `pool`: see the module doc.
+#[cfg(test)]
 pub fn closure(pool: &Pool, seeds: &[String]) -> Closure {
-    let mut seen = vec![false; pool.cands.len()];
+    closure_skipping(pool, seeds, None)
+}
+
+/// [`closure`], leaving out every candidate of the source RPM `skip` (a
+/// spec's own outputs, which do not exist while it builds).
+pub fn closure_skipping(pool: &Pool, seeds: &[String], skip: Option<&str>) -> Closure {
+    let mut seen: Vec<bool> = pool
+        .cands
+        .iter()
+        .map(|c| skip.is_some() && c.hdr.sourcerpm.as_deref() == skip)
+        .collect();
     let mut out = Closure::default();
     let reqs: VecDeque<String> = seeds.iter().flat_map(|s| requirement_names(s)).collect();
     let mut asked = BTreeSet::new();
@@ -624,6 +654,8 @@ pub struct PlanOut {
     pub params: Vec<String>,
     /// why the store cannot key this make at all
     pub off: Vec<String>,
+    /// the package build options file in effect, as canonical JSON
+    pub opts: Option<String>,
 }
 
 /// The inputs every package of one build shares.
@@ -697,7 +729,10 @@ pub struct Inputs {
 /// Where the candidate set and the stage stand for one computation.
 pub struct View<'a> {
     pub stage: &'a Path,
+    /// the candidates [`compute`] pools; a pass's [`Pools`] hold their own
+    #[cfg_attr(not(test), allow(dead_code))]
     pub local: &'a [Cand],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub remote: &'a Remote,
     pub tc: &'a [String],
     pub ctx: &'a KeyCtx,
@@ -746,33 +781,83 @@ pub struct Computed {
 
 /// The key of `plan` over `view`. Its own outputs at its NEVR are left out
 /// (they do not exist while it builds).
+/// One key over pools of its own (a test's single computation).
+#[cfg(test)]
 pub fn compute(s: &mut Session, plan: &SpecPlan, view: &View) -> Result<Computed, String> {
-    let repos = plan.repos();
-    let own = plan.srpm();
-    let mut cands: Vec<Rc<Cand>> = view
-        .local
-        .iter()
-        .filter(|c| c.hdr.sourcerpm.as_deref() != Some(own.as_str()))
-        .cloned()
-        .map(Rc::new)
-        .collect();
-    for (repo, list) in [
-        (Repo::Snapshot, &view.remote.snapshot),
-        (Repo::Packages, &view.remote.packages),
-    ] {
-        if !repos.contains(&repo) {
-            continue;
-        }
-        match list {
-            Ok(v) => cands.extend(v.iter().cloned().map(Rc::new)),
-            Err(e) => return Err(format!("the builder installs from the published {} repository, which cannot be identified: {e}", repo.as_str())),
+    let mut pools = Pools::new(view.local, view.remote);
+    compute_in(s, plan, &mut pools, view)
+}
+
+/// The candidate pools of one pass: one per repository set, built once and
+/// grown by what a lookup places, never rebuilt per spec.
+pub struct Pools {
+    local: Vec<Rc<Cand>>,
+    snapshot: Result<Vec<Rc<Cand>>, String>,
+    packages: Result<Vec<Rc<Cand>>, String>,
+    built: BTreeMap<Vec<Repo>, Pool>,
+}
+
+impl Pools {
+    pub fn new(local: &[Cand], remote: &Remote) -> Pools {
+        let rc = |v: &Result<Vec<Cand>, String>| {
+            v.as_ref()
+                .map(|v| v.iter().cloned().map(Rc::new).collect())
+                .map_err(|e| e.clone())
+        };
+        Pools {
+            local: local.iter().cloned().map(Rc::new).collect(),
+            snapshot: rc(&remote.snapshot),
+            packages: rc(&remote.packages),
+            built: BTreeMap::new(),
         }
     }
-    let pool = Pool::new(cands);
+
+    fn pool(&mut self, repos: &BTreeSet<Repo>) -> Result<&Pool, String> {
+        let key: Vec<Repo> = repos.iter().copied().collect();
+        if !self.built.contains_key(&key) {
+            let mut cands = self.local.clone();
+            for (repo, list) in [
+                (Repo::Snapshot, &self.snapshot),
+                (Repo::Packages, &self.packages),
+            ] {
+                if !repos.contains(&repo) {
+                    continue;
+                }
+                match list {
+                    Ok(v) => cands.extend(v.iter().cloned()),
+                    Err(e) => return Err(format!("the builder installs from the published {} repository, which cannot be identified: {e}", repo.as_str())),
+                }
+            }
+            self.built.insert(key.clone(), Pool::new(cands));
+        }
+        Ok(&self.built[&key])
+    }
+
+    /// RPMs placed into the stage: into the local set and every pool built.
+    fn add_local(&mut self, cands: Vec<Cand>) {
+        for c in cands {
+            let c = Rc::new(c);
+            self.local.push(c.clone());
+            for p in self.built.values_mut() {
+                p.push(c.clone());
+            }
+        }
+    }
+}
+
+/// [`compute`] over pools built once for the pass.
+pub fn compute_in(
+    s: &mut Session,
+    plan: &SpecPlan,
+    pools: &mut Pools,
+    view: &View,
+) -> Result<Computed, String> {
+    let own = plan.srpm();
+    let pool = pools.pool(&plan.repos())?;
     let mut seeds: Vec<String> = plan.brs.clone();
     seeds.extend(view.tc.iter().cloned());
     seeds.push("build-essential".into());
-    let cl = closure(&pool, &seeds);
+    let cl = closure_skipping(pool, &seeds, Some(own.as_str()));
     let prov = read_provenance(view.stage);
     let mut reads = spec_dir_reads(&plan.dir);
     let mut ins: Vec<String> = Vec::new();
@@ -1059,7 +1144,11 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
         prov.insert(r.clone(), (h.clone(), inp.key.clone(), origin.clone()));
     }
     if let Err(e) = write_provenance(stage, &prov) {
-        return Lookup::Refused(e);
+        // unrecorded files would count by their bytes, not the key: take them out
+        for (r, _) in &placed {
+            let _ = fs::remove_file(rpms.join(r));
+        }
+        return Lookup::Blocked(format!("the provenance record cannot be written ({e})"));
     }
     // a reused entry is the newest one when old ones are pruned
     if let Ok(f) = fs::File::options()
@@ -1154,7 +1243,8 @@ pub fn store(
         }
     }
     write_provenance(stage, &prov)?;
-    prune(root, &plan.spec, say);
+    // the byte bound: once per filing pass (file_built), and at open
+    prune_spec(root, &plan.spec, say);
     Ok(())
 }
 
@@ -1168,10 +1258,53 @@ fn own_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// Keep the newest [`KEEP_PER_SPEC`] entries of `spec`, then the store's own
-/// bytes under [`MAX_OWN_BYTES`]. Runs under the exclusive lock: no restore
-/// copies from an entry while it goes.
-fn prune(root: &Path, spec: &str, say: &mut dyn FnMut(&str)) {
+/// The store's size bound: SHARUKHAN_PKG_STORE_MAX_GB or [`DEFAULT_MAX_GB`],
+/// and never more than [`FREE_SHARE_PCT`] % of the free space.
+pub fn cap_bytes(max_gb: Option<u64>, free_gb: u64) -> u64 {
+    let set = max_gb.unwrap_or(DEFAULT_MAX_GB) << 30;
+    set.min((free_gb << 30) / 100 * FREE_SHARE_PCT)
+}
+
+/// SHARUKHAN_PKG_STORE_MAX_GB: a whole number of GiB, else the default.
+pub fn max_gb_env() -> Option<u64> {
+    std::env::var("SHARUKHAN_PKG_STORE_MAX_GB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Prune the whole store under its bound: as a make opens it, and after a
+/// filing pass.
+pub fn prune_at_open(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
+    if !root.is_dir() {
+        return;
+    }
+    match lock(root, false) {
+        Ok(_l) => prune(root, None, cap, say),
+        Err(e) => say(&format!("  package store: not pruned ({e})")),
+    }
+}
+
+/// Keep the newest [`KEEP_PER_SPEC`] entries of `spec` (of every spec with
+/// None), then the store's own bytes under `cap`. Runs under the exclusive
+/// lock: no restore copies from an entry while it goes.
+fn prune(root: &Path, spec: Option<&str>, cap: u64, say: &mut dyn FnMut(&str)) {
+    let specs: Vec<String> = match spec {
+        Some(s) => vec![s.to_string()],
+        None => fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
+            .collect(),
+    };
+    for spec in &specs {
+        prune_spec(root, spec, say);
+    }
+    prune_bytes(root, cap, say);
+}
+
+fn prune_spec(root: &Path, spec: &str, say: &mut dyn FnMut(&str)) {
     for old in spec_entries(root, spec).into_iter().skip(KEEP_PER_SPEC) {
         say(&format!(
             "  package store: pruned {spec} entry {} (keeping the newest {KEEP_PER_SPEC})",
@@ -1182,6 +1315,9 @@ fn prune(root: &Path, spec: &str, say: &mut dyn FnMut(&str)) {
         ));
         discard(&old);
     }
+}
+
+fn prune_bytes(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
     let mut all: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
     for e in fs::read_dir(root).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
@@ -1201,14 +1337,14 @@ fn prune(root: &Path, spec: &str, say: &mut dyn FnMut(&str)) {
     let mut total: u64 = all.iter().map(|x| x.2).sum();
     all.sort_by_key(|e| e.0);
     for (_, d, b) in all {
-        if total <= MAX_OWN_BYTES {
+        if total <= cap {
             break;
         }
         say(&format!(
-            "  package store: pruned {} ({} MiB of its own, the store holds more than {} GiB)",
+            "  package store: pruned {} ({} MiB of its own, the store holds more than {} MiB)",
             d.display(),
             b >> 20,
-            MAX_OWN_BYTES >> 30
+            cap >> 20
         ));
         discard(&d);
         total = total.saturating_sub(b);
@@ -1348,63 +1484,124 @@ pub struct Env<'a> {
     pub remote: &'a Remote,
     /// spec name -> why it is never shared
     pub excluded: &'a BTreeMap<String, String>,
+    /// free space on the store's filesystem, in GB, measured before filing
+    /// (None: unknown, and nothing is filed)
+    pub free_gb: Option<u64>,
+    /// SHARUKHAN_PKG_STORE_MAX_GB, if set
+    pub max_gb: Option<u64>,
 }
 
 fn origin(ctx: &KeyCtx) -> String {
     format!("{} run {}", ctx.root_label, ctx.run_label)
 }
 
-/// Before a make: every unbuilt spec of `plan` whose closure no other unbuilt
-/// spec feeds is looked up; a hit is placed and counts as built, and the
-/// rounds repeat until nothing more is found. Returns the specs reused.
+/// How long one make's lookups may take before the make builds the rest.
+pub const LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The headers of a stored entry's RPMs, when `inp` has one.
+fn peek(s: &mut Session, root: &Path, plan: &SpecPlan, inp: &Inputs) -> Option<Vec<Cand>> {
+    let dir = root.join(&plan.spec).join(&inp.key);
+    let man = parse_manifest(&fs::read_to_string(dir.join("manifest.tsv")).ok()?);
+    let mut v = Vec::new();
+    for (rel, _) in man {
+        let p = dir.join("rpms").join(&rel);
+        let hdr = s.hdr(&p).ok()?;
+        v.push(Cand {
+            repo: Repo::Local,
+            rel,
+            hdr,
+            sha: None,
+            path: Some(p),
+        });
+    }
+    Some(v)
+}
+
+/// Before a make: every unbuilt spec of `plan` whose closure resolves and
+/// that no other unbuilt spec feeds is looked up. Per round, every hit is
+/// placed at once, except one whose closure would take in another hit's
+/// RPMs (its key would change): it waits for the next round. The candidate
+/// pools are built once and grow by what is placed. The rounds repeat until
+/// nothing more is placed, within [`LOOKUP_BUDGET`]. Returns the specs reused.
 pub fn lookup_all(
     s: &mut Session,
     env: &Env,
     plan: &mut [SpecPlan],
     say: &mut dyn FnMut(&str),
 ) -> Vec<String> {
+    lookup_within(s, env, plan, say, LOOKUP_BUDGET)
+}
+
+pub fn lookup_within(
+    s: &mut Session,
+    env: &Env,
+    plan: &mut [SpecPlan],
+    say: &mut dyn FnMut(&str),
+    budget: std::time::Duration,
+) -> Vec<String> {
+    let t0 = std::time::Instant::now();
     let mut reused = Vec::new();
+    let local = match stage_cands(s, env.stage) {
+        Ok(v) => v,
+        Err(e) => {
+            say(&format!(
+                "  package store: the stage's RPMs cannot be read ({e}); no reuse"
+            ));
+            return reused;
+        }
+    };
+    let mut pools = Pools::new(&local, env.remote);
     let mut settled: BTreeSet<String> = BTreeSet::new();
+    let id = |p: &SpecPlan| format!("{}-{}", p.spec, p.version);
+    let (mut rounds, mut computed) = (0usize, 0usize);
+    let summary = |say: &mut dyn FnMut(&str), rounds: usize, computed: usize, reused: usize| {
+        say(&format!(
+            "  package store: {computed} key(s) in {rounds} round(s), {reused} reused, in {:.1} s",
+            t0.elapsed().as_secs_f64()
+        ));
+    };
+    let view = View {
+        stage: env.stage,
+        local: &[],
+        remote: env.remote,
+        tc: env.tc,
+        ctx: env.ctx,
+    };
     loop {
-        let local = match stage_cands(s, env.stage) {
-            Ok(v) => v,
-            Err(e) => {
-                say(&format!(
-                    "  package store: the stage's RPMs cannot be read ({e}); no reuse"
-                ));
-                return reused;
-            }
-        };
-        let mut progress = false;
+        rounds += 1;
         let mut waiting: Vec<String> = Vec::new();
+        let mut ready: Vec<(usize, Computed)> = Vec::new();
         for i in 0..plan.len() {
-            let p = plan[i].clone();
-            if !p.unbuilt || settled.contains(&format!("{}-{}", p.spec, p.version)) {
+            let p = &plan[i];
+            if !p.unbuilt || settled.contains(&id(p)) {
                 continue;
+            }
+            if t0.elapsed() > budget {
+                say(&format!(
+                    "  package store: lookups stopped after {} s (the limit is {} s); the make builds the rest",
+                    t0.elapsed().as_secs(),
+                    budget.as_secs()
+                ));
+                summary(say, rounds, computed, reused.len());
+                return reused;
             }
             if let Some(why) = env.excluded.get(&p.spec) {
                 say(&format!(
                     "  package store: {} is never shared: {why}",
                     p.spec
                 ));
-                settled.insert(format!("{}-{}", p.spec, p.version));
+                settled.insert(id(p));
                 continue;
             }
-            let view = View {
-                stage: env.stage,
-                local: &local,
-                remote: env.remote,
-                tc: env.tc,
-                ctx: env.ctx,
-            };
-            let c = match compute(s, &p, &view) {
+            computed += 1;
+            let c = match compute_in(s, p, &mut pools, &view) {
                 Ok(c) => c,
                 Err(e) => {
                     say(&format!(
                         "  package store: {}-{} is not shared: {e}",
                         p.spec, p.version
                     ));
-                    settled.insert(format!("{}-{}", p.spec, p.version));
+                    settled.insert(id(p));
                     continue;
                 }
             };
@@ -1433,25 +1630,107 @@ pub fn lookup_all(
                 waiting.push(format!("{} (waits for {})", p.spec, feeds.join(", ")));
                 continue;
             }
-            settled.insert(format!("{}-{}", p.spec, p.version));
+            ready.push((i, c));
+        }
+        // the entries of the ready specs; a miss is settled
+        let mut hits: Vec<(usize, Computed, Vec<Cand>)> = Vec::new();
+        for (i, c) in ready {
+            settled.insert(id(&plan[i]));
+            match peek(s, env.store, &plan[i], &c.inputs) {
+                Some(cands) => hits.push((i, c, cands)),
+                None => {
+                    let p = &plan[i];
+                    let key = short(&c.inputs.key).to_string();
+                    if let Lookup::Miss(why) = restore(env.store, p, &c.inputs, env.stage) {
+                        say(&format!("  package store: no {}-{} stored under key {key}; the build makes it, because:", p.spec, p.version));
+                        for w in why.iter().take(8) {
+                            say(&format!("    - {w}"));
+                        }
+                        if why.len() > 8 {
+                            say(&format!("    - and {} more input(s)", why.len() - 8));
+                        }
+                    }
+                }
+            }
+        }
+        // A hit whose closure, with every hit's RPMs in the stage, would take
+        // in another hit's: its key would change, so it waits a round.
+        let mut deferred: BTreeSet<usize> = BTreeSet::new();
+        if hits.len() > 1 {
+            let mut by_repos: BTreeMap<Vec<Repo>, Vec<usize>> = BTreeMap::new();
+            for (h, (i, _, _)) in hits.iter().enumerate() {
+                by_repos
+                    .entry(plan[*i].repos().into_iter().collect())
+                    .or_default()
+                    .push(h);
+            }
+            for (repos, members) in by_repos {
+                let base = match pools.pool(&repos.iter().copied().collect()) {
+                    Ok(p) => p.cands.clone(),
+                    Err(_) => continue,
+                };
+                let first = base.len();
+                let mut owner = Vec::new();
+                let mut cands = base;
+                for (h, (_, _, hc)) in hits.iter().enumerate() {
+                    for c in hc {
+                        cands.push(Rc::new(c.clone()));
+                        owner.push(h);
+                    }
+                }
+                let pool = Pool::new(cands);
+                for h in members {
+                    let p = &plan[hits[h].0];
+                    let mut seeds: Vec<String> = p.brs.clone();
+                    seeds.extend(env.tc.iter().cloned());
+                    seeds.push("build-essential".into());
+                    let own = p.srpm();
+                    let cl = closure_skipping(&pool, &seeds, Some(own.as_str()));
+                    if cl
+                        .members
+                        .iter()
+                        .any(|&m| m >= first && owner[m - first] != h)
+                    {
+                        deferred.insert(h);
+                    }
+                }
+            }
+            if deferred.len() == hits.len() {
+                // each takes in another's: place the first, the rest re-key
+                deferred.remove(&0);
+            }
+        }
+        let mut placed_any = false;
+        for (h, (i, c, _)) in hits.into_iter().enumerate() {
+            if deferred.contains(&h) {
+                settled.remove(&id(&plan[i]));
+                continue;
+            }
+            let p = plan[i].clone();
             let key = short(&c.inputs.key).to_string();
             match restore(env.store, &p, &c.inputs, env.stage) {
                 Lookup::Reused(rels, from) => {
                     say(&format!("  reused {}-{} from the package store (key {key}, built in {from}): {} RPM(s), every one verified by sha256", p.spec, p.version, rels.len()));
+                    let rpms = env.stage.join("RPMS");
+                    let mut new = Vec::new();
+                    for r in &rels {
+                        let path = rpms.join(r);
+                        if let Ok(hdr) = s.hdr(&path) {
+                            new.push(Cand {
+                                repo: Repo::Local,
+                                rel: r.clone(),
+                                hdr,
+                                sha: None,
+                                path: Some(path),
+                            });
+                        }
+                    }
+                    pools.add_local(new);
                     plan[i].unbuilt = false;
                     reused.push(p.spec.clone());
-                    progress = true;
-                    break; // the stage changed: recompute every closure
+                    placed_any = true;
                 }
-                Lookup::Miss(why) => {
-                    say(&format!("  package store: no {}-{} stored under key {key}; the build makes it, because:", p.spec, p.version));
-                    for w in why.iter().take(8) {
-                        say(&format!("    - {w}"));
-                    }
-                    if why.len() > 8 {
-                        say(&format!("    - and {} more input(s)", why.len() - 8));
-                    }
-                }
+                Lookup::Miss(_) => say(&format!("  package store: the entry of {}-{} went away; the build makes it", p.spec, p.version)),
                 Lookup::Refused(why) => say(&format!("  package store: REFUSED the stored {}-{} under key {key}: {why}; the build makes it", p.spec, p.version)),
                 Lookup::Blocked(why) => say(&format!(
                     "  package store: {}-{} not reused (key {key}): {why}; the build makes it",
@@ -1459,12 +1738,13 @@ pub fn lookup_all(
                 )),
             }
         }
-        if !progress {
+        if !placed_any {
             for w in waiting {
                 say(&format!(
                     "  package store: not looked up: {w}; the build makes it"
                 ));
             }
+            summary(say, rounds, computed, reused.len());
             return reused;
         }
     }
@@ -1481,7 +1761,32 @@ pub fn file_built(
     say: &mut dyn FnMut(&str),
 ) {
     use std::os::unix::fs::MetadataExt;
+    match env.free_gb {
+        Some(g) if g >= MIN_FREE_GB => {}
+        Some(g) => {
+            say(&format!(
+                "  package store: not filing, {g} GB free (below {MIN_FREE_GB} GB)"
+            ));
+            return;
+        }
+        None => {
+            say("  package store: not filing, the free space of its filesystem cannot be read");
+            return;
+        }
+    }
+    let cap = cap_bytes(env.max_gb, env.free_gb.unwrap_or(0));
     let rpms = env.stage.join("RPMS");
+    // the stage as the builds left it: nothing below changes its RPMs
+    let local = match stage_cands(s, env.stage) {
+        Ok(v) => v,
+        Err(e) => {
+            say(&format!(
+                "  package store: the stage's RPMs cannot be read ({e}); nothing stored"
+            ));
+            return;
+        }
+    };
+    let mut pools = Pools::new(&local, env.remote);
     // When each file entered the stage, read before anything is filed: the
     // store's hard links change a file's ctime.
     let entered: HashMap<PathBuf, SystemTime> = crate::build::find_files_rec(&rpms, "", ".rpm")
@@ -1509,15 +1814,6 @@ pub fn file_built(
             say(&format!("  package store: {} not stored: {why}", p.spec));
             continue;
         }
-        let local = match stage_cands(s, env.stage) {
-            Ok(v) => v,
-            Err(e) => {
-                say(&format!(
-                    "  package store: the stage's RPMs cannot be read ({e}); nothing stored"
-                ));
-                return;
-            }
-        };
         // every output of this build: each RPM of its source RPM
         let own = p.srpm();
         let files: Vec<PathBuf> = local
@@ -1541,7 +1837,7 @@ pub fn file_built(
             tc: env.tc,
             ctx: env.ctx,
         };
-        let c = match compute(s, p, &view) {
+        let c = match compute_in(s, p, &mut pools, &view) {
             Ok(c) => c,
             Err(e) => {
                 say(&format!(
@@ -1586,6 +1882,7 @@ pub fn file_built(
             ));
         }
     }
+    prune_at_open(env.store, cap, say);
 }
 
 #[cfg(test)]
@@ -1826,6 +2123,8 @@ mod tests {
             tc: &tc,
             remote,
             excluded,
+            free_gb: Some(100),
+            max_gb: None,
         };
         let mut plan = plans(tree);
         mutate(&mut plan);
@@ -1835,7 +2134,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(15));
         let mut calls = Vec::new();
         fake_make(stage, &mut plan, &mut calls);
-        let all = plans(tree);
+        let mut all = plans(tree);
+        mutate(&mut all);
         file_built(&mut s, &env, &all, since, &mut |l| log.push(l.to_string()));
         Run { log, calls, reused }
     }
@@ -2358,6 +2658,8 @@ mod tests {
             tc: &tc,
             remote: &remote,
             excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
         };
         let mut plan = plans(&tb);
         let mut log = Vec::new();
@@ -2380,6 +2682,416 @@ mod tests {
         assert!(plan[0].unbuilt, "lib is still built");
         // the entry itself is fine and stays
         assert_eq!(spec_entries(&store, "lib").len(), 1);
+    }
+
+    /// The snapshot with mpfr at `ver`, and a readable (empty) full repository.
+    fn snapshot_v(ver: &str) -> Remote {
+        let xml = format!(
+            "<metadata><package type=\"rpm\"><name>mpfr</name><arch>x86_64</arch><version epoch=\"0\" ver=\"{ver}\" rel=\"1.ph5\"/>\
+<checksum type=\"sha256\" pkgid=\"YES\">{SHA_A}</checksum><location href=\"x86_64/mpfr-{ver}-1.ph5.x86_64.rpm\"/>\
+<format><rpm:provides><rpm:entry name=\"mpfr\"/></rpm:provides></format></package></metadata>"
+        );
+        Remote {
+            snapshot: parse_primary(&xml, Repo::Snapshot, None),
+            packages: Ok(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn a_changed_snapshot_version_of_an_extra_build_require_changes_the_key() {
+        let t = tmp("ebr");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        // app installs mpfr by ExtraBuildRequires (the plan driver lists it
+        // among the BuildRequires); lib does not install it
+        let ebr = |p: &mut Vec<SpecPlan>| {
+            p[0].brs = vec!["gcc".into()];
+            p[1].extra = true;
+            p[1].brs.push("mpfr".into());
+        };
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot_v("4.2.1"),
+            &none,
+            &ebr,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        let b = run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot_v("4.2.2"),
+            &none,
+            &ebr,
+        );
+        assert_eq!(b.reused, vec!["lib"], "{:?}", b.log);
+        assert_eq!(b.calls, vec!["app"]);
+        assert!(
+            b.log.iter().any(|l| l.contains(
+                "the build root RPM snapshot:mpfr-4.2.2-1.ph5.x86_64.rpm is a new input"
+            )),
+            "{:?}",
+            b.log
+        );
+        assert!(
+            b.log.iter().any(|l| l.contains(
+                "the build root RPM snapshot:mpfr-4.2.1-1.ph5.x86_64.rpm is no longer an input"
+            )),
+            "{:?}",
+            b.log
+        );
+    }
+
+    #[test]
+    fn a_failed_provenance_write_leaves_no_placed_rpm() {
+        let t = tmp("provfail");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        // the record's temp file cannot be written: a directory is in its way
+        fs::create_dir_all(sb.join(format!("{PROVENANCE}.tmp"))).unwrap();
+        let mut s = Session::default();
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let c = ctx("b");
+        let env = Env {
+            store: &store,
+            stage: &sb,
+            ctx: &c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut plan = plans(&tb);
+        let mut log = Vec::new();
+        let reused = lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+        assert!(reused.is_empty(), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains("the provenance record cannot be written")),
+            "{log:?}"
+        );
+        for f in ["lib-1-1.ph5.x86_64.rpm", "lib-devel-1-1.ph5.x86_64.rpm"] {
+            assert!(
+                !sb.join("RPMS/x86_64").join(f).exists(),
+                "{f} was left placed"
+            );
+        }
+        assert!(plan[0].unbuilt);
+        assert_eq!(
+            spec_entries(&store, "lib").len(),
+            1,
+            "the entry itself is fine and stays"
+        );
+    }
+
+    #[test]
+    fn the_store_is_bounded_by_the_setting_and_the_free_space() {
+        assert_eq!(cap_bytes(None, 1000), DEFAULT_MAX_GB << 30);
+        assert_eq!(
+            cap_bytes(Some(50), 100),
+            (100u64 << 30) / 100 * 15,
+            "15 % of 100 GB free is below the 50 GB setting"
+        );
+        assert_eq!(cap_bytes(Some(2), 100), 2 << 30);
+        assert_eq!(cap_bytes(None, 0), 0);
+    }
+
+    #[test]
+    fn under_the_free_space_floor_nothing_is_filed() {
+        let t = tmp("lowfree");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let mut s = Session::default();
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let c = ctx("a");
+        for free in [Some(40), None] {
+            let env = Env {
+                store: &store,
+                stage: &sa,
+                ctx: &c,
+                tc: &tc,
+                remote: &remote,
+                excluded: &none,
+                free_gb: free,
+                max_gb: None,
+            };
+            let since = SystemTime::now() - std::time::Duration::from_millis(5);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut plan = plans(&ta);
+            fake_make(&sa, &mut plan, &mut Vec::new());
+            let mut log = Vec::new();
+            file_built(&mut s, &env, &plans(&ta), since, &mut |l| {
+                log.push(l.to_string())
+            });
+            let want = if free.is_some() {
+                "package store: not filing, 40 GB free"
+            } else {
+                "package store: not filing, the free space"
+            };
+            assert!(log.iter().any(|l| l.contains(want)), "{log:?}");
+            assert!(
+                spec_entries(&store, "lib").is_empty() && spec_entries(&store, "app").is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_make_prunes_the_store_as_it_opens_it() {
+        let t = tmp("pruneopen");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        assert_eq!(spec_entries(&store, "lib").len(), 1);
+        // shared with a stage by hard link, the entries hold no bytes of their own
+        let mut log = Vec::new();
+        prune_at_open(&store, 1, &mut |l| log.push(l.to_string()));
+        assert_eq!(spec_entries(&store, "lib").len(), 1, "{log:?}");
+        // the stage is gone: now they do, beyond a 1-byte bound; and a
+        // leftover temp dir goes too
+        fs::remove_dir_all(sa.join("RPMS")).unwrap();
+        fs::create_dir_all(store.join(".tmp/lib-x-1-2")).unwrap();
+        prune_at_open(&store, 1, &mut |l| log.push(l.to_string()));
+        assert!(
+            spec_entries(&store, "lib").is_empty() && spec_entries(&store, "app").is_empty(),
+            "{log:?}"
+        );
+        assert!(log.iter().any(|l| l.contains("pruned")), "{log:?}");
+        assert_eq!(fs::read_dir(store.join(".tmp")).unwrap().count(), 0);
+        // and an unbounded store is left alone
+        let (tb, sb) = root(&t.0, "b", b"seed");
+        run(
+            &store,
+            &tb,
+            &sb,
+            &ctx("b"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        fs::remove_dir_all(sb.join("RPMS")).unwrap();
+        prune_at_open(&store, cap_bytes(None, 1000), &mut |_| {});
+        assert_eq!(spec_entries(&store, "lib").len(), 1);
+    }
+
+    /// 600 specs in three layers (each on the one below): the lookups of a
+    /// second root reuse every one in a few rounds and a few seconds.
+    #[test]
+    fn six_hundred_specs_are_looked_up_in_few_rounds_and_seconds() {
+        let t = tmp("many");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        const N: usize = 200;
+        let layer_plans = |tree: &Path| -> Vec<SpecPlan> {
+            let mut v = Vec::new();
+            for l in 0..3 {
+                for i in 0..N {
+                    let spec = format!("l{l}n{i}");
+                    let brs = if l == 0 {
+                        vec!["gcc".to_string()]
+                    } else {
+                        vec![format!("l{}n{i}-devel", l - 1)]
+                    };
+                    v.push(SpecPlan {
+                        spec: spec.clone(),
+                        version: "1-1.ph5".into(),
+                        dir: tree.join(format!("SPECS/{spec}")),
+                        stage: Stage::Packages,
+                        strict: false,
+                        extra: false,
+                        sans: false,
+                        brs,
+                        rpms: vec![
+                            (spec.clone(), "x86_64".into()),
+                            (format!("{spec}-devel"), "x86_64".into()),
+                        ],
+                        unbuilt: true,
+                    });
+                }
+            }
+            v
+        };
+        let make_root = |name: &str| -> (PathBuf, PathBuf) {
+            let (tree, stage) = root(&t.0, name, b"seed");
+            for p in layer_plans(&tree) {
+                fs::create_dir_all(&p.dir).unwrap();
+                fs::write(
+                    p.dir.join(format!("{}.spec", p.spec)),
+                    format!("Name: {}\n", p.spec),
+                )
+                .unwrap();
+            }
+            (tree, stage)
+        };
+        // root a builds layer by layer: each layer's LOGS born after the one below entered
+        let (ta, sa) = make_root("a");
+        let since = SystemTime::now() - std::time::Duration::from_millis(5);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let all = layer_plans(&ta);
+        for l in 0..3 {
+            for p in all.iter().filter(|p| p.spec.starts_with(&format!("l{l}n"))) {
+                fs::create_dir_all(p.logs_dir(&sa)).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            for p in all.iter().filter(|p| p.spec.starts_with(&format!("l{l}n"))) {
+                let req = if l == 0 {
+                    String::new()
+                } else {
+                    format!("l{}n{}-devel", l - 1, &p.spec[3..])
+                };
+                let req: Vec<&str> = if req.is_empty() {
+                    vec![]
+                } else {
+                    vec![req.as_str()]
+                };
+                for (n, _) in &p.rpms {
+                    fs::write(
+                        sa.join(format!("RPMS/x86_64/{n}-1-1.ph5.x86_64.rpm")),
+                        bytes(&Spec {
+                            name: n,
+                            version: "1",
+                            release: "1.ph5",
+                            arch: "x86_64",
+                            sourcerpm: &p.srpm(),
+                            provides: &[],
+                            requires: &req,
+                            files: &[],
+                            payload: b"a",
+                        }),
+                    )
+                    .unwrap();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let ca = ctx("a");
+        let env = Env {
+            store: &store,
+            stage: &sa,
+            ctx: &ca,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut s = Session::default();
+        let mut log = Vec::new();
+        file_built(&mut s, &env, &all, since, &mut |l| log.push(l.to_string()));
+        let stored = log
+            .iter()
+            .filter(|l| l.contains("package store: stored"))
+            .count();
+        assert_eq!(
+            stored,
+            3 * N,
+            "{:?}",
+            log.iter()
+                .filter(|l| !l.contains("stored"))
+                .take(5)
+                .collect::<Vec<_>>()
+        );
+        // root b looks them up
+        let (tb, sb) = make_root("b");
+        let cb = ctx("b");
+        let env = Env {
+            store: &store,
+            stage: &sb,
+            ctx: &cb,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut plan = layer_plans(&tb);
+        let mut s = Session::default();
+        let mut log = Vec::new();
+        let t0 = std::time::Instant::now();
+        let reused = lookup_all(&mut s, &env, &mut plan, &mut |l| log.push(l.to_string()));
+        let took = t0.elapsed();
+        assert_eq!(
+            reused.len(),
+            3 * N,
+            "{:?}",
+            log.iter()
+                .filter(|l| !l.contains("reused"))
+                .take(5)
+                .collect::<Vec<_>>()
+        );
+        let summary = log.iter().find(|l| l.contains(" round(s), ")).unwrap();
+        let rounds: usize = summary
+            .split(" key(s) in ")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(rounds <= 4, "{summary}");
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{summary} ({took:?})"
+        );
+        eprintln!("{summary} ({took:?})");
+        // a budget of nothing: the lookups stop, said so, and the make builds the rest
+        let (tc2, sc) = make_root("c");
+        let cc = ctx("c");
+        let env = Env {
+            store: &store,
+            stage: &sc,
+            ctx: &cc,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let mut plan = layer_plans(&tc2);
+        let mut log = Vec::new();
+        let reused = lookup_within(
+            &mut s,
+            &env,
+            &mut plan,
+            &mut |l| log.push(l.to_string()),
+            std::time::Duration::ZERO,
+        );
+        assert!(reused.is_empty());
+        assert!(
+            log.iter().any(|l| l.contains("lookups stopped after")),
+            "{log:?}"
+        );
     }
 
     #[test]
