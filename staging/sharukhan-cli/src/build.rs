@@ -298,7 +298,6 @@ const HARNESS_COMMON_PATHS: &[&str] = &[
     "build-config.json",                         // rewired by the driver every run
     "common/data/mc_pkg_build_options.json",     // generated canister macros
     "support/package-builder/run-in-chroot.sh",  // fixup: run-in-chroot-fd-255
-    "support/package-builder/PackageBuilder.py", // fixup: package-builder-inputs-at-info
     "support/package-builder/ToolChainUtils.py", // embedded: sans-snapshot-local-canister
 ];
 
@@ -339,7 +338,7 @@ pub fn refuse_foreign_common_edits(cfg: &Config) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .collect();
     let owned = harness_common_paths(cfg);
-    let foreign = foreign_edits(&String::from_utf8_lossy(&out.stdout), &owned, &allowed);
+    let foreign = drop_inputs_fixup(&tree, foreign_edits(&String::from_utf8_lossy(&out.stdout), &owned, &allowed));
     if foreign.is_empty() {
         return Ok(());
     }
@@ -392,6 +391,15 @@ fn harness_common_paths(cfg: &Config) -> Vec<String> {
         }
     }
     owned
+}
+
+/// Of `foreign` (porcelain lines), drop PackageBuilder.py when its only
+/// difference from HEAD is the package-builder-inputs-at-info fixup
+/// (`buildexec::inputs_fixup_only`); any other edit of it stays foreign.
+fn drop_inputs_fixup(tree: &Path, mut foreign: Vec<String>) -> Vec<String> {
+    let file = crate::buildexec::INPUTS_RECORD_FILE;
+    foreign.retain(|l| !(l.get(3..) == Some(file) && l.get(..2).is_some_and(|c| c.trim() == "M") && crate::buildexec::inputs_fixup_only(tree)));
+    foreign
 }
 
 /// The paths in `git status --porcelain` output that are neither owned nor
@@ -2521,6 +2529,44 @@ pub(crate) mod tests {
             foreign_edits(status, &owned, &[]),
             vec![" M common/data/packages_installer_initrd.json".to_string()]
         );
+    }
+
+    /// A fixup-only PackageBuilder.py is not foreign; with another edit it is.
+    #[test]
+    fn package_builder_is_foreign_unless_the_fixup_is_its_only_change() {
+        let t = crate::safepath::test_base().join(format!("shk-foreign-pb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let f = t.join(crate::buildexec::INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let real = include_str!("../tests/fixtures/photon-common/PackageBuilder.py");
+        fs::write(&f, real).unwrap();
+        let g = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&t).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        g(&["init", "-q"]);
+        g(&["add", "."]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"]);
+        let status = || {
+            let o = Command::new("git").arg("-C").arg(&t).args(["status", "--porcelain"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        let owned: Vec<String> = HARNESS_COMMON_PATHS.iter().map(|s| s.to_string()).collect();
+        let crate::buildexec::InputsRecord::Fixable(fixed) = crate::buildexec::inputs_record(real) else { panic!() };
+        fs::write(&f, &fixed).unwrap();
+        assert!(drop_inputs_fixup(&t, foreign_edits(&status(), &owned, &[])).is_empty());
+        fs::write(&f, format!("{fixed}x = 1\n")).unwrap();
+        assert_eq!(
+            drop_inputs_fixup(&t, foreign_edits(&status(), &owned, &[])),
+            vec![" M support/package-builder/PackageBuilder.py".to_string()]
+        );
+        // the clean before a sync run: the same rule
+        fs::write(&f, &fixed).unwrap();
+        let dirty = vec![crate::buildexec::INPUTS_RECORD_FILE.to_string()];
+        assert!(crate::syncrun::unexplained(&t, &dirty, &[]).is_empty());
+        fs::write(&f, format!("{fixed}x = 1\n")).unwrap();
+        assert_eq!(crate::syncrun::unexplained(&t, &dirty, &[]), dirty);
+        let _ = fs::remove_dir_all(&t);
     }
 
     #[test]

@@ -52,12 +52,14 @@
 //! when no other package this make builds produces a name in its closure
 //! (otherwise its sandbox would see RPMs that do not exist yet). After the
 //! make, a freshly built package is filed under the key computed from the
-//! stage as its sandbox saw it: its own outputs left out, and refused when any
-//! member entered the stage after the package builder started it (its
-//! `stage/LOGS/<spec>-<version>` directory's birth time). A member's arrival
-//! is its mtime or birth time (rpmbuild writes into the stage's RPMS, which
-//! the sandbox bind-mounts) or, for a placed RPM, the ledger's placement
-//! time; never its ctime, which a link or unlink elsewhere moves. Lookups repeat in
+//! stage as its sandbox saw it: its own outputs left out. Times never decide
+//! that (a build renamed into the stage keeps its mtime). Each make records
+//! the stage as it begins (every RPM's inode, size and mtime, and where the
+//! package builder's PackageUtils and PackageManager logs end). A closure
+//! member not as it was then must have been built in that make, by a build
+//! the builder's log shows done before this one started, in a make that
+//! built one package at a time, and not rebuilt after; else nothing is
+//! filed. Lookups repeat in
 //! rounds, so a reused toolchain package makes its dependents ready.
 //!
 //! **Every file the build writes.** An entry holds what the build's log
@@ -69,8 +71,10 @@
 //! filed.
 //!
 //! **What the sandbox really had.** Before filing, the build's installed set
-//! as the package builder lists it (`tdnf list --installed -j`, in its
-//! debug log) must be closure members by NEVRA, and a package the base
+//! as the package builder lists it (`tdnf list --installed -j`, at info with
+//! the package-builder-inputs-at-info fixup) must be closure members by
+//! NEVRA, each the version the key resolves for its name (the newest in the
+//! highest-priority repository holding it), and a package the base
 //! sandbox (`stage/images/sandboxBase`, made once) holds must carry the
 //! header digest of the stage RPM of that NEVRA. An unrecorded list, or any
 //! mismatch, files nothing.
@@ -972,20 +976,14 @@ pub fn placed_rels(stage: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// When a stage RPM arrived, as far as anything can tell: the latest of its
-/// mtime, its birth time (where the filesystem keeps one) and the time a
-/// restore placed it. Never its ctime, which any link or unlink of the
-/// inode moves.
-fn arrival(path: &Path, placed: Option<SystemTime>) -> Option<SystemTime> {
-    let md = fs::metadata(path).ok()?;
-    let mut t = md.modified().ok()?;
-    if let Ok(b) = md.created() {
-        t = t.max(b);
-    }
-    if let Some(p) = placed {
-        t = t.max(p);
-    }
-    Some(t)
+/// A closure member as the installed-set check reads it.
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub name: String,
+    pub evr: String,
+    pub arch: String,
+    pub header_sha256: Option<String>,
+    pub repo: Repo,
 }
 
 /// The result of the closure for one spec: its members and what it needs.
@@ -998,9 +996,9 @@ pub struct Computed {
     /// local members, for the after-the-build check
     pub local_members: Vec<PathBuf>,
     /// every member as (name, evr, arch) with its header sha256 where the
-    /// member is a stage file: what the sandbox's installed set is checked
-    /// against
-    pub members: Vec<(String, String, String, Option<String>)>,
+    /// member is a stage file, and its repository: what the sandbox's
+    /// installed set is checked against
+    pub members: Vec<Member>,
 }
 
 /// The key of `plan` over `view`. Its own outputs at its NEVR are left out
@@ -1096,12 +1094,13 @@ pub fn compute_in(
     let mut members = Vec::new();
     for &i in &cl.members {
         let c = &pool.cands[i];
-        members.push((
-            c.hdr.name.clone(),
-            evr_of(&c.hdr),
-            c.hdr.arch.clone(),
-            c.path.as_ref().map(|_| c.hdr.header_sha256.clone()),
-        ));
+        members.push(Member {
+            name: c.hdr.name.clone(),
+            evr: evr_of(&c.hdr),
+            arch: c.hdr.arch.clone(),
+            header_sha256: c.path.as_ref().map(|_| c.hdr.header_sha256.clone()),
+            repo: c.repo,
+        });
         let id = match (&c.sha, &c.path) {
             (Some(h), _) => {
                 if c.hdr.ships_macros {
@@ -2016,6 +2015,237 @@ pub struct Env<'a> {
     pub free_gb: Option<u64>,
     /// SHARUKHAN_PKG_STORE_MAX_GB, if set
     pub max_gb: Option<u64>,
+    /// the stage as each of this build's makes began (see [`make_mark`])
+    pub makes: &'a [MakeMark],
+    /// `rpm -qa` of a base sandbox root, in [`BASE_QF`]'s format (the
+    /// builder container's rpm; tests inject their own)
+    pub base_query: fn(&Path) -> Result<String, String>,
+}
+
+/// The query format [`Env::base_query`] prints.
+pub const BASE_QF: &str = "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SHA256HEADER}\n";
+
+/// A stage file's identity: a file written or renamed into its place has
+/// another inode, size or mtime (a rename keeps the moved file's mtime, not
+/// the inode of the file it replaces). Times alone never decide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileId {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+}
+
+fn file_id(p: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(p).ok()?;
+    Some(FileId {
+        dev: m.dev(),
+        ino: m.ino(),
+        size: m.size(),
+        mtime_ns: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+    })
+}
+
+/// The stage as a make begins (after its lookups placed what they reuse):
+/// every stage RPM's identity, and where the package builder's
+/// `LOGS/PackageUtils.log` and `LOGS/PackageManager.log` end.
+#[derive(Debug, Clone)]
+pub struct MakeMark {
+    ids: HashMap<String, FileId>,
+    utils_off: u64,
+    mgr_off: u64,
+}
+
+const UTILS_LOG: &str = "LOGS/PackageUtils.log";
+const MGR_LOG: &str = "LOGS/PackageManager.log";
+
+pub fn make_mark(stage: &Path) -> MakeMark {
+    let rpms = stage.join("RPMS");
+    let ids = crate::build::find_files_rec(&rpms, "", ".rpm")
+        .into_iter()
+        .filter_map(|f| {
+            let rel = f.strip_prefix(&rpms).ok()?.to_string_lossy().into_owned();
+            Some((rel, file_id(&f)?))
+        })
+        .collect();
+    let len = |r: &str| fs::metadata(stage.join(r)).map(|m| m.len()).unwrap_or(0);
+    MakeMark {
+        ids,
+        utils_off: len(UTILS_LOG),
+        mgr_off: len(MGR_LOG),
+    }
+}
+
+/// One record of the package builder's PackageUtils log.
+#[derive(Debug)]
+enum BuildEv {
+    /// "Building package: <spec>-<version>" (after the sandbox install)
+    Start { off: u64, nv: String },
+    /// "<spec> build done - RPMs: [ <files> ]" (the RPMs are in the stage)
+    Done {
+        off: u64,
+        spec: String,
+        files: Vec<String>,
+    },
+}
+
+/// The package builder's log records (`record_start` lines) with the byte
+/// offset each begins at.
+fn log_records(text: &str) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut off = 0u64;
+    for l in text.split_inclusive('\n') {
+        if let Some(m) = record_start(l.trim_end_matches('\n')) {
+            out.push((off, m.to_string()));
+        }
+        off += l.len() as u64;
+    }
+    out
+}
+
+fn build_events(text: &str) -> Vec<BuildEv> {
+    log_records(text)
+        .into_iter()
+        .filter_map(|(off, m)| {
+            if let Some(nv) = m.strip_prefix("Building package: ") {
+                return Some(BuildEv::Start {
+                    off,
+                    nv: nv.trim().to_string(),
+                });
+            }
+            let (spec, rest) = m.split_once(" build done - RPMs: [")?;
+            let files = rest
+                .split(']')
+                .next()?
+                .split_whitespace()
+                .map(String::from)
+                .collect();
+            Some(BuildEv::Done {
+                off,
+                spec: spec.to_string(),
+                files,
+            })
+        })
+        .collect()
+}
+
+/// "Package Status: ... Building: <n> ..." records: how many packages were
+/// building as the scheduler handed out each one.
+fn building_counts(text: &str) -> Vec<(u64, u32)> {
+    log_records(text)
+        .into_iter()
+        .filter_map(|(off, m)| {
+            let rest = m.strip_prefix("Package Status: ")?;
+            let n = rest
+                .split("Building: ")
+                .nth(1)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            Some((off, n))
+        })
+        .collect()
+}
+
+/// Whether the key computed now describes the stage the build of `p` saw.
+/// Its closure's stage members that are not as they were when `p`'s make
+/// began (another inode, size or mtime, or new) must each have been built
+/// in that make, by a build the package builder's log shows finished before
+/// `p`'s started, in a make that built one package at a time; and never
+/// rebuilt after. Anything else, or logs that cannot say, is a no.
+fn stage_as_seen(
+    stage: &Path,
+    marks: &[MakeMark],
+    p: &SpecPlan,
+    members: &[PathBuf],
+) -> Result<(), String> {
+    let Some(first) = marks.first() else {
+        return Err("there is no record of the stage as its make began".into());
+    };
+    let rpms = stage.join("RPMS");
+    let utils = fs::read_to_string(stage.join(UTILS_LOG)).unwrap_or_default();
+    let mgr = fs::read_to_string(stage.join(MGR_LOG)).unwrap_or_default();
+    // a log shorter than a mark's offset was rewritten: its offsets say nothing
+    let logs_whole = marks
+        .iter()
+        .all(|m| m.utils_off <= utils.len() as u64 && m.mgr_off <= mgr.len() as u64);
+    let evs = if logs_whole {
+        build_events(&utils)
+    } else {
+        Vec::new()
+    };
+    let nv = format!("{}-{}", p.spec, p.version);
+    let start = evs.iter().rev().find_map(|e| match e {
+        BuildEv::Start { off, nv: n } if *n == nv => Some(*off),
+        _ => None,
+    });
+    // the make it was built in: the last mark before its start record
+    let k = start.and_then(|s| marks.iter().rposition(|m| m.utils_off <= s));
+    let base = k.map(|k| &marks[k]).unwrap_or(first);
+    let changed: Vec<(String, String)> = members
+        .iter()
+        .filter_map(|m| {
+            let rel = m.strip_prefix(&rpms).ok()?.to_string_lossy().into_owned();
+            (base.ids.get(&rel) != file_id(m).as_ref()).then(|| {
+                let name = m
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (rel, name)
+            })
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let shown = changed
+        .iter()
+        .take(3)
+        .map(|c| c.1.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (Some(k), Some(start)) = (k, start) else {
+        return Err(format!(
+            "{shown} changed in the stage during this build, and the package builder's log does not show when {nv} was built"
+        ));
+    };
+    let seg_end = marks
+        .get(k + 1)
+        .map(|m| m.utils_off)
+        .unwrap_or(utils.len() as u64);
+    let mgr_end = marks
+        .get(k + 1)
+        .map(|m| m.mgr_off)
+        .unwrap_or(mgr.len() as u64);
+    let done = evs.iter().any(|e| matches!(e, BuildEv::Done { off, spec, .. } if *off > start && *off < seg_end && *spec == p.spec));
+    if !done {
+        return Err(format!("{shown} changed in the stage during this build, and the package builder's log does not show {nv} finish"));
+    }
+    let counts: Vec<u32> = building_counts(&mgr)
+        .into_iter()
+        .filter(|(off, _)| *off >= marks[k].mgr_off && *off < mgr_end)
+        .map(|(_, n)| n)
+        .collect();
+    if counts.is_empty() {
+        return Err(format!("{shown} changed in the stage during this build, and the package builder's log does not say how many packages its make built at once"));
+    }
+    if counts.iter().any(|n| *n > 1) {
+        return Err(format!(
+            "{shown} changed in the stage during a make that built packages in parallel, so what {nv}'s sandbox saw cannot be told"
+        ));
+    }
+    for (_, name) in &changed {
+        let before = evs.iter().any(|e| matches!(e, BuildEv::Done { off, files, .. } if *off >= marks[k].utils_off && *off < start && files.iter().any(|f| f == name)));
+        let after = evs.iter().any(|e| matches!(e, BuildEv::Done { off, files, .. } if *off > start && files.iter().any(|f| f == name)));
+        if !before || after {
+            return Err(format!(
+                "{name} changed in the stage during this build, and the package builder's log does not show it built before {nv} started (and not again after)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn origin(ctx: &KeyCtx) -> String {
@@ -2413,34 +2643,18 @@ fn sandbox_installed(stage: &Path, p: &SpecPlan) -> Result<Vec<(String, String, 
 }
 
 /// The base sandbox's packages (`stage/images/sandboxBase`, which every
-/// build's sandbox overlays): (name, evr, arch) -> header sha256.
-#[cfg(not(test))]
-fn base_sandbox(stage: &Path) -> Result<BTreeMap<(String, String, String), String>, String> {
+/// build's sandbox overlays): (name, evr, arch) -> header sha256, read by
+/// `query` (the builder container's rpm, so its rpm and dbpath are the
+/// image's).
+fn base_sandbox(
+    stage: &Path,
+    query: fn(&Path) -> Result<String, String>,
+) -> Result<BTreeMap<(String, String, String), String>, String> {
     let root = stage.join("images/sandboxBase");
     if !root.is_dir() {
         return Err(format!("{} is not there", root.display()));
     }
-    let out = std::process::Command::new("rpm")
-        .arg("--root")
-        .arg(&root)
-        .args([
-            "-qa",
-            "--qf",
-            "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SHA256HEADER}\n",
-        ])
-        .output()
-        .map_err(|e| format!("running rpm: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("rpm -qa --root {} failed", root.display()));
-    }
-    parse_base(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// Tests: the base sandbox's rpmdb as `stage/images/sandboxBase.tsv`.
-#[cfg(test)]
-fn base_sandbox(stage: &Path) -> Result<BTreeMap<(String, String, String), String>, String> {
-    let f = stage.join("images/sandboxBase.tsv");
-    parse_base(&fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?)
+    parse_base(&query(&root)?)
 }
 
 fn parse_base(text: &str) -> Result<BTreeMap<(String, String, String), String>, String> {
@@ -2465,29 +2679,79 @@ fn parse_base(text: &str) -> Result<BTreeMap<(String, String, String), String>, 
     Ok(m)
 }
 
-/// The build's real installed set against its key's closure: every
-/// installed package must be a member with the same NEVRA; one the base
-/// sandbox holds must carry the bytes of the stage RPM of that NEVRA (the
-/// base is made once; a stage RPM rebuilt at the same NEVR afterwards is
-/// not what the sandbox had).
+fn repo_rank(r: Repo) -> u8 {
+    match r {
+        Repo::Local => 0,
+        Repo::Snapshot | Repo::SnapshotC => 1,
+        Repo::Packages | Repo::PackagesC => 2,
+    }
+}
+
+/// `[epoch:]version-release` compared as rpm does (epoch, then version,
+/// then release, each by rpmvercmp).
+fn evr_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let split = |s: &str| -> (u64, String, String) {
+        let (e, rest) = match s.split_once(':') {
+            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) => (e.parse().unwrap_or(0), r),
+            _ => (0, s),
+        };
+        let (v, r) = rest.rsplit_once('-').unwrap_or((rest, ""));
+        (e, v.to_string(), r.to_string())
+    };
+    let (ea, va, ra) = split(a);
+    let (eb, vb, rb) = split(b);
+    ea.cmp(&eb)
+        .then_with(|| crate::buildexec::vercmp(&va, &vb))
+        .then_with(|| crate::buildexec::vercmp(&ra, &rb))
+}
+
+/// The build's real installed set against its key's closure:
+/// - every installed package is a member with the same NEVRA;
+/// - for its name and arch, the version the key resolves is the one
+///   installed: the newest member of that name in the highest-priority
+///   repository that has one (local 10, then packages-snapshot 90, then
+///   packages 100, as tdnf prefers them). A newer candidate than what was
+///   installed, or two that rpm cannot order, and the key does not describe
+///   the build;
+/// - one the base sandbox holds carries the bytes of the stage RPM of that
+///   NEVRA (the base is made once; a stage RPM rebuilt at the same NEVR
+///   afterwards is not what the sandbox had).
 fn check_installed(
     installed: &[(String, String, String)],
-    members: &[(String, String, String, Option<String>)],
+    members: &[Member],
     base: &BTreeMap<(String, String, String), String>,
 ) -> Result<(), String> {
     for (n, e, a) in installed {
         let e = norm_evr(e);
-        let ms: Vec<&(String, String, String, Option<String>)> = members
+        let same: Vec<&Member> = members
             .iter()
-            .filter(|m| m.0 == *n && norm_evr(&m.1) == e && m.2 == *a)
+            .filter(|m| m.name == *n && m.arch == *a)
             .collect();
+        let ms: Vec<&&Member> = same.iter().filter(|m| norm_evr(&m.evr) == e).collect();
         if ms.is_empty() {
             return Err(format!(
                 "the sandbox installed {n}-{e}.{a}, which its key does not hold"
             ));
         }
+        let best = same.iter().map(|m| repo_rank(m.repo)).min().unwrap_or(0);
+        let mut top: Vec<&str> = Vec::new();
+        for m in same.iter().filter(|m| repo_rank(m.repo) == best) {
+            let v = norm_evr(&m.evr);
+            match top.first().map(|t| evr_cmp(v, t)) {
+                None | Some(std::cmp::Ordering::Greater) => top = vec![v],
+                Some(std::cmp::Ordering::Equal) if !top.contains(&v) => top.push(v),
+                _ => {}
+            }
+        }
+        if top.len() != 1 || top[0] != e {
+            return Err(format!(
+                "the sandbox installed {n}-{e}.{a}, but its key resolves {} there (the newest of its {} candidates), so the key does not describe this build",
+                top.join(" or "),
+                ["local", "snapshot", "published"][best as usize]
+            ));
+        }
         if let Some(hb) = base.get(&(n.clone(), e.to_string(), a.clone())) {
-            let local: Vec<&String> = ms.iter().filter_map(|m| m.3.as_ref()).collect();
+            let local: Vec<&String> = ms.iter().filter_map(|m| m.header_sha256.as_ref()).collect();
             if !local.is_empty() && !local.iter().any(|h| *h == hb) {
                 return Err(format!(
                     "the base sandbox holds {n}-{e}.{a} with other bytes than the stage's (the stage RPM was replaced at the same NEVR after the base was made)"
@@ -2570,10 +2834,9 @@ fn written(
 
 /// After a successful make attempt that began at `since`: file every spec of
 /// `plan` it built (every RPM it looks for newer than `since`), in plan order
-/// so a dependency's key is recorded before its dependents are keyed. A
-/// member that entered the stage after the spec's build began (the later of
-/// `since` and its LOGS directory's birth; see [`arrival`]) makes its key
-/// unknowable.
+/// so a dependency's key is recorded before its dependents are keyed. The
+/// key must describe the stage the spec's sandbox saw ([`stage_as_seen`])
+/// and the packages it installed ([`check_installed`]).
 pub fn file_built(
     s: &mut Session,
     env: &Env,
@@ -2607,17 +2870,6 @@ pub fn file_built(
         }
     };
     let mut pools = Pools::new(&local, env.remote);
-    // When each stage RPM arrived (see arrival), read before anything is
-    // filed: the store's hard links must not move it.
-    let prov = read_provenance(env.stage);
-    let entered: HashMap<PathBuf, SystemTime> = crate::build::find_files_rec(&rpms, "", ".rpm")
-        .into_iter()
-        .filter_map(|f| {
-            let rel = f.strip_prefix(&rpms).ok()?.to_string_lossy().into_owned();
-            let t = arrival(&f, prov.get(&rel).and_then(|v| v.3))?;
-            Some((f, t))
-        })
-        .collect();
     for p in plan {
         let rels = p.rpm_rels();
         let fresh = !rels.is_empty()
@@ -2645,14 +2897,6 @@ pub fn file_built(
                 continue;
             }
         };
-        // The build began no earlier than the attempt (`since`) and than its
-        // LOGS directory, which the package builder recreates before the
-        // sandbox install; a directory left from an earlier attempt is older
-        // than the attempt and does not count.
-        let began = match fs::metadata(p.logs_dir(env.stage)).and_then(|m| m.created()) {
-            Ok(b) => b.max(since),
-            Err(_) => since,
-        };
         let view = View {
             stage: env.stage,
             local: &local,
@@ -2670,29 +2914,17 @@ pub fn file_built(
                 continue;
             }
         };
-        let late: Vec<String> = c
-            .local_members
-            .iter()
-            // the same clock tick counts as after: file times are coarse
-            .filter(|m| entered.get(*m).is_none_or(|t| *t >= began))
-            .map(|m| {
-                m.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
-            .collect();
-        if !late.is_empty() {
+        // the stage the key describes is the one its sandbox saw
+        if let Err(why) = stage_as_seen(env.stage, env.makes, p, &c.local_members) {
             say(&format!(
-                "  package store: {}-{} not stored: {} entered the stage after its build began, so its key cannot be told",
-                p.spec,
-                p.version,
-                late.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                "  package store: {}-{} not stored: {why}",
+                p.spec, p.version
             ));
             continue;
         }
         // what the sandbox really had installed, against the key
         let checked = sandbox_installed(env.stage, p).and_then(|inst| {
-            let base = base_sandbox(env.stage)
+            let base = base_sandbox(env.stage, env.base_query)
                 .map_err(|e| format!("the base sandbox's packages cannot be read ({e})"))?;
             check_installed(&inst, &c.members, &base)
         });
@@ -2853,7 +3085,7 @@ mod tests {
                 h.name, h.version, h.release, h.arch, h.header_sha256
             ));
         }
-        fs::create_dir_all(stage.join("images")).unwrap();
+        fs::create_dir_all(stage.join("images/sandboxBase")).unwrap();
         fs::write(stage.join("images/sandboxBase.tsv"), text).unwrap();
     }
 
@@ -2977,8 +3209,55 @@ mod tests {
             .iter()
             .map(|r| stage.join("RPMS").join(r))
             .collect();
+        builder_start(stage, p, 1);
         wrote_log(stage, p, &files);
         build_log(stage, p, INSTALLED);
+        builder_done(stage, p, &files);
+    }
+
+    fn append(f: &Path, text: &str) {
+        use std::io::Write;
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(f)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    /// The package builder's records as a build begins: the scheduler's
+    /// status as it hands the spec out (`building` at once), then
+    /// PackageUtils' start.
+    fn builder_start(stage: &Path, p: &SpecPlan, building: u32) {
+        append(&stage.join(MGR_LOG), &format!("2027-01-02 10:00:00,000 - INFO - PackageManager - Package Status: Total: 9 Building: {building} Broken: 0 Pending: 0 Done: 1\n"));
+        append(
+            &stage.join(UTILS_LOG),
+            &format!(
+                "2027-01-02 10:00:00,100 - INFO - PackageUtils - Building package: {}-{}\n",
+                p.spec, p.version
+            ),
+        );
+    }
+
+    /// PackageUtils' record as a build is done, naming its RPMs.
+    fn builder_done(stage: &Path, p: &SpecPlan, files: &[PathBuf]) {
+        let names: String = files
+            .iter()
+            .filter(|f| {
+                f.extension().is_some_and(|e| e == "rpm")
+                    && !f.to_string_lossy().ends_with(".src.rpm")
+            })
+            .map(|f| format!("{} ", f.file_name().unwrap().to_string_lossy()))
+            .collect();
+        append(&stage.join(UTILS_LOG), &format!("2027-01-02 10:00:01,000 - INFO - PackageUtils - {} build done - RPMs: [ {names}]\n\n", p.spec));
+    }
+
+    /// The base sandbox's rpmdb for tests: `<root>.tsv` beside it.
+    fn tsv_query(root: &Path) -> Result<String, String> {
+        let f = root.with_extension("tsv");
+        fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))
     }
 
     /// [`fake_make`] writing what `ctx`'s switches ask for: each spec's SRPM
@@ -2986,6 +3265,7 @@ mod tests {
     fn fake_make_as(stage: &Path, plan: &mut [SpecPlan], calls: &mut Vec<String>, ctx: &KeyCtx) {
         for p in plan.iter_mut().filter(|p| p.unbuilt) {
             fs::create_dir_all(p.logs_dir(stage)).unwrap();
+            builder_start(stage, p, 1);
             std::thread::sleep(std::time::Duration::from_millis(15));
             let nonce = format!("{}-{:?}", p.spec, SystemTime::now());
             let (want_srpm, want_dbg) = ctx.outputs(&p.spec);
@@ -3027,6 +3307,7 @@ mod tests {
             }
             wrote_log(stage, p, &wrote);
             build_log(stage, p, INSTALLED);
+            builder_done(stage, p, &wrote);
             p.unbuilt = false;
             calls.push(p.spec.clone());
             // the builder publishes, then starts the next package: never in one clock tick
@@ -3065,6 +3346,7 @@ mod tests {
     ) -> Run {
         let mut s = Session::default();
         let tc: Vec<String> = tc.iter().map(|x| x.to_string()).collect();
+        let marks = vec![make_mark(&stage)];
         let env = Env {
             store,
             stage,
@@ -3074,6 +3356,8 @@ mod tests {
             excluded,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = plans(tree);
         mutate(&mut plan);
@@ -3600,6 +3884,7 @@ mod tests {
         let tc = vec!["gcc".to_string()];
         let remote = snapshot(SHA_A);
         let c = ctx("b");
+        let marks = vec![make_mark(&sb)];
         let env = Env {
             store: &store,
             stage: &sb,
@@ -3609,6 +3894,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = plans(&tb);
         let mut log = Vec::new();
@@ -3720,6 +4007,7 @@ mod tests {
         let tc = vec!["gcc".to_string()];
         let remote = snapshot(SHA_A);
         let c = ctx("b");
+        let marks = vec![make_mark(&sb)];
         let env = Env {
             store: &store,
             stage: &sb,
@@ -3729,6 +4017,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = plans(&tb);
         let mut log = Vec::new();
@@ -3776,6 +4066,7 @@ mod tests {
         let remote = snapshot(SHA_A);
         let c = ctx("a");
         for free in [Some(40), None] {
+            let marks = vec![make_mark(&sa)];
             let env = Env {
                 store: &store,
                 stage: &sa,
@@ -3785,6 +4076,8 @@ mod tests {
                 excluded: &none,
                 free_gb: free,
                 max_gb: None,
+                makes: &marks,
+                base_query: tsv_query,
             };
             let since = SystemTime::now() - std::time::Duration::from_millis(5);
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -3944,6 +4237,7 @@ mod tests {
         let tc = vec!["gcc".to_string()];
         let remote = snapshot(SHA_A);
         let ca = ctx("a");
+        let marks = vec![make_mark(&sa)];
         let env = Env {
             store: &store,
             stage: &sa,
@@ -3953,6 +4247,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut s = Session::default();
         let mut log = Vec::new();
@@ -3973,6 +4269,7 @@ mod tests {
         // root b looks them up
         let (tb, sb) = make_root("b");
         let cb = ctx("b");
+        let marks = vec![make_mark(&sb)];
         let env = Env {
             store: &store,
             stage: &sb,
@@ -3982,6 +4279,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = layer_plans(&tb);
         let mut s = Session::default();
@@ -4017,6 +4316,7 @@ mod tests {
         // a budget of nothing: the lookups stop, said so, and the make builds the rest
         let (tc2, sc) = make_root("c");
         let cc = ctx("c");
+        let marks = vec![make_mark(&sc)];
         let env = Env {
             store: &store,
             stage: &sc,
@@ -4026,6 +4326,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = layer_plans(&tc2);
         let mut log = Vec::new();
@@ -4061,6 +4363,7 @@ mod tests {
         let remote = snapshot(SHA_A);
         let c = ctx("b");
         let none = BTreeMap::new();
+        let marks = vec![make_mark(&stage)];
         let env = Env {
             store,
             stage,
@@ -4070,6 +4373,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = plans(tree);
         let mut log = Vec::new();
@@ -4392,6 +4697,8 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
         let attempt = SystemTime::now();
+        // the stage as the attempt's make began
+        let marks = vec![make_mark(&sa)];
         std::thread::sleep(std::time::Duration::from_millis(20));
         // this attempt builds lib, then app (their LOGS dirs stay the old ones)
         for p in &all {
@@ -4432,6 +4739,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut s = Session::default();
         let mut log = Vec::new();
@@ -4439,13 +4748,9 @@ mod tests {
             log.push(l.to_string())
         });
         assert_eq!(spec_entries(&store, "lib").len(), 1, "{log:?}");
-        // app's member lib-devel entered during the attempt, after app's build could have begun by the attempt's clock
-        assert!(
-            log.iter()
-                .any(|l| l.contains("app-1-1.ph5 not stored")
-                    && l.contains("entered the stage after")),
-            "{log:?}"
-        );
+        // app's member lib-devel changed during the make, and the builder's
+        // log shows lib done before app started, one package at a time
+        assert_eq!(spec_entries(&store, "app").len(), 1, "{log:?}");
     }
 
     /// The base sandbox's packages (shadow among them) are in every closure:
@@ -4928,6 +5233,7 @@ mod tests {
             let tc = vec!["gcc".to_string()];
             let c = ctx("a");
             let remote = snapshot(SHA_A);
+            let marks = vec![make_mark(&sa)];
             let env = Env {
                 store: &store,
                 stage: &sa,
@@ -4937,6 +5243,8 @@ mod tests {
                 excluded: &none,
                 free_gb: Some(100),
                 max_gb: None,
+                makes: &marks,
+                base_query: tsv_query,
             };
             let mut plan = plans(&ta);
             let mut log = Vec::new();
@@ -4999,6 +5307,7 @@ mod tests {
             let tc = vec!["gcc".to_string()];
             let remote = snapshot(SHA_A);
             let c = ctx("b");
+            let marks = vec![make_mark(&sb)];
             let env = Env {
                 store: &store,
                 stage: &sb,
@@ -5008,6 +5317,8 @@ mod tests {
                 excluded: &none,
                 free_gb: Some(100),
                 max_gb: None,
+                makes: &marks,
+                base_query: tsv_query,
             };
             let mut plan = plans(&tb);
             let mut virt = plan[0].clone();
@@ -5157,6 +5468,7 @@ mod tests {
         let tc = vec!["gcc".to_string()];
         let c = ctx("a");
         let remote = snapshot(SHA_A);
+        let marks = vec![make_mark(&sa)];
         let env = Env {
             store: &store,
             stage: &sa,
@@ -5166,6 +5478,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = plans(&ta);
         let mut log = Vec::new();
@@ -5213,6 +5527,7 @@ mod tests {
         let tc = vec!["gcc".to_string()];
         let remote = snapshot(SHA_A);
         let none = BTreeMap::new();
+        let marks = vec![make_mark(&stage)];
         let env = Env {
             store,
             stage,
@@ -5222,6 +5537,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let mut plan = plans(tree);
         let mut log = Vec::new();
@@ -5453,6 +5770,7 @@ mod tests {
             let on = ctx_out("a", true, &[]);
             let tc = vec!["gcc".to_string()];
             let remote = snapshot(SHA_A);
+            let marks = vec![make_mark(&sa)];
             let env = Env {
                 store: &store,
                 stage: &sa,
@@ -5462,6 +5780,8 @@ mod tests {
                 excluded: &none,
                 free_gb: Some(100),
                 max_gb: None,
+                makes: &marks,
+                base_query: tsv_query,
             };
             let mut s = Session::default();
             let mut log = Vec::new();
@@ -5604,6 +5924,7 @@ mod tests {
         let c = ctx("a");
         let tc = vec!["gcc".to_string()];
         let remote = snapshot(SHA_A);
+        let marks = vec![make_mark(&sa)];
         let env = Env {
             store: &store,
             stage: &sa,
@@ -5613,6 +5934,8 @@ mod tests {
             excluded: &none,
             free_gb: Some(100),
             max_gb: None,
+            makes: &marks,
+            base_query: tsv_query,
         };
         let build_start = SystemTime::now() - std::time::Duration::from_millis(5);
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -5725,6 +6048,7 @@ mod tests {
             let c = ctx("a");
             let tc = vec!["gcc".to_string()];
             let remote = snapshot(SHA_A);
+            let marks = vec![make_mark(&sa)];
             let env = Env {
                 store: &store,
                 stage: &sa,
@@ -5734,6 +6058,8 @@ mod tests {
                 excluded: &none,
                 free_gb: Some(100),
                 max_gb: None,
+                makes: &marks,
+                base_query: tsv_query,
             };
             let since = SystemTime::now() - std::time::Duration::from_millis(5);
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -5835,5 +6161,200 @@ mod tests {
             .cands
             .iter()
             .all(|c| c.rel != "x86_64/mpfr-4.2.1-1.ph5.x86_64.rpm"));
+    }
+    // ---- ninth review ----
+
+    /// libfoo-1 is in the stage as the make begins and the build of app
+    /// installs it; libfoo-2 comes into the stage during the make (written
+    /// elsewhere and renamed in: an old mtime). Whatever the times say, the
+    /// key computed now holds libfoo-2, which app's sandbox did not see or
+    /// did not install: app is not filed. Only the plain make files it.
+    #[test]
+    fn the_libfoo_1_libfoo_2_scenario_is_refused() {
+        for case in [
+            "plain",
+            "parallel",
+            "serial-after",
+            "no-logs",
+            "newer-at-start",
+        ] {
+            let t = tmp(&format!("libfoo-{case}"));
+            let store = t.0.join("store");
+            let none = BTreeMap::new();
+            let (ta, sa) = root(&t.0, "a", b"seed");
+            // lib is already built; libfoo-1 is there
+            for n in ["lib", "lib-devel"] {
+                rpm(&sa, n, "1-1.ph5", "lib-1-1.ph5.src.rpm", &[], b"lib");
+            }
+            rpm(
+                &sa,
+                "libfoo",
+                "1-1.ph5",
+                "libfoo-1-1.ph5.src.rpm",
+                &[],
+                b"foo1",
+            );
+            let libfoo2 = || {
+                let p = rpm(
+                    &sa,
+                    "libfoo",
+                    "2-1.ph5",
+                    "libfoo-2-1.ph5.src.rpm",
+                    &[],
+                    b"foo2",
+                );
+                fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
+                    .unwrap();
+                p
+            };
+            if case == "newer-at-start" {
+                libfoo2();
+            }
+            let mut plan = plans(&ta);
+            plan[0].unbuilt = false;
+            plan[1].brs.push("libfoo".into());
+            let marks = vec![make_mark(&sa)];
+            let since = SystemTime::now() - std::time::Duration::from_millis(5);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let foo = SpecPlan {
+                spec: "libfoo".into(),
+                version: "2-1.ph5".into(),
+                ..plan[0].clone()
+            };
+            if case == "parallel" {
+                // libfoo-2 builds beside app
+                builder_start(&sa, &foo, 2);
+            }
+            let mut calls = Vec::new();
+            fake_make(&sa, &mut plan, &mut calls);
+            let app = plan[1].clone();
+            build_log(
+                &sa,
+                &app,
+                &[
+                    ("gcc", "12-1.ph5"),
+                    ("glibc", "2.43-9.ph5"),
+                    ("build-essential", "0.1-1.ph5"),
+                    ("lib-devel", "1-1.ph5"),
+                    ("libfoo", "1-1.ph5"),
+                ],
+            );
+            match case {
+                "parallel" => {
+                    let f = libfoo2();
+                    builder_done(&sa, &foo, &[f]);
+                }
+                "serial-after" => {
+                    builder_start(&sa, &foo, 1);
+                    let f = libfoo2();
+                    builder_done(&sa, &foo, &[f]);
+                }
+                "no-logs" => {
+                    libfoo2();
+                    fs::remove_file(sa.join(UTILS_LOG)).unwrap();
+                }
+                _ => {}
+            }
+            let tc = vec!["gcc".to_string()];
+            let remote = snapshot(SHA_A);
+            let c = ctx("a");
+            let env = Env {
+                store: &store,
+                stage: &sa,
+                ctx: &c,
+                tc: &tc,
+                remote: &remote,
+                excluded: &none,
+                free_gb: Some(100),
+                max_gb: None,
+                makes: &marks,
+                base_query: tsv_query,
+            };
+            let mut s = Session::default();
+            let mut log = Vec::new();
+            let mut p2 = plans(&ta);
+            p2[1].brs.push("libfoo".into());
+            file_built(&mut s, &env, &p2, since, &mut |l| log.push(l.to_string()));
+            let want = match case {
+                "plain" => None,
+                "parallel" => Some("during a make that built packages in parallel"),
+                "serial-after" => Some("libfoo-2-1.ph5.x86_64.rpm changed in the stage during this build, and the package builder's log does not show it built before app-1-1.ph5 started"),
+                "no-logs" => Some("does not show when app-1-1.ph5 was built"),
+                _ => Some("the sandbox installed libfoo-1-1.ph5.x86_64, but its key resolves 2-1.ph5 there"),
+            };
+            match want {
+                None => assert_eq!(spec_entries(&store, "app").len(), 1, "{case}: {log:?}"),
+                Some(w) => {
+                    assert!(spec_entries(&store, "app").is_empty(), "{case}: {log:?}");
+                    assert!(
+                        log.iter()
+                            .any(|l| l.contains("app-1-1.ph5 not stored") && l.contains(w)),
+                        "{case}: {log:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The base sandbox is read through the injected query (the builder's
+    /// rpm in production): when it fails, nothing is filed, and the log says
+    /// why.
+    #[test]
+    fn a_failing_base_sandbox_query_files_nothing() {
+        fn failing(_: &Path) -> Result<String, String> {
+            Err("the builder's rpm failed".into())
+        }
+        let t = tmp("basequery");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let marks = vec![make_mark(&sa)];
+        let since = SystemTime::now() - std::time::Duration::from_millis(5);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut plan = plans(&ta);
+        fake_make(&sa, &mut plan, &mut Vec::new());
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let c = ctx("a");
+        let env = Env {
+            store: &store,
+            stage: &sa,
+            ctx: &c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+            makes: &marks,
+            base_query: failing,
+        };
+        let mut s = Session::default();
+        let mut log = Vec::new();
+        file_built(&mut s, &env, &plans(&ta), since, &mut |l| {
+            log.push(l.to_string())
+        });
+        assert!(
+            spec_entries(&store, "lib").is_empty() && spec_entries(&store, "app").is_empty(),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l
+                .contains("the base sandbox's packages cannot be read (the builder's rpm failed)")),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn rpm_orders_evrs_by_epoch_version_release() {
+        use std::cmp::Ordering::*;
+        assert_eq!(evr_cmp("2-1.ph5", "1-1.ph5"), Greater);
+        assert_eq!(evr_cmp("1.10-1", "1.9-1"), Greater);
+        assert_eq!(evr_cmp("1:1-1", "2-1"), Greater);
+        assert_eq!(evr_cmp("1-2.ph5", "1-10.ph5"), Less);
+        assert_eq!(evr_cmp("0:1-1", "1-1"), Equal);
     }
 }

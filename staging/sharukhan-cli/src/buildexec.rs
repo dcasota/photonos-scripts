@@ -1299,6 +1299,29 @@ pub(crate) fn inputs_record(text: &str) -> InputsRecord {
     InputsRecord::Fixable(out)
 }
 
+/// The text before [`Fixup::PackageBuilderInputsAtInfo`]: `text` with its
+/// record line taken out, when that is exactly what the fixup added (the
+/// fixup applied to the result gives `text` back). None otherwise.
+pub(crate) fn undo_inputs_fixup(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].trim() == INPUTS_RECORD_LINE).collect();
+    let [i] = at[..] else { return None };
+    let undone: String = lines.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, l)| *l).collect();
+    match inputs_record(&undone) {
+        InputsRecord::Fixable(again) if again == text => Some(undone),
+        _ => None,
+    }
+}
+
+/// Whether the tree's PackageBuilder.py differs from HEAD by the inputs
+/// fixup and nothing else: the fixup undone in memory is HEAD's blob.
+pub(crate) fn inputs_fixup_only(tree: &Path) -> bool {
+    let Ok(now) = fs::read_to_string(tree.join(INPUTS_RECORD_FILE)) else { return false };
+    let Some(undone) = undo_inputs_fixup(&now) else { return false };
+    let head = Command::new("git").arg("-C").arg(tree).args(["show", &format!("HEAD:{INPUTS_RECORD_FILE}")]).output();
+    matches!(head, Ok(o) if o.status.success() && o.stdout == undone.as_bytes())
+}
+
 /// [`Fixup::PackageBuilderInputsAtInfo`]: logging only; no build input
 /// changes. Without it (pattern not found) the package store is off for
 /// the build ([`pkgstore_open`] checks the tree as the build runs it).
@@ -4200,6 +4223,8 @@ struct PkgStore {
     /// how the published side is read (tests inject their own)
     stamp_fn: fn(&Path, &str, &str) -> Result<String, String>,
     fetch_fn: fn(&Path, &str, &str) -> crate::pkgstore::Remote,
+    /// the stage as each make of this build began (after its lookups)
+    marks: Vec<crate::pkgstore::MakeMark>,
 }
 
 impl PkgStore {
@@ -4271,19 +4296,25 @@ fn json_file(p: &Path) -> serde_json::Value {
 
 /// build.py's merge_dicts: the release config's values over the common
 /// ones, a dict merged into a dict recursively, anything else (a list
-/// included) replacing what was there.
+/// included) replacing what was there. The two are the values of one key
+/// (`photon-build-param`): one the release config lacks (Null) leaves the
+/// common value; a release dict over a common value that is not a dict
+/// (or missing) merges into {}, as merge_dicts replaces it with that dict.
 fn merged_params(common: &serde_json::Value, release: &serde_json::Value) -> serde_json::Value {
-    let mut merged = common.clone();
-    if let (Some(m), Some(r)) = (merged.as_object_mut(), release.as_object()) {
-        for (k, v) in r {
-            let next = match m.get(k) {
-                Some(old) if old.is_object() && v.is_object() => merged_params(old, v),
-                _ => v.clone(),
-            };
-            m.insert(k.clone(), next);
-        }
+    let r = match release {
+        serde_json::Value::Null => return common.clone(),
+        serde_json::Value::Object(r) => r,
+        other => return other.clone(),
+    };
+    let mut m = common.as_object().cloned().unwrap_or_default();
+    for (k, v) in r {
+        let next = match m.get(k) {
+            Some(old) if old.is_object() && v.is_object() => merged_params(old, v),
+            _ => v.clone(),
+        };
+        m.insert(k.clone(), next);
     }
-    merged
+    serde_json::Value::Object(m)
 }
 
 /// The build parameters that do not reach a package build: the ISO
@@ -4497,6 +4528,7 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         make_stamp: None,
         stamp_fn: crate::pkgstore::remote_stamp,
         fetch_fn: crate::pkgstore::fetch_remote,
+        marks: Vec::new(),
         filed: Default::default(),
         base_params,
         plan_logs,
@@ -4637,8 +4669,23 @@ fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::Spec
 /// Before a pre-build `make <targets>`: reuse what the store holds for the
 /// specs that make would build.
 fn pkgstore_lookup(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, targets: &[String]) {
-    let Some((plan, tc)) = pkgstore_plan(c, ps, release, stage, targets, true) else { return };
-    pkgstore_lookup_plan(c, ps, stage, plan, &tc);
+    if let Some((plan, tc)) = pkgstore_plan(c, ps, release, stage, targets, true) {
+        pkgstore_lookup_plan(c, ps, stage, plan, &tc);
+    }
+    // the stage as the make begins: filing checks its keys against it
+    ps.marks.push(crate::pkgstore::make_mark(stage));
+}
+
+/// `rpm -qa` of a base sandbox, run by the builder container's rpm (its
+/// rpm version and dbpath are the image's), read-only.
+fn base_rpm_query(root: &Path) -> Result<String, String> {
+    let args: Vec<std::ffi::OsString> = vec!["--root".into(), root.as_os_str().to_owned(), "-qa".into(), "--qf".into(), crate::pkgstore::BASE_QF.into()];
+    let mut cmd = crate::builder::tool_command("rpm", root, &args, &mut |_| {})?;
+    let o = cmd.output().map_err(|e| format!("running rpm in the builder: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("rpm -qa --root {} in the builder failed: {}", root.display(), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 /// The lookups over a make's plan. The published side is read only when
@@ -4663,6 +4710,8 @@ fn pkgstore_lookup_plan(c: &mut Ctx, ps: &mut PkgStore, stage: &Path, mut plan: 
         excluded: &excluded,
         free_gb: store_free_gb(&ps.store),
         max_gb: crate::pkgstore::max_gb_env(),
+        makes: &ps.marks,
+        base_query: base_rpm_query,
     };
     let mut lines = Vec::new();
     let reused = crate::pkgstore::lookup_all(&mut ps.session, &env, &mut plan, &mut |l| lines.push(l.to_string()));
@@ -4727,6 +4776,8 @@ fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, s
         excluded: &excluded,
         free_gb: store_free_gb(&ps.store),
         max_gb: crate::pkgstore::max_gb_env(),
+        makes: &ps.marks,
+        base_query: base_rpm_query,
     };
     let mut lines = Vec::new();
     crate::pkgstore::file_checked(&mut ps.session, &env, &ordered, since, at_start.as_ref(), &now, &mut |l| lines.push(l.to_string()));
@@ -5661,6 +5712,7 @@ mod tests {
             make_stamp: None,
             stamp_fn: stamp,
             fetch_fn: fetch,
+            marks: Vec::new(),
         };
         let plan = |stage_kind: crate::pkgstore::Stage| crate::pkgstore::SpecPlan {
             spec: "lib".into(),
@@ -7789,6 +7841,76 @@ mod tests {
         assert!(seen.iter().any(|l| l.contains("not in this tree")), "{seen:?}");
         assert!(inputs_record_off(&tmp.join("common")).is_some());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// merge_dicts over a common config without photon-build-param: the
+    /// release's dict is merged into {}, and its copy-to-sandbox files are
+    /// hashed.
+    #[test]
+    fn a_release_only_copy_to_sandbox_is_keyed() {
+        assert_eq!(merged_params(&serde_json::Value::Null, &serde_json::json!({"a": 1})), serde_json::json!({"a": 1}));
+        assert_eq!(merged_params(&serde_json::json!([1]), &serde_json::json!({"a": {"b": 1}})), serde_json::json!({"a": {"b": 1}}));
+        assert_eq!(merged_params(&serde_json::json!({"a": 1}), &serde_json::Value::Null), serde_json::json!({"a": 1}));
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-relcopy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let common = t.join("common");
+        let rel = t.join("5.0");
+        fs::create_dir_all(common.join("support/package-builder")).unwrap();
+        fs::create_dir_all(common.join("common/data")).unwrap();
+        fs::create_dir_all(common.join("tools")).unwrap();
+        fs::create_dir_all(&rel).unwrap();
+        fs::write(common.join("support/package-builder/constants.py"), "x").unwrap();
+        for (d, n) in [(&common, "build.py"), (&common, "Makefile"), (&rel, "Makefile")] {
+            fs::write(d.join(n), "x\n").unwrap();
+        }
+        fs::write(common.join("common/data/builder-pkg-preq.json"), "{}").unwrap();
+        fs::write(common.join("common/data/kernel-deps.json"), "{}").unwrap();
+        fs::write(common.join("tools/helper.sh"), "1").unwrap();
+        let com_cfg = serde_json::json!({"photon-path": "/x"});
+        let rel_cfg = serde_json::json!({"photon-build-param": {"copy-to-sandbox": {"h": {"src": "tools/helper.sh", "dest": "/root/h"}}}});
+        let merged = merged_params(&com_cfg["photon-build-param"], &rel_cfg["photon-build-param"]);
+        assert_eq!(merged["copy-to-sandbox"]["h"]["src"], "tools/helper.sh");
+        let a = builder_code_hash(&common, &rel, &merged).unwrap();
+        fs::write(common.join("tools/helper.sh"), "2").unwrap();
+        assert_ne!(builder_code_hash(&common, &rel, &merged).unwrap(), a, "the release's copied file is hashed");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    fn git_tree_with_real_package_builder(tag: &str) -> PathBuf {
+        let t = crate::safepath::test_base().join(format!("shk-inputs-git-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let f = t.join(INPUTS_RECORD_FILE);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, REAL_PACKAGE_BUILDER).unwrap();
+        let g = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&t).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        g(&["init", "-q"]);
+        g(&["add", "."]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"]);
+        t
+    }
+
+    /// PackageBuilder.py counts as the harness's own edit only when the
+    /// fixup is its one difference from HEAD; any other edit is foreign.
+    #[test]
+    fn only_the_inputs_fixup_is_the_harness_edit_of_package_builder() {
+        let t = git_tree_with_real_package_builder("only");
+        let f = t.join(INPUTS_RECORD_FILE);
+        assert!(!inputs_fixup_only(&t), "unchanged: nothing to explain by the fixup");
+        let InputsRecord::Fixable(fixed) = inputs_record(REAL_PACKAGE_BUILDER) else { panic!() };
+        fs::write(&f, &fixed).unwrap();
+        assert!(inputs_fixup_only(&t));
+        assert_eq!(undo_inputs_fixup(&fixed).as_deref(), Some(REAL_PACKAGE_BUILDER));
+        // the fixup plus another edit
+        fs::write(&f, format!("{fixed}# another edit\n")).unwrap();
+        assert!(!inputs_fixup_only(&t));
+        // the record line moved elsewhere
+        let moved = REAL_PACKAGE_BUILDER.replacen("import os\n", &format!("import os\n{INPUTS_RECORD_LINE}\n"), 1);
+        fs::write(&f, &moved).unwrap();
+        assert!(!inputs_fixup_only(&t));
+        let _ = fs::remove_dir_all(&t);
     }
 
     /// The key's builder code hash is taken of the tree the build runs: the
