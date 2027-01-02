@@ -68,6 +68,17 @@
 //! file they require is a miss, and a build that did not write one is not
 //! filed.
 //!
+//! **What the sandbox really had.** Before filing, the build's installed set
+//! as the package builder lists it (`tdnf list --installed -j`, in its
+//! debug log) must be closure members by NEVRA, and a package the base
+//! sandbox (`stage/images/sandboxBase`, made once) holds must carry the
+//! header digest of the stage RPM of that NEVRA. An unrecorded list, or any
+//! mismatch, files nothing.
+//!
+//! **Shelves.** Entries live under `sr<photon_subrelease>/<spec>/<key>`: the
+//! newest [`KEEP_PER_SPEC`] per spec and shelf are kept, the byte bound is
+//! over the whole store, and entries are copies, never hard links.
+//!
 //! **Consistency within a root.** A reused package is the stored RPMs,
 //! placed into `stage/RPMS` and recorded in the provenance ledger under the
 //! key; every later build in that root installs those bytes and keys them
@@ -146,6 +157,10 @@ pub enum Repo {
     Local,
     Snapshot,
     Packages,
+    /// the same repositories as tdnf reads them with
+    /// `--releasever=<photon-release-version-to-consume>`
+    SnapshotC,
+    PackagesC,
 }
 
 impl Repo {
@@ -154,6 +169,8 @@ impl Repo {
             Repo::Local => "local",
             Repo::Snapshot => "snapshot",
             Repo::Packages => "packages",
+            Repo::SnapshotC => "snapshot@consume",
+            Repo::PackagesC => "packages@consume",
         }
     }
 }
@@ -414,6 +431,8 @@ pub fn parse_primary(
             files,
             // the payload is not read: whatever it ships may mention any macro
             ships_macros: true,
+            // the metadata carries the file's checksum, not the header's
+            header_sha256: String::new(),
         };
         out.push(Cand {
             repo,
@@ -659,17 +678,30 @@ pub struct Outputs {
 }
 
 impl SpecPlan {
+    /// The repositories the package builder installs this spec's build
+    /// dependencies from, each with the `$releasever` tdnf expands it with:
+    /// the stage's dependencies (packages-snapshot for the toolchain
+    /// stages) and the versioned reinstalls (local, packages-snapshot,
+    /// packages) without `--releasever`, so with the sandbox's own release;
+    /// ExtraBuildRequires (packages-snapshot) and
+    /// ExtraBuildRequiresSansSnapshot (packages) with
+    /// `--releasever=<photon-release-version-to-consume>`; what an
+    /// ExtraBuildRequires misses in the snapshot is reinstalled like a
+    /// versioned one (ToolChainUtils).
     fn repos(&self) -> BTreeSet<Repo> {
         let mut r = BTreeSet::from([Repo::Local]);
-        if matches!(self.stage, Stage::CoreToolchain | Stage::Toolchain) || self.extra {
+        if matches!(self.stage, Stage::CoreToolchain | Stage::Toolchain) {
             r.insert(Repo::Snapshot);
         }
-        if self.extra || self.strict {
+        if self.strict || self.extra {
             r.insert(Repo::Snapshot);
             r.insert(Repo::Packages);
+        }
+        if self.extra {
+            r.insert(Repo::SnapshotC);
         }
         if self.sans {
-            r.insert(Repo::Packages);
+            r.insert(Repo::PackagesC);
         }
         r
     }
@@ -775,6 +807,9 @@ pub struct Remote {
     pub packages: Result<Vec<Cand>, String>,
     /// what was read: see [`remote_stamp`]
     pub stamp: Option<String>,
+    /// the repositories with the consumed release's `$releasever`, when it
+    /// names other URLs (None: the same as `snapshot` and `packages`)
+    pub consume: Option<Box<Remote>>,
 }
 
 impl Remote {
@@ -783,6 +818,7 @@ impl Remote {
             snapshot: Err("not read".into()),
             packages: Err("not read".into()),
             stamp: None,
+            consume: None,
         }
     }
 }
@@ -818,6 +854,51 @@ pub struct Inputs {
     pub spec: String,
     pub text: String,
     pub key: String,
+    /// the store's shelf for the effective subrelease (see [`shelf_of`])
+    pub shelf: String,
+}
+
+/// The shelf of a build: `sr<photon_subrelease>`, as the package builder
+/// reports it. Entries of one subrelease never evict another's.
+pub fn shelf_of(ctx: &KeyCtx) -> String {
+    let sub = ctx
+        .variant
+        .get("photon_subrelease")
+        .or_else(|| ctx.macros.get("photon_subrelease"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let clean: String = sub
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if clean.is_empty() {
+        "sr-none".into()
+    } else {
+        format!("sr{clean}")
+    }
+}
+
+/// The shelves of a store: `sr*` directories.
+fn shelves(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("sr"))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// The specs a shelf holds.
+fn shelf_specs(shelf: &Path) -> Vec<String> {
+    fs::read_dir(shelf)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect()
 }
 
 /// Where the candidate set and the stage stand for one computation.
@@ -916,6 +997,10 @@ pub struct Computed {
     pub provided: BTreeSet<String>,
     /// local members, for the after-the-build check
     pub local_members: Vec<PathBuf>,
+    /// every member as (name, evr, arch) with its header sha256 where the
+    /// member is a stage file: what the sandbox's installed set is checked
+    /// against
+    pub members: Vec<(String, String, String, Option<String>)>,
 }
 
 /// The key of `plan` over `view`. Its own outputs at its NEVR are left out
@@ -933,6 +1018,8 @@ pub struct Pools {
     local: Vec<Rc<Cand>>,
     snapshot: Result<Vec<Rc<Cand>>, String>,
     packages: Result<Vec<Rc<Cand>>, String>,
+    snapshot_c: Result<Vec<Rc<Cand>>, String>,
+    packages_c: Result<Vec<Rc<Cand>>, String>,
     built: BTreeMap<Vec<Repo>, Pool>,
 }
 
@@ -943,10 +1030,13 @@ impl Pools {
                 .map(|v| v.iter().cloned().map(Rc::new).collect())
                 .map_err(|e| e.clone())
         };
+        let c = remote.consume.as_deref().unwrap_or(remote);
         Pools {
             local: local.iter().cloned().map(Rc::new).collect(),
             snapshot: rc(&remote.snapshot),
             packages: rc(&remote.packages),
+            snapshot_c: rc(&c.snapshot),
+            packages_c: rc(&c.packages),
             built: BTreeMap::new(),
         }
     }
@@ -958,6 +1048,8 @@ impl Pools {
             for (repo, list) in [
                 (Repo::Snapshot, &self.snapshot),
                 (Repo::Packages, &self.packages),
+                (Repo::SnapshotC, &self.snapshot_c),
+                (Repo::PackagesC, &self.packages_c),
             ] {
                 if !repos.contains(&repo) {
                     continue;
@@ -1001,8 +1093,15 @@ pub fn compute_in(
     let mut reads = spec_dir_reads(&plan.dir);
     let mut ins: Vec<String> = Vec::new();
     let mut local_members = Vec::new();
+    let mut members = Vec::new();
     for &i in &cl.members {
         let c = &pool.cands[i];
+        members.push((
+            c.hdr.name.clone(),
+            evr_of(&c.hdr),
+            c.hdr.arch.clone(),
+            c.path.as_ref().map(|_| c.hdr.header_sha256.clone()),
+        ));
         let id = match (&c.sha, &c.path) {
             (Some(h), _) => {
                 if c.hdr.ships_macros {
@@ -1086,12 +1185,14 @@ pub fn compute_in(
             spec: plan.spec.clone(),
             text,
             key,
+            shelf: shelf_of(ctx),
         },
         closure_names: cl.names,
         unresolved: cl.unresolved,
         requirements: cl.requirements,
         provided: cl.provided,
         local_members,
+        members,
     })
 }
 
@@ -1224,7 +1325,19 @@ pub enum Lookup {
 /// Why `inp` has no entry: the inputs that differ from the spec's newest
 /// one. Reads the store only; never writes the stage.
 pub fn explain_miss(root: &Path, spec: &str, inp: &Inputs) -> Vec<String> {
-    match spec_entries(root, spec).first() {
+    // the shelf's newest, else the newest of any subrelease's, for the reasons
+    let newest = spec_entries(&root.join(&inp.shelf), spec)
+        .into_iter()
+        .next()
+        .or_else(|| {
+            shelves(root)
+                .iter()
+                .flat_map(|sh| spec_entries(sh, spec))
+                .filter_map(|p| Some((p.join("manifest.tsv").metadata().ok()?.modified().ok()?, p)))
+                .max_by_key(|e| e.0)
+                .map(|e| e.1)
+        });
+    match newest.as_ref() {
         Some(prev) => {
             let r = explain(
                 &fs::read_to_string(prev.join("inputs.tsv")).unwrap_or_default(),
@@ -1262,7 +1375,7 @@ pub fn restore(root: &Path, plan: &SpecPlan, inp: &Inputs, stage: &Path) -> Look
         Ok(l) => l,
         Err(e) => return Lookup::Blocked(e),
     };
-    let dir = root.join(&plan.spec).join(&inp.key);
+    let dir = root.join(&inp.shelf).join(&plan.spec).join(&inp.key);
     let Ok(man_text) = fs::read_to_string(dir.join("manifest.tsv")) else {
         return Lookup::Miss(explain_miss(root, &plan.spec, inp));
     };
@@ -1419,7 +1532,8 @@ pub fn store(
     say: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let _l = lock(root, false)?;
-    let dir = root.join(&plan.spec).join(&inp.key);
+    let shelf = root.join(&inp.shelf);
+    let dir = shelf.join(&plan.spec).join(&inp.key);
     if dir.join("manifest.tsv").is_file() {
         say(&format!(
             "  package store: {} already stored under key {}",
@@ -1455,11 +1569,21 @@ pub fn store(
                 })?;
                 let dst = tmp.join("rpms").join(&rel);
                 fs::create_dir_all(dst.parent().unwrap_or(&tmp)).map_err(|e| e.to_string())?;
-                // a hard link shares the stage's bytes: no second copy while the stage keeps it
-                if fs::hard_link(f, &dst).is_err() {
-                    fs::copy(f, &dst).map_err(|e| format!("copying {}: {e}", f.display()))?;
+                // A copy, never a hard link: a link would share the stage's
+                // inode, and an in-place rewrite of the stage file would
+                // change the entry. fs::copy uses copy_file_range, which the
+                // kernel serves as a reflink where the filesystem has them.
+                let before = sha256::file(f)?;
+                fs::copy(f, &dst).map_err(|e| format!("copying {}: {e}", f.display()))?;
+                let after = sha256::file(&dst)?;
+                if after != before {
+                    return Err(format!(
+                        "the copy of {rel} reads as sha256 {} but the stage file as {}",
+                        short(&after),
+                        short(&before)
+                    ));
                 }
-                man.push((rel, sha256::file(&dst)?));
+                man.push((rel, after));
             }
             man.sort();
             fs::write(tmp.join("inputs.tsv"), &inp.text).map_err(|e| e.to_string())?;
@@ -1468,7 +1592,7 @@ pub fn store(
             fs::write(tmp.join("outputs.tsv"), outputs_text(ws, wd)).map_err(|e| e.to_string())?;
             let text: String = man.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
             fs::write(tmp.join("manifest.tsv"), text).map_err(|e| e.to_string())?;
-            fs::create_dir_all(root.join(&plan.spec)).map_err(|e| e.to_string())?;
+            fs::create_dir_all(shelf.join(&plan.spec)).map_err(|e| e.to_string())?;
             fs::rename(&tmp, &dir).map_err(|e| format!("{}: {e}", dir.display()))
         })();
         if let Err(e) = r {
@@ -1491,16 +1615,15 @@ pub fn store(
     }
     write_provenance(stage, &prov)?;
     // the byte bound: once per filing pass (file_built), and at open
-    prune_spec(root, &plan.spec, say);
+    prune_spec(&shelf, &plan.spec, say);
     Ok(())
 }
 
+/// An entry's bytes: its files are its own copies.
 fn own_bytes(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
     crate::build::find_files_rec(&dir.join("rpms"), "", "")
         .iter()
         .filter_map(|f| f.metadata().ok())
-        .filter(|m| m.nlink() == 1)
         .map(|m| m.len())
         .sum()
 }
@@ -1540,7 +1663,7 @@ pub fn prune_at_open(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
         return;
     }
     match lock(root, false) {
-        Ok(_l) => prune(root, None, cap, say),
+        Ok(_l) => prune(root, cap, say),
         Err(e) => say(&format!("  package store: not pruned ({e})")),
     }
     let cache = root.join(".remote");
@@ -1549,22 +1672,15 @@ pub fn prune_at_open(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
     }
 }
 
-/// Keep the newest [`KEEP_PER_SPEC`] entries of `spec` (of every spec with
-/// None), then the store's own bytes under `cap`. Runs under the exclusive
+/// Keep the newest [`KEEP_PER_SPEC`] entries of every spec on every shelf
+/// (a subrelease's entries never evict another's), then the store's bytes,
+/// over all shelves, under `cap`. Runs under the exclusive
 /// lock: no restore copies from an entry while it goes.
-fn prune(root: &Path, spec: Option<&str>, cap: u64, say: &mut dyn FnMut(&str)) {
-    let specs: Vec<String> = match spec {
-        Some(s) => vec![s.to_string()],
-        None => fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| !n.starts_with('.'))
-            .collect(),
-    };
-    for spec in &specs {
-        prune_spec(root, spec, say);
+fn prune(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
+    for shelf in shelves(root) {
+        for spec in shelf_specs(&shelf) {
+            prune_spec(&shelf, &spec, say);
+        }
     }
     prune_bytes(root, cap, say);
 }
@@ -1647,12 +1763,11 @@ fn prune_remote_locked(cache: &Path) {
 
 fn prune_bytes(root: &Path, cap: u64, say: &mut dyn FnMut(&str)) {
     let mut all: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
-    for e in fs::read_dir(root).into_iter().flatten().flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with('.') {
-            continue;
-        }
-        for d in spec_entries(root, &n) {
+    for (shelf, n) in shelves(root)
+        .into_iter()
+        .flat_map(|sh| shelf_specs(&sh).into_iter().map(move |n| (sh.clone(), n)))
+    {
+        for d in spec_entries(&shelf, &n) {
             let t = d
                 .join("manifest.tsv")
                 .metadata()
@@ -1872,12 +1987,14 @@ pub fn fetch_remote(cache: &Path, base: &str, snapshot_url: &str) -> Remote {
                 snapshot: parse_primary(&xml, Repo::Snapshot, Some(&snap)),
                 packages: parse_primary(&xml, Repo::Packages, None),
                 stamp: Some(stamp),
+                consume: None,
             }
         }
         Err(e) => Remote {
             snapshot: Err(e.clone()),
             packages: Err(e),
             stamp: None,
+            consume: None,
         },
     }
 }
@@ -1942,7 +2059,7 @@ enum Peek {
 }
 
 fn peek(s: &mut Session, root: &Path, plan: &SpecPlan, inp: &Inputs) -> Peek {
-    let dir = root.join(&plan.spec).join(&inp.key);
+    let dir = root.join(&inp.shelf).join(&plan.spec).join(&inp.key);
     let Ok(text) = fs::read_to_string(dir.join("manifest.tsv")) else {
         return Peek::Miss(explain_miss(root, &plan.spec, inp));
     };
@@ -2197,6 +2314,190 @@ pub fn lookup_within(
     }
 }
 
+/// `version-release`, with `epoch:` when it is not 0: as tdnf prints an Evr.
+fn evr_of(h: &Hdr) -> String {
+    match h.epoch {
+        Some(e) if e > 0 => format!("{e}:{}-{}", h.version, h.release),
+        _ => format!("{}-{}", h.version, h.release),
+    }
+}
+
+fn norm_evr(e: &str) -> &str {
+    e.strip_prefix("0:").unwrap_or(e)
+}
+
+/// Whether a log line starts a record of the package builder's logger
+/// (`YYYY-MM-DD HH:MM:SS,mmm - LEVEL - name - message`).
+fn record_start(l: &str) -> Option<&str> {
+    let b = l.as_bytes();
+    let shaped = b.len() > 26
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b','
+        && b[..4].iter().all(u8::is_ascii_digit);
+    if !shaped {
+        return None;
+    }
+    let rest = l.get(23..)?.strip_prefix(" - ")?;
+    let (_, rest) = rest.split_once(" - ")?;
+    let (_, msg) = rest.split_once(" - ")?;
+    Some(msg)
+}
+
+/// The sandbox's installed set for the build of `p`, as the package builder
+/// lists it (PackageBuilder: `tdnf list --installed -j`, "Listing final build
+/// inputs") and logs it at debug level in `LOGS/<spec>-<version>/build-*.log`:
+/// the last JSON array of {Name, Evr, Arch} objects there.
+fn sandbox_installed(stage: &Path, p: &SpecPlan) -> Result<Vec<(String, String, String)>, String> {
+    let dir = p.logs_dir(stage);
+    let own = [format!("{}.log", p.spec), format!("{}-test.log", p.spec)];
+    let mut found: Option<Vec<(String, String, String)>> = None;
+    let mut logs: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| format!("its log directory {} cannot be read ({e})", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|f| {
+            let n = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            n.ends_with(".log") && !own.iter().any(|o| o == n)
+        })
+        .collect();
+    logs.sort();
+    for f in logs {
+        let text = fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let text = String::from_utf8_lossy(&text);
+        let mut msgs: Vec<String> = Vec::new();
+        for l in text.lines() {
+            match record_start(l) {
+                Some(m) => msgs.push(m.to_string()),
+                None => {
+                    if let Some(last) = msgs.last_mut() {
+                        last.push('\n');
+                        last.push_str(l);
+                    }
+                }
+            }
+        }
+        for m in msgs {
+            let m = m.trim();
+            if !m.starts_with('[') {
+                continue;
+            }
+            let Ok(serde_json::Value::Array(v)) = serde_json::from_str::<serde_json::Value>(m)
+            else {
+                continue;
+            };
+            let list: Option<Vec<(String, String, String)>> = v
+                .iter()
+                .map(|o| {
+                    Some((
+                        o.get("Name")?.as_str()?.to_string(),
+                        o.get("Evr")?.as_str()?.to_string(),
+                        o.get("Arch")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect();
+            if let Some(list) = list.filter(|l| !l.is_empty()) {
+                found = Some(list);
+            }
+        }
+    }
+    found.ok_or_else(|| {
+        format!(
+            "the package builder did not record the sandbox's installed set in {} (it logs `tdnf list --installed` only at loglevel debug)",
+            dir.display()
+        )
+    })
+}
+
+/// The base sandbox's packages (`stage/images/sandboxBase`, which every
+/// build's sandbox overlays): (name, evr, arch) -> header sha256.
+#[cfg(not(test))]
+fn base_sandbox(stage: &Path) -> Result<BTreeMap<(String, String, String), String>, String> {
+    let root = stage.join("images/sandboxBase");
+    if !root.is_dir() {
+        return Err(format!("{} is not there", root.display()));
+    }
+    let out = std::process::Command::new("rpm")
+        .arg("--root")
+        .arg(&root)
+        .args([
+            "-qa",
+            "--qf",
+            "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SHA256HEADER}\n",
+        ])
+        .output()
+        .map_err(|e| format!("running rpm: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("rpm -qa --root {} failed", root.display()));
+    }
+    parse_base(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Tests: the base sandbox's rpmdb as `stage/images/sandboxBase.tsv`.
+#[cfg(test)]
+fn base_sandbox(stage: &Path) -> Result<BTreeMap<(String, String, String), String>, String> {
+    let f = stage.join("images/sandboxBase.tsv");
+    parse_base(&fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?)
+}
+
+fn parse_base(text: &str) -> Result<BTreeMap<(String, String, String), String>, String> {
+    let mut m = BTreeMap::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() != 4 || f[3].len() != 64 {
+            return Err(format!("the base sandbox's rpmdb reads oddly: {l}"));
+        }
+        m.insert(
+            (
+                f[0].to_string(),
+                norm_evr(f[1]).to_string(),
+                f[2].to_string(),
+            ),
+            f[3].to_string(),
+        );
+    }
+    if m.is_empty() {
+        return Err("the base sandbox's rpmdb lists nothing".into());
+    }
+    Ok(m)
+}
+
+/// The build's real installed set against its key's closure: every
+/// installed package must be a member with the same NEVRA; one the base
+/// sandbox holds must carry the bytes of the stage RPM of that NEVRA (the
+/// base is made once; a stage RPM rebuilt at the same NEVR afterwards is
+/// not what the sandbox had).
+fn check_installed(
+    installed: &[(String, String, String)],
+    members: &[(String, String, String, Option<String>)],
+    base: &BTreeMap<(String, String, String), String>,
+) -> Result<(), String> {
+    for (n, e, a) in installed {
+        let e = norm_evr(e);
+        let ms: Vec<&(String, String, String, Option<String>)> = members
+            .iter()
+            .filter(|m| m.0 == *n && norm_evr(&m.1) == e && m.2 == *a)
+            .collect();
+        if ms.is_empty() {
+            return Err(format!(
+                "the sandbox installed {n}-{e}.{a}, which its key does not hold"
+            ));
+        }
+        if let Some(hb) = base.get(&(n.clone(), e.to_string(), a.clone())) {
+            let local: Vec<&String> = ms.iter().filter_map(|m| m.3.as_ref()).collect();
+            if !local.is_empty() && !local.iter().any(|h| *h == hb) {
+                return Err(format!(
+                    "the base sandbox holds {n}-{e}.{a} with other bytes than the stage's (the stage RPM was replaced at the same NEVR after the base was made)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What the build of `p` wrote, as the package builder itself lists it: the
 /// `Wrote:` lines of `LOGS/<spec>-<version>/<spec>.log`, each under the
 /// stage's RPMS or SRPMS. Refused unless every one is in the stage, newer
@@ -2389,6 +2690,19 @@ pub fn file_built(
             ));
             continue;
         }
+        // what the sandbox really had installed, against the key
+        let checked = sandbox_installed(env.stage, p).and_then(|inst| {
+            let base = base_sandbox(env.stage)
+                .map_err(|e| format!("the base sandbox's packages cannot be read ({e})"))?;
+            check_installed(&inst, &c.members, &base)
+        });
+        if let Err(why) = checked {
+            say(&format!(
+                "  package store: {}-{} not stored: {why}",
+                p.spec, p.version
+            ));
+            continue;
+        }
         if let Err(e) = store(
             env.store,
             p,
@@ -2411,6 +2725,17 @@ pub fn file_built(
 mod tests {
     use super::*;
     use crate::rpmhdr::testing::{bytes, Spec};
+
+    /// A spec's entries on every shelf, newest first.
+    fn spec_entries(root: &Path, spec: &str) -> Vec<PathBuf> {
+        let mut v: Vec<(SystemTime, PathBuf)> = shelves(root)
+            .iter()
+            .flat_map(|sh| super::spec_entries(sh, spec))
+            .filter_map(|p| Some((p.join("manifest.tsv").metadata().ok()?.modified().ok()?, p)))
+            .collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.0));
+        v.into_iter().map(|(_, p)| p).collect()
+    }
 
     struct T(PathBuf);
     impl Drop for T {
@@ -2508,8 +2833,55 @@ mod tests {
             }),
         )
         .unwrap();
+        write_base(&stage);
         (r.join("5.0"), stage)
     }
+
+    /// The base sandbox as made from the stage now (its rpmdb, see
+    /// [`base_sandbox`]): gcc, glibc and build-essential.
+    fn write_base(stage: &Path) {
+        let mut text = String::new();
+        for f in [
+            "gcc-12-1.ph5",
+            "glibc-2.43-9.ph5",
+            "build-essential-0.1-1.ph5",
+        ] {
+            let h =
+                crate::rpmhdr::read(&stage.join(format!("RPMS/x86_64/{f}.x86_64.rpm"))).unwrap();
+            text.push_str(&format!(
+                "{}\t0:{}-{}\t{}\t{}\n",
+                h.name, h.version, h.release, h.arch, h.header_sha256
+            ));
+        }
+        fs::create_dir_all(stage.join("images")).unwrap();
+        fs::write(stage.join("images/sandboxBase.tsv"), text).unwrap();
+    }
+
+    /// The package builder's own log of a build at loglevel debug, with the
+    /// sandbox's installed set (`tdnf list --installed -j`).
+    fn build_log(stage: &Path, p: &SpecPlan, installed: &[(&str, &str)]) {
+        fs::create_dir_all(p.logs_dir(stage)).unwrap();
+        let list: Vec<serde_json::Value> = installed
+            .iter()
+            .map(|(n, e)| serde_json::json!({"Name": n, "Arch": "x86_64", "Evr": e, "Repo": "@System"}))
+            .collect();
+        let name = format!("build-{}-{}", p.spec, p.version);
+        let text = format!(
+            "2027-01-02 10:00:00,001 - INFO - {name} - Building package : {}\n\
+2027-01-02 10:00:01,002 - DEBUG - {name} - Container.runCmd(['tdnf', 'list', '--installed', '--disablerepo=*', '-j'], env={{}})\n\
+2027-01-02 10:00:01,500 - DEBUG - {name} - {}\n\
+2027-01-02 10:00:02,000 - DEBUG - {name} - done\n",
+            p.spec,
+            serde_json::to_string_pretty(&list).unwrap()
+        );
+        fs::write(p.logs_dir(stage).join(format!("{name}.log")), text).unwrap();
+    }
+
+    const INSTALLED: &[(&str, &str)] = &[
+        ("gcc", "12-1.ph5"),
+        ("glibc", "2.43-9.ph5"),
+        ("build-essential", "0.1-1.ph5"),
+    ];
 
     fn plans(tree: &Path) -> Vec<SpecPlan> {
         let mk = |s: &str, brs: Vec<&str>, stage: Stage| SpecPlan {
@@ -2572,6 +2944,7 @@ mod tests {
             snapshot: parse_primary(&xml, Repo::Snapshot, None),
             packages: Err("not needed".into()),
             stamp: None,
+            consume: None,
         }
     }
 
@@ -2605,6 +2978,7 @@ mod tests {
             .map(|r| stage.join("RPMS").join(r))
             .collect();
         wrote_log(stage, p, &files);
+        build_log(stage, p, INSTALLED);
     }
 
     /// [`fake_make`] writing what `ctx`'s switches ask for: each spec's SRPM
@@ -2652,6 +3026,7 @@ mod tests {
                 wrote.push(path);
             }
             wrote_log(stage, p, &wrote);
+            build_log(stage, p, INSTALLED);
             p.unbuilt = false;
             calls.push(p.spec.clone());
             // the builder publishes, then starts the next package: never in one clock tick
@@ -3269,6 +3644,7 @@ mod tests {
             snapshot: parse_primary(&xml, Repo::Snapshot, None),
             packages: Ok(Vec::new()),
             stamp: None,
+            consume: None,
         }
     }
 
@@ -3446,13 +3822,9 @@ mod tests {
             &no_change,
         );
         assert_eq!(spec_entries(&store, "lib").len(), 1);
-        // shared with a stage by hard link, the entries hold no bytes of their own
+        // the entries are copies: their bytes count, with or without the
+        // stage, beyond a 1-byte bound; and a leftover temp dir goes too
         let mut log = Vec::new();
-        prune_at_open(&store, 1, &mut |l| log.push(l.to_string()));
-        assert_eq!(spec_entries(&store, "lib").len(), 1, "{log:?}");
-        // the stage is gone: now they do, beyond a 1-byte bound; and a
-        // leftover temp dir goes too
-        fs::remove_dir_all(sa.join("RPMS")).unwrap();
         fs::create_dir_all(store.join(".tmp/lib-x-1-2")).unwrap();
         prune_at_open(&store, 1, &mut |l| log.push(l.to_string()));
         assert!(
@@ -4447,6 +4819,7 @@ mod tests {
             snapshot: parse_primary(xml, Repo::Snapshot, None),
             packages: Err("x".into()),
             stamp: None,
+            consume: None,
         };
         let c = ctx("a");
         let tc: Vec<String> = vec![];
@@ -5151,5 +5524,316 @@ mod tests {
         );
         assert!(!sb.join("RPMS/x86_64/lib-1-1.ph5.x86_64.rpm").exists());
         assert!(spec_entries(&store, "lib").len() == 1, "the entry stays");
+    }
+    // ---- seventh review ----
+
+    fn ctx_sub(root: &str, sub: &str) -> KeyCtx {
+        let mut c = ctx(root);
+        c.variant.insert("photon_subrelease".into(), sub.into());
+        c
+    }
+
+    /// Four subreleases file the same spec: each keeps its own entry on its
+    /// own shelf, though a shelf keeps only the newest three per spec.
+    #[test]
+    fn filing_in_four_subreleases_keeps_each_ones_entry() {
+        let t = tmp("shelves");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        for sub in ["90", "91", "92", "93"] {
+            let (ta, sa) = root(&t.0, &format!("sr{sub}"), sub.as_bytes());
+            let r = run(
+                &store,
+                &ta,
+                &sa,
+                &ctx_sub(&format!("sr{sub}-root"), sub),
+                &snapshot(SHA_A),
+                &none,
+                &no_change,
+            );
+            assert!(
+                r.log
+                    .iter()
+                    .any(|l| l.contains("stored") && l.contains("lib-1-1.ph5")),
+                "{sub}: {:?}",
+                r.log
+            );
+        }
+        for sub in ["90", "91", "92", "93"] {
+            assert_eq!(
+                super::spec_entries(&store.join(format!("sr{sub}")), "lib").len(),
+                1,
+                "sr{sub}"
+            );
+        }
+        assert_eq!(spec_entries(&store, "lib").len(), 4);
+        // a fifth filing on one shelf prunes only there
+        for i in 0..3 {
+            let (ta, sa) = root(&t.0, &format!("more{i}"), format!("m{i}").as_bytes());
+            run(
+                &store,
+                &ta,
+                &sa,
+                &ctx_sub("more", "93"),
+                &snapshot(SHA_A),
+                &none,
+                &no_change,
+            );
+        }
+        assert_eq!(
+            super::spec_entries(&store.join("sr93"), "lib").len(),
+            KEEP_PER_SPEC
+        );
+        for sub in ["90", "91", "92"] {
+            assert_eq!(
+                super::spec_entries(&store.join(format!("sr{sub}")), "lib").len(),
+                1,
+                "sr{sub} kept"
+            );
+        }
+    }
+
+    /// A spec built in attempt 1 (which then failed) and skipped by attempt
+    /// 2 is filed once attempt 2 succeeds: the horizon is the build's start.
+    #[test]
+    fn a_package_built_in_a_failed_attempt_is_filed_after_the_next_succeeds() {
+        let t = tmp("attempts");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let c = ctx("a");
+        let tc = vec!["gcc".to_string()];
+        let remote = snapshot(SHA_A);
+        let env = Env {
+            store: &store,
+            stage: &sa,
+            ctx: &c,
+            tc: &tc,
+            remote: &remote,
+            excluded: &none,
+            free_gb: Some(100),
+            max_gb: None,
+        };
+        let build_start = SystemTime::now() - std::time::Duration::from_millis(5);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        // attempt 1 builds lib, then fails on app
+        let mut plan = plans(&ta);
+        let mut calls = Vec::new();
+        fake_make(&sa, &mut plan[..1], &mut calls);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let attempt2 = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        // attempt 2 skips lib (its RPMs are there) and builds app
+        fake_make(&sa, &mut plan[1..], &mut calls);
+        let mut s = Session::default();
+        let mut log = Vec::new();
+        // by the attempt's clock lib would not be filed
+        file_built(&mut s, &env, &plans(&ta), attempt2, &mut |l| {
+            log.push(l.to_string())
+        });
+        assert!(spec_entries(&store, "lib").is_empty(), "{log:?}");
+        file_built(&mut s, &env, &plans(&ta), build_start, &mut |l| {
+            log.push(l.to_string())
+        });
+        assert_eq!(spec_entries(&store, "lib").len(), 1, "{log:?}");
+        // app was filed by both passes, once with lib-devel by its bytes and
+        // once by lib's key: two valid keys
+        assert!(!spec_entries(&store, "app").is_empty(), "{log:?}");
+    }
+
+    /// The store holds copies: a stage file rewritten in place after filing
+    /// leaves the entry's bytes, and its sha256, as they were.
+    #[test]
+    fn an_in_place_rewrite_of_the_stage_file_leaves_the_entry_intact() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let t = tmp("inplace");
+        let store = t.0.join("store");
+        let none = BTreeMap::new();
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        run(
+            &store,
+            &ta,
+            &sa,
+            &ctx("a"),
+            &snapshot(SHA_A),
+            &none,
+            &no_change,
+        );
+        let entry = spec_entries(&store, "lib")[0].clone();
+        let rel = "x86_64/lib-1-1.ph5.x86_64.rpm";
+        let stored = entry.join("rpms").join(rel);
+        let staged = sa.join("RPMS").join(rel);
+        assert_ne!(
+            fs::metadata(&stored).unwrap().ino(),
+            fs::metadata(&staged).unwrap().ino(),
+            "never a hard link"
+        );
+        assert_eq!(fs::metadata(&stored).unwrap().nlink(), 1);
+        let before = fs::read(&stored).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&staged)
+            .unwrap();
+        f.write_all(b"rewritten in place").unwrap();
+        drop(f);
+        assert_eq!(fs::read(&stored).unwrap(), before);
+        let man = parse_manifest(&fs::read_to_string(entry.join("manifest.tsv")).unwrap());
+        let want = &man.iter().find(|(r, _)| r == rel).unwrap().1;
+        assert_eq!(&sha256::file(&stored).unwrap(), want);
+        // and its bytes count: the entry's own size is the files' size
+        assert_eq!(
+            own_bytes(&entry),
+            crate::build::find_files_rec(&entry.join("rpms"), "", "")
+                .iter()
+                .map(|f| fs::metadata(f).unwrap().len())
+                .sum::<u64>()
+        );
+        assert!(own_bytes(&entry) > 0);
+    }
+
+    /// The sandbox's real installed set decides: a base sandbox made before
+    /// the stage's gcc was replaced at the same NEVR holds other bytes, an
+    /// installed package outside the key's closure, or no recorded list,
+    /// and nothing is filed.
+    #[test]
+    fn the_sandboxes_installed_set_must_match_the_key() {
+        for case in ["replaced", "outside", "unrecorded", "fine"] {
+            let t = tmp(&format!("installed-{case}"));
+            let store = t.0.join("store");
+            let none = BTreeMap::new();
+            let (ta, sa) = root(&t.0, "a", b"seed");
+            if case == "replaced" {
+                // the same NEVR, rebuilt after the base sandbox was made
+                fs::write(
+                    sa.join("RPMS/x86_64/gcc-12-1.ph5.x86_64.rpm"),
+                    bytes(&Spec {
+                        name: "gcc",
+                        version: "12",
+                        release: "1.ph5",
+                        arch: "x86_64",
+                        sourcerpm: "gcc-12-1.ph5.src.rpm",
+                        provides: &["gcc(rebuilt)"],
+                        requires: &["libc.so.6"],
+                        files: &[],
+                        payload: b"seed",
+                    }),
+                )
+                .unwrap();
+            }
+            let c = ctx("a");
+            let tc = vec!["gcc".to_string()];
+            let remote = snapshot(SHA_A);
+            let env = Env {
+                store: &store,
+                stage: &sa,
+                ctx: &c,
+                tc: &tc,
+                remote: &remote,
+                excluded: &none,
+                free_gb: Some(100),
+                max_gb: None,
+            };
+            let since = SystemTime::now() - std::time::Duration::from_millis(5);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut plan = plans(&ta);
+            let mut calls = Vec::new();
+            fake_make(&sa, &mut plan, &mut calls);
+            let lib = &plans(&ta)[0];
+            let bl = lib
+                .logs_dir(&sa)
+                .join(format!("build-{}-{}.log", lib.spec, lib.version));
+            match case {
+                "outside" => build_log(&sa, lib, &[("gcc", "12-1.ph5"), ("zlib", "1.3-1.ph5")]),
+                "unrecorded" => fs::write(
+                    &bl,
+                    "2027-01-02 10:00:00,001 - INFO - build-lib - Building package : lib\n",
+                )
+                .unwrap(),
+                _ => {}
+            }
+            let mut s = Session::default();
+            let mut log = Vec::new();
+            file_built(&mut s, &env, &plans(&ta), since, &mut |l| {
+                log.push(l.to_string())
+            });
+            let want = match case {
+                "replaced" => Some(
+                    "the base sandbox holds gcc-12-1.ph5.x86_64 with other bytes than the stage's",
+                ),
+                "outside" => {
+                    Some("the sandbox installed zlib-1.3-1.ph5.x86_64, which its key does not hold")
+                }
+                "unrecorded" => Some("did not record the sandbox's installed set"),
+                _ => None,
+            };
+            match want {
+                Some(w) => {
+                    assert!(spec_entries(&store, "lib").is_empty(), "{case}: {log:?}");
+                    assert!(
+                        log.iter()
+                            .any(|l| l.contains("lib-1-1.ph5 not stored") && l.contains(w)),
+                        "{case}: {log:?}"
+                    );
+                }
+                None => assert_eq!(spec_entries(&store, "lib").len(), 1, "{case}: {log:?}"),
+            }
+        }
+        // the logger's record shape, and an epoch written as tdnf does
+        assert_eq!(
+            record_start("2027-01-02 10:00:01,500 - DEBUG - build-x - [1]"),
+            Some("[1]")
+        );
+        assert_eq!(record_start("[{\"Name\": \"x\"}]"), None);
+        assert_eq!(norm_evr("0:1-2"), "1-2");
+    }
+
+    /// ExtraBuildRequires read the repositories with the consumed release's
+    /// $releasever; the other uses with the release's own.
+    #[test]
+    fn extra_build_requires_read_the_consumed_releases_repository() {
+        let t = tmp("consume");
+        let (ta, sa) = root(&t.0, "a", b"seed");
+        let mut plan = plans(&ta);
+        plan[1].extra = true;
+        plan[1].brs.push("mpfr".into());
+        let mut remote = snapshot_v("9.9.9"); // the release's own (6.0)
+        remote.consume = Some(Box::new(snapshot_v("4.2.1"))); // the consumed (5.0)
+        let tc = vec!["gcc".to_string()];
+        let c = ctx("a");
+        let view = View {
+            stage: &sa,
+            local: &[],
+            remote: &remote,
+            tc: &tc,
+            ctx: &c,
+        };
+        let mut s = Session::default();
+        let mut pools = Pools::new(&stage_cands(&mut s, &sa).unwrap(), &remote);
+        let app = compute_in(&mut s, &plan[1], &mut pools, &view);
+        // app's lib-devel is not built yet: look at the pool instead
+        let pool = pools.pool(&plan[1].repos()).unwrap();
+        let files: Vec<&str> = pool.cands.iter().map(|c| c.rel.as_str()).collect();
+        assert!(
+            files.contains(&"x86_64/mpfr-4.2.1-1.ph5.x86_64.rpm"),
+            "the consumed release's snapshot: {files:?}"
+        );
+        let lib_pool = pools.pool(&plan[0].repos()).unwrap();
+        let lib_files: Vec<&str> = lib_pool.cands.iter().map(|c| c.rel.as_str()).collect();
+        assert!(
+            lib_files.contains(&"x86_64/mpfr-9.9.9-1.ph5.x86_64.rpm")
+                && !lib_files.contains(&"x86_64/mpfr-4.2.1-1.ph5.x86_64.rpm"),
+            "a toolchain stage's own: {lib_files:?}"
+        );
+        let _ = app;
+        // without a separate consumed release, both read the same
+        let same = snapshot_v("9.9.9");
+        let mut pools = Pools::new(&[], &same);
+        let pool = pools.pool(&plan[1].repos()).unwrap();
+        assert!(pool
+            .cands
+            .iter()
+            .all(|c| c.rel != "x86_64/mpfr-4.2.1-1.ph5.x86_64.rpm"));
     }
 }

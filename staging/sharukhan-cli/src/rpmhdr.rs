@@ -57,6 +57,9 @@ pub struct Hdr {
     /// Whether the package ships rpm macro files (`/usr/lib/rpm/**macros*`,
     /// `/etc/rpm/*`): what it may define can reach every later rpmbuild.
     pub ships_macros: bool,
+    /// sha256 of the main header as stored (rpm's SHA256HEADER): what an
+    /// rpmdb records for an installed package
+    pub header_sha256: String,
 }
 
 impl Hdr {
@@ -94,6 +97,11 @@ type Entry = (u32, u32, u32, u32);
 
 /// Read one header structure at the reader's position: (index, store).
 fn read_header(r: &mut dyn Read) -> Result<(Vec<Entry>, Vec<u8>), String> {
+    read_header_raw(r).map(|(e, s, _)| (e, s))
+}
+
+/// [`read_header`], with the header's own bytes (intro, index, store).
+fn read_header_raw(r: &mut dyn Read) -> Result<(Vec<Entry>, Vec<u8>, Vec<u8>), String> {
     let mut intro = [0u8; 16];
     r.read_exact(&mut intro)
         .map_err(|e| format!("header intro: {e}"))?;
@@ -119,7 +127,11 @@ fn read_header(r: &mut dyn Read) -> Result<(Vec<Entry>, Vec<u8>), String> {
             Some((be32(b, 0)?, be32(b, 4)?, be32(b, 8)?, be32(b, 12)?))
         })
         .collect();
-    Ok((entries, store))
+    let mut raw = Vec::with_capacity(16 + idx.len() + store.len());
+    raw.extend_from_slice(&intro);
+    raw.extend_from_slice(&idx);
+    raw.extend_from_slice(&store);
+    Ok((entries, store, raw))
 }
 
 fn strings(store: &[u8], ty: u32, off: u32, count: u32) -> Vec<String> {
@@ -166,8 +178,11 @@ pub fn parse(r: &mut dyn Read) -> Result<Hdr, String> {
     let mut skip = vec![0u8; pad];
     r.read_exact(&mut skip)
         .map_err(|e| format!("signature padding: {e}"))?;
-    let (entries, store) = read_header(r)?;
-    let mut h = Hdr::default();
+    let (entries, store, raw) = read_header_raw(r)?;
+    let mut h = Hdr {
+        header_sha256: crate::sha256::bytes(&raw),
+        ..Default::default()
+    };
     let (mut dirs, mut bases, mut dix): (Vec<String>, Vec<String>, Vec<u32>) = Default::default();
     let mut old_files = Vec::new();
     for (tag, ty, off, count) in entries {

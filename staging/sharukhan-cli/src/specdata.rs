@@ -237,6 +237,12 @@ try:
                               json.dumps(dlist)))
 except Exception:
     print("OFF the source/debuginfo switches cannot be read as build.py reads them")
+# build.py drops the snapshot pin when SKIP_SNAPSHOT is set (int() != 0)
+try:
+    if int(os.environ.get("SKIP_SNAPSHOT", 0)) != 0:
+        print("OFF snapshot enforcement is skipped (SKIP_SNAPSHOT)")
+except Exception:
+    print("OFF SKIP_SNAPSHOT cannot be read as build.py reads it")
 if any(k.startswith("srp-signing") for k in params):
     print("OFF signing is configured (signing_* macros)")
 for k in sorted(params):

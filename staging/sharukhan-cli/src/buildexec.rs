@@ -3903,6 +3903,10 @@ restored from the kernel store or left by an earlier phase A",
     let _ = fs::write(&marker, "");
     let (mut prev_rc, mut prev_progress) = (i32::MIN, u64::MAX);
     let mut attempt_start = std::time::SystemTime::now();
+    // The package store files what this build made in any attempt: a
+    // package built in a failed attempt and skipped by the next is filed
+    // too. Each spec is still judged by its own build start (its LOGS dir).
+    let build_start = attempt_start;
     let mut pkgstore = if target == "image" { pkgstore_open(c, &release) } else { None };
 
     for attempt in 1..=MAKE_ATTEMPTS {
@@ -3925,9 +3929,6 @@ restored from the kernel store or left by an earlier phase A",
             clean_sandboxes(c, &stage);
         }
         attempt_start = std::time::SystemTime::now();
-        if let Some(ps) = pkgstore.as_mut() {
-            ps.make_stamp = None;
-        }
         // A kernel profile's pre-build: its own make run, part of the attempt,
         // so a failure is retried and judged like any other - never skipped.
         //
@@ -3959,7 +3960,7 @@ restored from the kernel store or left by an earlier phase A",
             }
             if prc == 0 {
                 if let Some(ps) = pkgstore.as_mut() {
-                    pkgstore_file(c, ps, &release, &stage, attempt_start);
+                    pkgstore_file(c, ps, &release, &stage, build_start);
                 }
                 let left = crate::bootstrap::retire(&stage, &mut |l| c.say(l))?;
                 if !left.is_empty() {
@@ -3986,7 +3987,6 @@ restored from the kernel store or left by an earlier phase A",
             }
         }
         if let Some(ps) = pkgstore.as_mut() {
-            ps.make_stamp = None;
             let names = image_make_targets(&c.spec.tree(Tree::Common), c.spec.img);
             pkgstore_lookup(c, ps, &release, &stage, &names);
         }
@@ -4039,7 +4039,7 @@ restored from the kernel store or left by an earlier phase A",
         if let Some(iso) = find_iso(&stage, &common_stage, &marker) {
             c.say(&format!("  built ISO: {}", iso.display()));
             if let Some(ps) = pkgstore.as_mut() {
-                pkgstore_file(c, ps, &release, &stage, attempt_start);
+                pkgstore_file(c, ps, &release, &stage, build_start);
             }
             // The Azure variant: the installed system's console is the
             // target's serial port (azure.rs), set on the composed media.
@@ -4085,6 +4085,9 @@ struct PkgStore {
     remote: Option<crate::pkgstore::Remote>,
     repo_url: String,
     snapshot_url: String,
+    /// the same with the consumed release's $releasever (ExtraBuildRequires)
+    repo_url_c: String,
+    snapshot_url_c: String,
     filed: std::collections::BTreeSet<String>,
     /// the parameters read from the config files; the plan driver's
     /// effective ones (the make variables included) are hashed over them
@@ -4094,7 +4097,7 @@ struct PkgStore {
     plan_logs: PathBuf,
     /// $releasever, $basearch and SUBRELEASE in the repository URLs
     url_vars: (String, String, String),
-    /// the published side as this attempt's makes began (see note_stamp)
+    /// the published side as this build's first make began (see note_stamp)
     make_stamp: Option<Result<String, String>>,
 }
 
@@ -4103,17 +4106,27 @@ impl PkgStore {
         self.store.join(".remote")
     }
 
-    fn stamp_now(&self) -> Result<String, String> {
-        crate::pkgstore::remote_stamp(&self.cache(), &self.repo_url, &self.snapshot_url)
+    fn consume_differs(&self) -> bool {
+        (&self.repo_url_c, &self.snapshot_url_c) != (&self.repo_url, &self.snapshot_url)
     }
 
-    /// Record the published side as a make begins: the first make of the
-    /// attempt sets it, a later one that reads otherwise spoils it.
+    fn stamp_now(&self) -> Result<String, String> {
+        let a = crate::pkgstore::remote_stamp(&self.cache(), &self.repo_url, &self.snapshot_url)?;
+        if !self.consume_differs() {
+            return Ok(a);
+        }
+        let b = crate::pkgstore::remote_stamp(&self.cache(), &self.repo_url_c, &self.snapshot_url_c)?;
+        Ok(format!("{a}+{b}"))
+    }
+
+    /// Record the published side as a make begins: the build's first make
+    /// sets it, and any later one that reads otherwise spoils it for the rest
+    /// of the build (what is filed may come from any attempt).
     fn note_stamp(&mut self, now: Result<String, String>) {
         self.make_stamp = match self.make_stamp.take() {
             None => Some(now),
             Some(Ok(a)) if now.as_ref() == Ok(&a) => Some(Ok(a)),
-            Some(_) => Some(Err("it changed between this attempt's makes".into())),
+            Some(_) => Some(Err("it changed between this build's makes".into())),
         };
         // the cached candidates must be the ones the make begins with
         if let (Some(r), Some(Ok(s))) = (&self.remote, &self.make_stamp) {
@@ -4338,6 +4351,8 @@ fn pkgstore_open(c: &mut Ctx, release: &Path) -> Option<PkgStore> {
         // set from the plan driver's effective parameters (pkgstore_plan)
         repo_url: String::new(),
         snapshot_url: String::new(),
+        repo_url_c: String::new(),
+        snapshot_url_c: String::new(),
         url_vars: (release_version, arch, sub),
         make_stamp: None,
         filed: Default::default(),
@@ -4375,10 +4390,9 @@ fn pkgstore_plan(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, n
         }
     };
     match apply_plan(&mut ps.ctx, &ps.base_params, &ps.url_vars, &out) {
-        Ok((repo, snap)) => {
-            if repo != ps.repo_url || snap != ps.snapshot_url {
-                ps.repo_url = repo;
-                ps.snapshot_url = snap;
+        Ok((repo, snap, repo_c, snap_c)) => {
+            if (&repo, &snap, &repo_c, &snap_c) != (&ps.repo_url, &ps.snapshot_url, &ps.repo_url_c, &ps.snapshot_url_c) {
+                (ps.repo_url, ps.snapshot_url, ps.repo_url_c, ps.snapshot_url_c) = (repo, snap, repo_c, snap_c);
                 ps.remote = None;
             }
         }
@@ -4399,7 +4413,7 @@ fn pkgstore_plan(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, n
 /// release config's merge and the make variables, as build.py reads them).
 /// Returns the repository and snapshot URLs in effect, or why the store is
 /// off for this make.
-fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(String, String, String), out: &crate::pkgstore::PlanOut) -> Result<(String, String), String> {
+fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(String, String, String), out: &crate::pkgstore::PlanOut) -> Result<(String, String, String, String), String> {
     if !out.off.is_empty() {
         return Err(out.off.join("; "));
     }
@@ -4428,11 +4442,22 @@ fn apply_plan(ctx: &mut crate::pkgstore::KeyCtx, base_params: &str, url_vars: &(
     let param = |name: &str| {
         out.params.iter().find_map(|l| l.strip_prefix(&format!("{name} "))).and_then(|j| serde_json::from_str::<String>(j).ok()).unwrap_or_default()
     };
-    let (rv, arch, sub) = url_vars;
+    let (rv0, arch, sub) = url_vars;
     // PHOTON_SUBRELEASE may override the config's subrelease
     let sub = ctx.variant.get("photon_subrelease").unwrap_or(sub);
-    let url = |u: String| u.replace("$releasever", rv).replace("$basearch", arch).replace("SUBRELEASE", sub);
-    Ok((url(param("package-repo-url")), url(param("package-repo-snapshot-file-url"))))
+    // $releasever as tdnf expands it per use: the release's own version
+    // (the sandbox's photon-release) without --releasever, the merged
+    // photon-release-version-to-consume where the builder passes it
+    let rv = Some(param("photon-release-version")).filter(|v| !v.is_empty()).unwrap_or_else(|| rv0.clone());
+    let rvc = Some(param("photon-release-version-to-consume")).filter(|v| !v.is_empty()).unwrap_or_else(|| rv.clone());
+    // build.py replaces SUBRELEASE in the snapshot URL; tdnf the variables
+    let url = |u: String, rv: &str| u.replace("SUBRELEASE", sub).replace("$releasever", rv).replace("$basearch", arch);
+    Ok((
+        url(param("package-repo-url"), &rv),
+        url(param("package-repo-snapshot-file-url"), &rv),
+        url(param("package-repo-url"), &rvc),
+        url(param("package-repo-snapshot-file-url"), &rvc),
+    ))
 }
 
 /// Whether a plan's unbuilt specs install from the published repository.
@@ -4446,9 +4471,21 @@ fn pkgstore_remote(c: &mut Ctx, ps: &mut PkgStore, plan: &[crate::pkgstore::Spec
     }
     if ps.remote.is_none() {
         c.say(&format!("  package store: reading the published repository {} and the snapshot {}", ps.repo_url, ps.snapshot_url));
-        let r = crate::pkgstore::fetch_remote(&ps.cache(), &ps.repo_url, &ps.snapshot_url);
+        let mut r = crate::pkgstore::fetch_remote(&ps.cache(), &ps.repo_url, &ps.snapshot_url);
         if let Err(e) = &r.packages {
             c.say(&format!("  package store: the published repository cannot be identified ({e}): packages that install from it are not shared"));
+        }
+        if ps.consume_differs() {
+            c.say(&format!("  package store: reading the consumed release's repository {} and snapshot {}", ps.repo_url_c, ps.snapshot_url_c));
+            let rc = crate::pkgstore::fetch_remote(&ps.cache(), &ps.repo_url_c, &ps.snapshot_url_c);
+            if let Err(e) = &rc.packages {
+                c.say(&format!("  package store: the consumed release's repository cannot be identified ({e}): packages that install from it are not shared"));
+            }
+            r.stamp = match (r.stamp.take(), rc.stamp.clone()) {
+                (Some(a), Some(b)) => Some(format!("{a}+{b}")),
+                _ => None,
+            };
+            r.consume = Some(Box::new(rc));
         }
         ps.remote = Some(r);
     }
@@ -4521,10 +4558,9 @@ fn pkgstore_file(c: &mut Ctx, ps: &mut PkgStore, release: &Path, stage: &Path, s
     }
     // the published side must read as it did when the attempt's makes began
     let (at_start, now) = if needs_remote(&all) {
-        (ps.make_stamp.take(), ps.stamp_now())
+        (ps.make_stamp.clone(), ps.stamp_now())
     } else {
         // nothing of it installed from the published side
-        ps.make_stamp = None;
         (Some(Ok(String::new())), Ok(String::new()))
     };
     if needs_remote(&all) && ps.remote.as_ref().and_then(|r| r.stamp.as_ref()) != now.as_ref().ok() {
@@ -5465,6 +5501,31 @@ mod tests {
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         crate::specdata::parse_plan(&String::from_utf8_lossy(&o.stdout)).unwrap()
+    }
+
+    /// $releasever as tdnf expands it per use: the release's own version
+    /// where the builder passes no --releasever, the merged
+    /// photon-release-version-to-consume for ExtraBuildRequires.
+    #[test]
+    fn releasever_is_the_release_or_the_consumed_one_per_use() {
+        let t = crate::safepath::test_base().join(format!("shk-pkgstore-releasever-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let vars = ("6.0".to_string(), "x86_64".to_string(), "93".to_string());
+        let out = plan_driver_out(&t, serde_json::json!({"photon-release-version": "6.0", "photon-release-version-to-consume": "5.0", "package-repo-snapshot-file-url": "https://repo/$releasever/snap/SUBRELEASE.list"}), &[]);
+        let mut ctx = crate::pkgstore::KeyCtx::default();
+        let (repo, snap, repo_c, snap_c) = apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(repo, "https://repo/6.0/common");
+        assert_eq!(snap, "https://repo/6.0/snap/93.list");
+        assert_eq!(repo_c, "https://repo/5.0/common", "ExtraBuildRequires read the 5.0 repository");
+        assert_eq!(snap_c, "https://repo/5.0/snap/93.list");
+        // the same release: one set of URLs
+        let out = plan_driver_out(&t, serde_json::json!({"photon-release-version": "5.0", "photon-release-version-to-consume": "5.0"}), &[]);
+        let (repo, _, repo_c, _) = apply_plan(&mut ctx, "base", &vars, &out).unwrap();
+        assert_eq!(repo, repo_c);
+        // SKIP_SNAPSHOT drops the snapshot pin in build.py: off
+        let out = plan_driver_out(&t, serde_json::json!({}), &[("SKIP_SNAPSHOT", "1")]);
+        assert!(out.off.iter().any(|o| o.contains("SKIP_SNAPSHOT")), "{:?}", out.off);
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
